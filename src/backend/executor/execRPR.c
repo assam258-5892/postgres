@@ -34,6 +34,9 @@
  * in this file, see src/backend/executor/README.rpr.
  */
 
+/* Matching engine; read by the planner (buildRPRPattern) */
+int			debug_rpr_engine = RPR_ENGINE_NFA;
+
 /* Bitmap macros for NFA cycle detection (cf. bitmapset.c, tidbitmap.c) */
 #define WORDNUM(x)	((x) / BITS_PER_BITMAPWORD)
 #define BITNUM(x)	((x) % BITS_PER_BITMAPWORD)
@@ -431,6 +434,7 @@ nfa_context_make(WindowAggState *winstate)
 	{
 		/* Allocate in partition context for proper lifetime */
 		ctx = MemoryContextAlloc(winstate->partcontext, sizeof(RPRNFAContext));
+		ctx->pikeThreads = NULL;
 	}
 
 	ctx->next = NULL;
@@ -441,6 +445,7 @@ nfa_context_make(WindowAggState *winstate)
 	ctx->lastProcessedRow = -1;
 	ctx->matchedState = NULL;
 	ctx->matchUpdated = false;
+	ctx->pikeNThreads = 0;
 
 	/* Initialize two-flag absorption design based on pattern */
 	ctx->hasAbsorbableState = winstate->rpPattern->isAbsorbable;
@@ -814,15 +819,25 @@ static bool
 nfa_eval_var_match(WindowAggState *winstate, RPRPatternElement *elem,
 				   RPRVarMatch *varMatched)
 {
-	int			varId;
-
 	/* This function should only be called for VAR elements */
 	Assert(RPRElemIsVar(elem));
 
+	return ExecRPREvalVar(winstate, elem->varId, varMatched);
+}
+
+/*
+ * ExecRPREvalVar
+ *
+ * Body of nfa_eval_var_match(), keyed by varId so the pike engine shares the
+ * same lazy per-row cache.
+ */
+bool
+ExecRPREvalVar(WindowAggState *winstate, RPRVarId varId,
+			   RPRVarMatch *varMatched)
+{
 	if (varMatched == NULL)
 		return false;
 
-	varId = elem->varId;
 	if (varId >= list_length(winstate->defineClauseExprs))
 		return true;
 
@@ -1752,6 +1767,9 @@ ExecRPRStartContext(WindowAggState *winstate, int64 startPos)
 	RPRNFAContext *ctx;
 	RPRPattern *pattern = winstate->rpPattern;
 
+	if (winstate->rprEngine == RPR_ENGINE_PIKE)
+		return ExecRPRPikeStartContext(winstate, startPos);
+
 	ctx = nfa_context_make(winstate);
 	ctx->matchStartRow = startPos;
 	ctx->states = nfa_state_make(winstate); /* initial state at elem 0 */
@@ -1766,22 +1784,7 @@ ExecRPRStartContext(WindowAggState *winstate, int64 startPos)
 		   pattern->isAbsorbable);
 	ctx->states->isAbsorbable = pattern->isAbsorbable;
 
-	/*
-	 * Add to tail of active context list (doubly-linked, oldest-first).
-	 * matchStartRow increases along the list, so the head holds the smallest
-	 * -- an ordering other code relies on.  At most one context starts at a
-	 * row: the on-demand path in update_reduced_frame creates one only where
-	 * none exists.
-	 */
-	Assert(winstate->nfaContextTail == NULL ||
-		   startPos > winstate->nfaContextTail->matchStartRow);
-	ctx->prev = winstate->nfaContextTail;
-	ctx->next = NULL;
-	if (winstate->nfaContextTail != NULL)
-		winstate->nfaContextTail->next = ctx;
-	else
-		winstate->nfaContext = ctx; /* first context becomes head */
-	winstate->nfaContextTail = ctx;
+	ExecRPRLinkContextTail(winstate, ctx);
 
 	/*
 	 * Initial advance (divergence): expand ALT branches and create exit
@@ -1798,6 +1801,60 @@ ExecRPRStartContext(WindowAggState *winstate, int64 startPos)
 }
 
 /*
+ * ExecRPRLinkContextTail
+ *
+ * Add ctx to the tail of the active context list (doubly-linked,
+ * oldest-first).  matchStartRow increases along the list, so the head holds
+ * the smallest -- an ordering other code relies on.  At most one context
+ * starts at a row: the on-demand path in update_reduced_frame creates one
+ * only where none exists.
+ */
+void
+ExecRPRLinkContextTail(WindowAggState *winstate, RPRNFAContext *ctx)
+{
+	Assert(winstate->nfaContextTail == NULL ||
+		   ctx->matchStartRow > winstate->nfaContextTail->matchStartRow);
+	ctx->prev = winstate->nfaContextTail;
+	ctx->next = NULL;
+	if (winstate->nfaContextTail != NULL)
+		winstate->nfaContextTail->next = ctx;
+	else
+		winstate->nfaContext = ctx; /* first context becomes head */
+	winstate->nfaContextTail = ctx;
+}
+
+/*
+ * ExecRPRMakeContext, ExecRPRPruneSkippedContexts,
+ * ExecRPRRecordContextAbsorbed, ExecRPRInvalidateDependentVars
+ *
+ * Exported wrappers so the pike engine shares the context bookkeeping.
+ */
+RPRNFAContext *
+ExecRPRMakeContext(WindowAggState *winstate)
+{
+	return nfa_context_make(winstate);
+}
+
+void
+ExecRPRPruneSkippedContexts(WindowAggState *winstate, RPRNFAContext *ctx)
+{
+	nfa_prune_skipped_contexts(winstate, ctx);
+}
+
+void
+ExecRPRRecordContextAbsorbed(WindowAggState *winstate, int64 absorbedLen)
+{
+	nfa_record_context_absorbed(winstate, absorbedLen);
+}
+
+void
+ExecRPRInvalidateDependentVars(WindowAggState *winstate, RPRNFAContext *ctx,
+							   int64 currentPos)
+{
+	nfa_invalidate_dependent_vars(winstate, ctx, currentPos);
+}
+
+/*
  * ExecRPRFreeContext
  *
  * Unlink context from active list and return it to free list.
@@ -1806,6 +1863,10 @@ ExecRPRStartContext(WindowAggState *winstate, int64 startPos)
 void
 ExecRPRFreeContext(WindowAggState *winstate, RPRNFAContext *ctx)
 {
+	/* The pike engine keeps only liveness markers in states/matchedState */
+	if (winstate->rprEngine == RPR_ENGINE_PIKE)
+		ExecRPRPikeReleaseThreads(winstate, ctx);
+
 	/* Unlink from active list first */
 	nfa_unlink_context(winstate, ctx);
 
@@ -1826,6 +1887,7 @@ ExecRPRFreeContext(WindowAggState *winstate, RPRNFAContext *ctx)
 	ctx->matchUpdated = false;
 	ctx->hasAbsorbableState = false;
 	ctx->allStatesAbsorbable = false;
+	ctx->pikeNThreads = 0;
 	winstate->nfaContextFree = ctx;
 }
 
@@ -1879,6 +1941,12 @@ ExecRPRProcessRow(WindowAggState *winstate, int64 currentPos)
 {
 	RPRVarMatch *varMatched = winstate->nfaVarMatched;
 	int64		frameOffset = -1;	/* -1 = frame runs to the partition end */
+
+	if (winstate->rprEngine == RPR_ENGINE_PIKE)
+	{
+		ExecRPRPikeProcessRow(winstate, currentPos);
+		return;
+	}
 
 	/*
 	 * Check if we have a limited frame (ROWS ... N FOLLOWING). Each context
@@ -2056,6 +2124,12 @@ void
 ExecRPRFinalizeAllContexts(WindowAggState *winstate, int64 lastPos)
 {
 	RPRNFAContext *ctx;
+
+	if (winstate->rprEngine == RPR_ENGINE_PIKE)
+	{
+		ExecRPRPikeFinalizeAllContexts(winstate, lastPos);
+		return;
+	}
 
 	for (ctx = winstate->nfaContext; ctx != NULL; ctx = ctx->next)
 	{

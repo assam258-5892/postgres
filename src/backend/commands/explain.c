@@ -3865,6 +3865,9 @@ show_windowagg_info(WindowAggState *winstate, ExplainState *es)
 static void
 show_rpr_nfa_stats(WindowAggState *winstate, ExplainState *es)
 {
+	/* The pike engine frees contexts by pc merge, not by absorption */
+	bool		pike = winstate->rpPattern->numPikeInsts > 0;
+
 	if (es->format != EXPLAIN_FORMAT_TEXT)
 	{
 		/* State and context counters */
@@ -3873,7 +3876,8 @@ show_rpr_nfa_stats(WindowAggState *winstate, ExplainState *es)
 		ExplainPropertyInteger("NFA States Merged", NULL, winstate->nfaStatesMerged, es);
 		ExplainPropertyInteger("NFA Contexts Peak", NULL, winstate->nfaContextsMax, es);
 		ExplainPropertyInteger("NFA Contexts Total", NULL, winstate->nfaContextsTotalCreated, es);
-		ExplainPropertyInteger("NFA Contexts Absorbed", NULL, winstate->nfaContextsAbsorbed, es);
+		ExplainPropertyInteger(pike ? "NFA Contexts Merged" : "NFA Contexts Absorbed",
+							   NULL, winstate->nfaContextsAbsorbed, es);
 		ExplainPropertyInteger("NFA Contexts Skipped", NULL, winstate->nfaContextsSkipped, es);
 		ExplainPropertyInteger("NFA Contexts Pruned", NULL, winstate->nfaContextsPruned, es);
 
@@ -3900,9 +3904,12 @@ show_rpr_nfa_stats(WindowAggState *winstate, ExplainState *es)
 		/* Absorbed/skipped context length statistics */
 		if (winstate->nfaContextsAbsorbed > 0)
 		{
-			ExplainPropertyInteger("NFA Absorbed Length Min", NULL, winstate->nfaAbsorbedLen.min, es);
-			ExplainPropertyInteger("NFA Absorbed Length Max", NULL, winstate->nfaAbsorbedLen.max, es);
-			ExplainPropertyFloat("NFA Absorbed Length Avg", NULL,
+			ExplainPropertyInteger(pike ? "NFA Merged Length Min" : "NFA Absorbed Length Min",
+								   NULL, winstate->nfaAbsorbedLen.min, es);
+			ExplainPropertyInteger(pike ? "NFA Merged Length Max" : "NFA Absorbed Length Max",
+								   NULL, winstate->nfaAbsorbedLen.max, es);
+			ExplainPropertyFloat(pike ? "NFA Merged Length Avg" : "NFA Absorbed Length Avg",
+								 NULL,
 								 (double) winstate->nfaAbsorbedLen.total / winstate->nfaContextsAbsorbed, 1,
 								 es);
 		}
@@ -3977,15 +3984,16 @@ show_rpr_nfa_stats(WindowAggState *winstate, ExplainState *es)
 				double		avgAbsorbed = (double) winstate->nfaAbsorbedLen.total / winstate->nfaContextsAbsorbed;
 
 				appendStringInfo(es->str,
-								 INT64_FORMAT " absorbed (len " INT64_FORMAT "/" INT64_FORMAT "/%.1f)",
+								 INT64_FORMAT " %s (len " INT64_FORMAT "/" INT64_FORMAT "/%.1f)",
 								 winstate->nfaContextsAbsorbed,
+								 pike ? "merged" : "absorbed",
 								 winstate->nfaAbsorbedLen.min,
 								 winstate->nfaAbsorbedLen.max,
 								 avgAbsorbed);
 			}
 			else
 			{
-				appendStringInfoString(es->str, "0 absorbed");
+				appendStringInfoString(es->str, pike ? "0 merged" : "0 absorbed");
 			}
 
 			if (winstate->nfaContextsSkipped > 0)

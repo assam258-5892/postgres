@@ -20,6 +20,7 @@ OBJS = \
 	planmain.o \
 	planner.o \
 	rpr.o \
+	rprpike.o \
 	setrefs.o \
 	subselect.o
 

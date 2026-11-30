@@ -2628,6 +2628,10 @@ typedef struct RPRNFAContext
 									 * state) */
 	bool		allStatesAbsorbable;	/* can be absorbed (ALL states
 										 * absorbable) */
+
+	/* pike engine only (debug_rpr_engine = pike) */
+	RPRPikePc  *pikeThreads;	/* parked VAR pcs, priority order */
+	int32		pikeNThreads;	/* number of entries in pikeThreads */
 } RPRNFAContext;
 
 /*
@@ -2743,6 +2747,8 @@ typedef struct WindowAggState
 									 * last reset (-1 = none) */
 	int64		nfaLastProcessedRow;	/* last row processed by NFA (-1 =
 										 * none) */
+	int			rprEngine;		/* RPREngine, chosen by the plan */
+	struct RPRPikeProgram *pikeProg;	/* pike scratch, set at init */
 
 	/* NFA statistics for EXPLAIN ANALYZE */
 	int64		nfaStatesActive;	/* current active states (internal) */

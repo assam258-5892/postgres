@@ -14,6 +14,7 @@ backend_sources += files(
   'execPartition.c',
   'execProcnode.c',
   'execRPR.c',
+  'execRPRPike.c',
   'execReplication.c',
   'execSRF.c',
   'execScan.c',

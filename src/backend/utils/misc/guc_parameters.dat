@@ -740,6 +740,14 @@
   ifdef => 'DEBUG_NODE_TESTS_ENABLED',
 },
 
+{ name => 'debug_rpr_engine', type => 'enum', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Selects the row pattern recognition matching engine.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'debug_rpr_engine',
+  boot_val => 'RPR_ENGINE_NFA',
+  options => 'debug_rpr_engine_options',
+},
+
 { name => 'debug_write_read_parse_plan_trees', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Set this to force all parse and plan trees to be passed through outfuncs.c/readfuncs.c, to facilitate catching errors and omissions in those modules.',
   flags => 'GUC_NOT_IN_SAMPLE',
