@@ -3151,6 +3151,14 @@ ExecInitWindowAgg(WindowAgg *node, EState *estate, int eflags)
 		winstate->nfaVisitedMaxWord = -1;
 
 		winstate->nfaLastProcessedRow = -1;
+		winstate->pikeProg = NULL;
+		if (node->rpPattern->numPikeInsts > 0)
+		{
+			winstate->rprEngine = RPR_ENGINE_PIKE;
+			ExecRPRPikeInit(winstate);
+		}
+		else
+			winstate->rprEngine = RPR_ENGINE_NFA;
 		winstate->nfaStatesActive = 0;
 		winstate->nfaStatesMax = 0;
 		winstate->nfaStatesTotalCreated = 0;

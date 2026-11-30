@@ -766,6 +766,23 @@ _outRPRPattern(StringInfo str, const RPRPattern *node)
 	}
 
 	WRITE_BOOL_FIELD(isAbsorbable);
+
+	/* Pike program: "(op flags varId loopId x y)" per instruction */
+	WRITE_INT_FIELD(numPikeInsts);
+	appendStringInfoString(str, " :pikeInsts");
+	for (int i = 0; i < node->numPikeInsts; i++)
+	{
+		const RPRPikeInst *inst = &node->pikeInsts[i];
+
+		appendStringInfo(str, " (%d %d %d %d %d %d)",
+						 (int) inst->op, (int) inst->flags,
+						 (int) inst->varId, (int) inst->loopId,
+						 (int) inst->x, (int) inst->y);
+	}
+	WRITE_INT_FIELD(numPikeVarInsts);
+	WRITE_INT_FIELD(numPikeLoops);
+	WRITE_INT_FIELD(pikeStartPc);
+	WRITE_BOOL_FIELD(pikeMergeEnabled);
 }
 
 

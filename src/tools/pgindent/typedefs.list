@@ -2519,6 +2519,7 @@ RPCommonSyntax
 RPRDepth
 RPRElemFlags
 RPRElemIdx
+RPREngine
 RPRNFAContext
 RPRNFAState
 RPRNavExpr
@@ -2530,6 +2531,11 @@ RPRPattern
 RPRPatternElement
 RPRPatternNode
 RPRPatternNodeType
+RPRPikeCompiler
+RPRPikeInst
+RPRPikeOp
+RPRPikePc
+RPRPikeProgram
 RPRQuantity
 RPRVarId
 RPRVarMatch

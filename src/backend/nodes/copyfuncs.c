@@ -193,6 +193,18 @@ _copyRPRPattern(const RPRPattern *from)
 
 	COPY_SCALAR_FIELD(isAbsorbable);
 
+	COPY_SCALAR_FIELD(numPikeInsts);
+	if (from->numPikeInsts > 0)
+	{
+		newnode->pikeInsts = palloc_array(RPRPikeInst, from->numPikeInsts);
+		memcpy(newnode->pikeInsts, from->pikeInsts,
+			   from->numPikeInsts * sizeof(RPRPikeInst));
+	}
+	COPY_SCALAR_FIELD(numPikeVarInsts);
+	COPY_SCALAR_FIELD(numPikeLoops);
+	COPY_SCALAR_FIELD(pikeStartPc);
+	COPY_SCALAR_FIELD(pikeMergeEnabled);
+
 	return newnode;
 }
 
