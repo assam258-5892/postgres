@@ -61,6 +61,9 @@ typedef struct RPRPikeProgram
 	int32	   *sparse;			/* [numInsts] index into dense */
 	uint32	   *mergeStamp;		/* [numInsts] cross-context merge */
 	uint32		curMergeStamp;
+	int32		numDomClasses;
+	uint32	   *domStamp;		/* [numDomClasses] valid for curMergeStamp */
+	int16	   *domBest;		/* [numDomClasses] highest rank held */
 } RPRPikeProgram;
 
 /* Never dereferenced; only its address marks a context live or matched */
@@ -106,6 +109,9 @@ ExecRPRPikeInit(WindowAggState *winstate)
 	p->sparse = palloc0(sizeof(int32) * p->numInsts);
 	p->mergeStamp = palloc0(sizeof(uint32) * p->numInsts);
 	p->curMergeStamp = 0;
+	p->numDomClasses = pattern->numPikeDomClasses;
+	p->domStamp = palloc0(sizeof(uint32) * Max(p->numDomClasses, 1));
+	p->domBest = palloc0(sizeof(int16) * Max(p->numDomClasses, 1));
 
 	MemoryContextSwitchTo(oldcxt);
 
@@ -374,7 +380,8 @@ pike_kill_threads(WindowAggState *winstate, RPRNFAContext *ctx)
 /*
  * pike_merge_contexts
  *		Drop a newer context's thread when an older context with no recorded
- *		match holds the same pc; free a context left with nothing.
+ *		match holds the same pc, or a later copy of the same unbounded loop
+ *		(dominance); free a context left with nothing.
  */
 static void
 pike_merge_contexts(WindowAggState *winstate)
@@ -387,6 +394,7 @@ pike_merge_contexts(WindowAggState *winstate)
 	if (++p->curMergeStamp == 0)
 	{
 		memset(p->mergeStamp, 0, sizeof(uint32) * p->numInsts);
+		memset(p->domStamp, 0, sizeof(uint32) * Max(p->numDomClasses, 1));
 		p->curMergeStamp = 1;
 	}
 	stamp = p->curMergeStamp;
@@ -403,8 +411,11 @@ pike_merge_contexts(WindowAggState *winstate)
 		for (int32 i = 0; i < ctx->pikeNThreads; i++)
 		{
 			RPRPikePc	pc = ctx->pikeThreads[i];
+			int16		cls = p->insts[pc].domClass;
 
-			if (p->mergeStamp[pc] == stamp)
+			if (p->mergeStamp[pc] == stamp ||
+				(cls >= 0 && p->domStamp[cls] == stamp &&
+				 p->domBest[cls] >= p->insts[pc].domRank))
 			{
 				winstate->nfaStatesMerged++;
 				winstate->nfaStatesActive--;
@@ -432,7 +443,21 @@ pike_merge_contexts(WindowAggState *winstate)
 		if (ctx->matchedState == NULL)
 		{
 			for (int32 i = 0; i < n; i++)
-				p->mergeStamp[ctx->pikeThreads[i]] = stamp;
+			{
+				RPRPikePc	pc = ctx->pikeThreads[i];
+				int16		cls = p->insts[pc].domClass;
+
+				p->mergeStamp[pc] = stamp;
+				if (cls < 0)
+					continue;
+				if (p->domStamp[cls] != stamp)
+				{
+					p->domStamp[cls] = stamp;
+					p->domBest[cls] = p->insts[pc].domRank;
+				}
+				else
+					p->domBest[cls] = Max(p->domBest[cls], p->insts[pc].domRank);
+			}
 		}
 	}
 }

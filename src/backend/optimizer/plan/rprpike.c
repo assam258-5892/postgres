@@ -35,6 +35,16 @@ typedef struct RPRPikeCompiler
 	int16	   *loopOfEnd;		/* [numElements] END elem idx -> loopId, -1 */
 	int32		numLoops;
 	int32		numVarInsts;
+
+	/*
+	 * Dominance frame: the nearest unbounded loop with min >= 2 whose copies
+	 * hold VARs.  A VAR emitted in copy k gets (frame, k); the frame id is
+	 * turned into a dense class after compilation.
+	 */
+	bool		domOn;
+	int16		domFrame;
+	int16		domRank;
+	int32		numFrames;
 } RPRPikeCompiler;
 
 static RPRPikePc pike_compile_seq(RPRPikeCompiler *c, int lo, int hi,
@@ -104,8 +114,16 @@ pike_emit(RPRPikeCompiler *c, RPRPikeOp op)
 	inst->x = -1;
 	inst->y = -1;
 
+	inst->domClass = -1;
 	if (op == RPR_PIKE_VAR)
+	{
 		c->numVarInsts++;
+		if (c->domOn)
+		{
+			inst->domClass = c->domFrame;
+			inst->domRank = c->domRank;
+		}
+	}
 
 	return (RPRPikePc) c->n++;
 }
@@ -146,6 +164,10 @@ pike_compile_var(RPRPikeCompiler *c, int i, RPRPikePc cont)
 	int32		m;
 	RPRPikePc	next = -1;
 	RPRPikePc	entry;
+	bool		frame;
+	bool		saveOn;
+	int16		saveFrame;
+	int16		saveRank;
 
 	if (elem->min == 1 && elem->max == 1)
 	{
@@ -158,10 +180,24 @@ pike_compile_var(RPRPikeCompiler *c, int i, RPRPikePc cont)
 
 	m = inf ? Max(elem->min, 1) : elem->max;
 
+	saveOn = c->domOn;
+	saveFrame = c->domFrame;
+	saveRank = c->domRank;
+	frame = inf && elem->min >= 2;
+	if (frame)
+	{
+		c->domOn = true;
+		c->domFrame = c->numFrames++;
+	}
+
 	for (int32 k = m; k >= 1; k--)
 	{
-		RPRPikePc	v = pike_emit(c, RPR_PIKE_VAR);
+		RPRPikePc	v;
 		RPRPikePc	x;
+
+		if (frame)
+			c->domRank = k;
+		v = pike_emit(c, RPR_PIKE_VAR);
 
 		c->insts[v].varId = elem->varId;
 
@@ -176,6 +212,10 @@ pike_compile_var(RPRPikeCompiler *c, int i, RPRPikePc cont)
 		next = v;
 	}
 
+	c->domOn = saveOn;
+	c->domFrame = saveFrame;
+	c->domRank = saveRank;
+
 	entry = next;
 	if (elem->min == 0)
 	{
@@ -186,6 +226,109 @@ pike_compile_var(RPRPikeCompiler *c, int i, RPRPikePc cont)
 			entry = pike_split(c, reluctant, entry, cont);
 	}
 	return entry;
+}
+
+/* Does BEGIN b .. END e contain a group that can loop on an empty body? */
+static bool
+pike_body_has_nullable(RPRPikeCompiler *c, int b, int e)
+{
+	for (int i = b + 1; i < e; i++)
+	{
+		RPRPatternElement *elem = &c->pattern->elements[i];
+
+		if (RPRElemIsEnd(elem) && RPRElemCanEmptyLoop(elem))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * pike_assign_dom_classes
+ *		Turn frame ids into dense classes: the j-th VAR of a frame's copy k
+ *		gets class (frame, j) and rank k.  Copies are emitted contiguously
+ *		and compiled alike, so j lines up across copies; a frame whose
+ *		copies disagree is dropped.
+ */
+static int32
+pike_assign_dom_classes(RPRPikeCompiler *c)
+{
+	int32		nf = c->numFrames;
+	int16	   *curRank;
+	int32	   *cnt;
+	int32	   *width;
+	int32	   *offset;
+	bool	   *bad;
+	int32	   *ord;
+	int32		total = 0;
+
+	if (nf == 0)
+		return 0;
+
+	curRank = palloc(sizeof(int16) * nf);
+	cnt = palloc0(sizeof(int32) * nf);
+	width = palloc(sizeof(int32) * nf);
+	offset = palloc(sizeof(int32) * nf);
+	bad = palloc0(sizeof(bool) * nf);
+	ord = palloc(sizeof(int32) * c->n);
+	for (int f = 0; f < nf; f++)
+	{
+		curRank[f] = -1;
+		width[f] = -1;
+	}
+
+	for (int32 pc = 0; pc < c->n; pc++)
+	{
+		RPRPikeInst *inst = &c->insts[pc];
+		int16		f = inst->domClass;
+
+		if (inst->op != RPR_PIKE_VAR || f < 0)
+			continue;
+		if (curRank[f] != inst->domRank)
+		{
+			if (curRank[f] >= 0)
+			{
+				if (width[f] >= 0 && width[f] != cnt[f])
+					bad[f] = true;
+				width[f] = cnt[f];
+			}
+			curRank[f] = inst->domRank;
+			cnt[f] = 0;
+		}
+		ord[pc] = cnt[f]++;
+	}
+	for (int f = 0; f < nf; f++)
+	{
+		if (width[f] >= 0 && width[f] != cnt[f])
+			bad[f] = true;
+		width[f] = Max(width[f], cnt[f]);
+		offset[f] = total;
+		if (!bad[f])
+			total += width[f];
+	}
+
+	for (int32 pc = 0; pc < c->n; pc++)
+	{
+		RPRPikeInst *inst = &c->insts[pc];
+		int16		f = inst->domClass;
+
+		if (inst->op != RPR_PIKE_VAR || f < 0)
+			continue;
+		if (bad[f])
+		{
+			inst->domClass = -1;
+			inst->domRank = 0;
+		}
+		else
+			inst->domClass = (int16) (offset[f] + ord[pc]);
+	}
+
+	pfree(curRank);
+	pfree(cnt);
+	pfree(width);
+	pfree(offset);
+	pfree(bad);
+	pfree(ord);
+	return total;
 }
 
 /*
@@ -207,6 +350,10 @@ pike_compile_group(RPRPikeCompiler *c, int b, int e, RPRPikePc cont)
 	int16		loop = -1;
 	RPRPikePc	next = -1;
 	RPRPikePc	entry;
+	bool		frame;
+	bool		saveOn = c->domOn;
+	int16		saveFrame = c->domFrame;
+	int16		saveRank = c->domRank;
 
 	check_stack_depth();
 
@@ -221,6 +368,16 @@ pike_compile_group(RPRPikeCompiler *c, int b, int e, RPRPikePc cont)
 	}
 
 	m = inf ? Max(min, 1) : max;
+
+	/* A nullable group, or one holding one, is never a dominance frame */
+	frame = !el && inf && min >= 2 && !pike_body_has_nullable(c, b, e);
+	if (frame)
+	{
+		c->domOn = true;
+		c->domFrame = c->numFrames++;
+	}
+	else if (el)
+		c->domOn = false;
 
 	for (int32 k = m; k >= 1; k--)
 	{
@@ -262,6 +419,8 @@ pike_compile_group(RPRPikeCompiler *c, int b, int e, RPRPikePc cont)
 			patchSelf = true;
 		}
 
+		if (frame)
+			c->domRank = k;
 		s = pike_compile_seq(c, b + 1, e, t);
 
 		if (patchSelf)
@@ -273,6 +432,10 @@ pike_compile_group(RPRPikeCompiler *c, int b, int e, RPRPikePc cont)
 		}
 		next = s;
 	}
+
+	c->domOn = saveOn;
+	c->domFrame = saveFrame;
+	c->domRank = saveRank;
 
 	entry = next;
 	if (el)
@@ -427,6 +590,10 @@ buildRPRPikeProgram(RPRPattern *pattern, bool mergeEnabled)
 		c.loopOfEnd[i] = -1;
 	c.numLoops = 0;
 	c.numVarInsts = 0;
+	c.domOn = false;
+	c.domFrame = -1;
+	c.domRank = 0;
+	c.numFrames = 0;
 
 	match = pike_emit(&c, RPR_PIKE_MATCH);
 	pattern->pikeStartPc = pike_compile_seq(&c, 0, pattern->numElements - 1,
@@ -438,4 +605,5 @@ buildRPRPikeProgram(RPRPattern *pattern, bool mergeEnabled)
 	pattern->numPikeVarInsts = c.numVarInsts;
 	pattern->numPikeLoops = c.numLoops;
 	pattern->pikeMergeEnabled = mergeEnabled;
+	pattern->numPikeDomClasses = pike_assign_dom_classes(&c);
 }

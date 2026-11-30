@@ -204,6 +204,7 @@ _copyRPRPattern(const RPRPattern *from)
 	COPY_SCALAR_FIELD(numPikeLoops);
 	COPY_SCALAR_FIELD(pikeStartPc);
 	COPY_SCALAR_FIELD(pikeMergeEnabled);
+	COPY_SCALAR_FIELD(numPikeDomClasses);
 
 	return newnode;
 }
