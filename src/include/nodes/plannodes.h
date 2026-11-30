@@ -1314,6 +1314,8 @@ typedef struct RPRPikeInst
 	RPRPikePc	x;				/* VAR: next; SPLIT: first; MARK: next; END:
 								 * loop */
 	RPRPikePc	y;				/* SPLIT: second; END: exit */
+	int16		domClass;		/* VAR: dominance class, -1 = none */
+	int16		domRank;		/* VAR: copy index within domClass */
 } RPRPikeInst;
 
 /*
@@ -1376,6 +1378,7 @@ typedef struct RPRPattern
 	int32		numPikeLoops;	/* nullable groups (distinct END elements) */
 	RPRPikePc	pikeStartPc;
 	bool		pikeMergeEnabled;	/* cross-context pc merge allowed */
+	int32		numPikeDomClasses;	/* dominance classes over VAR pcs */
 } RPRPattern;
 
 /* ----------------

@@ -656,12 +656,12 @@ _readRPRPattern(ReadNodeContext *ctx)
 	for (int i = 0; i < local_node->numPikeInsts; i++)
 	{
 		RPRPikeInst *inst = &local_node->pikeInsts[i];
-		int			v[6];
+		int			v[8];
 
 		token = pg_strtok(ctx, &length);	/* get '(' */
 		if (token == NULL || token[0] != '(')
 			elog(ERROR, "unexpected pike instruction in RPRPattern");
-		for (int k = 0; k < 6; k++)
+		for (int k = 0; k < 8; k++)
 		{
 			token = pg_strtok(ctx, &length);
 			v[k] = atoi(token);
@@ -675,11 +675,14 @@ _readRPRPattern(ReadNodeContext *ctx)
 		inst->loopId = (int16) v[3];
 		inst->x = (RPRPikePc) v[4];
 		inst->y = (RPRPikePc) v[5];
+		inst->domClass = (int16) v[6];
+		inst->domRank = (int16) v[7];
 	}
 	READ_INT_FIELD(numPikeVarInsts);
 	READ_INT_FIELD(numPikeLoops);
 	READ_INT_FIELD(pikeStartPc);
 	READ_BOOL_FIELD(pikeMergeEnabled);
+	READ_INT_FIELD(numPikeDomClasses);
 
 	READ_DONE();
 }
