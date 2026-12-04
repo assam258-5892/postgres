@@ -69,11 +69,11 @@
 #include "utils/wait_event.h"
 
 /*
- * We break BufFiles into gigabyte-sized segments, regardless of RELSEG_SIZE.
- * The reason is that we'd like large BufFiles to be spread across multiple
- * tablespaces when available.
+ * BufFile을 RELSEG_SIZE와 관계없이 기가바이트 크기의 세그먼트로 나눈다. 큰
+ * BufFile이 가능하면 여러 테이블스페이스에 걸쳐 분산되기를 원하기 때문이다.
  */
-#define MAX_PHYSICAL_FILESIZE	0x40000000
+#define BUFFILE_SEG_SHIFT		30
+#define MAX_PHYSICAL_FILESIZE	((pgoff_t) 1 << BUFFILE_SEG_SHIFT)
 #define BUFFILE_SEG_SIZE		(MAX_PHYSICAL_FILESIZE / BLCKSZ)
 
 /* 버퍼는 한 블록 길이이므로 세그먼트에 걸치는 일이 없다 */
@@ -82,12 +82,12 @@ StaticAssertDecl(MAX_PHYSICAL_FILESIZE % BLCKSZ == 0,
 
 /*
  * 위치는 세그먼트를 차례로 이어 놓은 논리 파일 안의 바이트 오프셋으로
- * 유지한다.
+ * 유지한다.  위치는 결코 음수가 아니며, 세그먼트 번호도 마찬가지다.
  */
 #define BufFileLogicalPos(fileno, offset) \
-	((int64) (fileno) * MAX_PHYSICAL_FILESIZE + (offset))
-#define BufFilePosFile(lpos)	((int) ((lpos) / MAX_PHYSICAL_FILESIZE))
-#define BufFilePosOffset(lpos)	((pgoff_t) ((lpos) % MAX_PHYSICAL_FILESIZE))
+	(((int64) (fileno) << BUFFILE_SEG_SHIFT) + (offset))
+#define BufFilePosFile(lpos)	((int) ((lpos) >> BUFFILE_SEG_SHIFT))
+#define BufFilePosOffset(lpos)	((pgoff_t) ((lpos) & (MAX_PHYSICAL_FILESIZE - 1)))
 #define BufFileBlockStart(blkno)	((int64) (blkno) * BLCKSZ)
 
 /* 세그먼트 번호가 int에 들어가도록 정한 가장 먼 위치 */
@@ -1460,41 +1460,32 @@ BufFileFlush(BufFile *file)
 }
 
 /*
- * BufFileSeek
+ * BufFileSeekPos
  *
- * fseek()와 같지만, 논리 파일 크기가 pgoff_t로 표현할 수 있는 최댓값을
- * 넘을 때도 동작하도록 목표 위치에 두 값이 필요하다.  하지만 그보다 큰
- * 범위의 상대 seek는 지원하지 않는다.  데이터를 읽거나 쓰지 않는다.
- * BUFFILE_MAX_POS까지의 어느 위치로든 seek할 수 있다: 끝을 넘어 읽기는
- * 아무것도 얻지 못하고, 그곳에 쓰기는 구멍을 남기며 그 앞의 세그먼트를
- * 채운다 (BufFileFillSegments 참조).
+ * fseek()와 같지만, 논리 파일 안의 바이트 오프셋을 받는다.  데이터를 읽거나
+ * 쓰지 않는다.  끝을 넘는 위치는 BUFFILE_MAX_POS까지 허용된다.  그곳에서
+ * 읽기는 아무것도 얻지 못하고, 쓰기는 구멍을 남긴다.
  *
  * 결과는 정상이면 0이고, 위치가 음수가 되거나 그 한도를 넘으면 EOF이며,
  * 이때 논리 위치는 움직이지 않는다.
  */
 int
-BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence)
+BufFileSeekPos(BufFile *file, int64 offset, int whence)
 {
 	int64		newPos;
 
 	switch (whence)
 	{
 		case SEEK_SET:
-			if (fileno < 0 ||
-				pg_add_s64_overflow(BufFileLogicalPos(fileno, 0), offset,
-									&newPos))
-				return EOF;
+			newPos = offset;
 			break;
 		case SEEK_CUR:
-
-			/*
-			 * Relative seek considers only the signed offset, ignoring
-			 * fileno.
-			 */
-			newPos = file->pos + offset;
+			if (pg_add_s64_overflow(file->pos, offset, &newPos))
+				return EOF;
 			break;
 		case SEEK_END:
-			newPos = BufFileKnownSize(file);
+			if (pg_add_s64_overflow(BufFileKnownSize(file), offset, &newPos))
+				return EOF;
 			break;
 		default:
 			elog(ERROR, "invalid whence: %d", whence);
@@ -1509,6 +1500,48 @@ BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence)
 }
 
 /*
+ * BufFileSeek
+ *
+ * BufFileSeekPos()와 같지만, 절대 위치를 세그먼트 번호와 그 안의 오프셋으로
+ * 받는다.  상대 seek는 오프셋만 사용하고, 끝으로의 seek는 둘 다 무시한다.
+ */
+int
+BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence)
+{
+	switch (whence)
+	{
+		case SEEK_SET:
+			{
+				int64		pos;
+
+				if (fileno < 0 ||
+					pg_add_s64_overflow(BufFileLogicalPos(fileno, 0), offset,
+										&pos))
+					return EOF;
+				return BufFileSeekPos(file, pos, SEEK_SET);
+			}
+		case SEEK_END:
+			return BufFileSeekPos(file, 0, SEEK_END);
+		default:
+			return BufFileSeekPos(file, offset, whence);
+	}
+}
+
+/*
+ * BufFileTellPos
+ *
+ * ftell()과 같다: 논리 파일의 시작으로부터의 바이트 단위 위치이다.
+ */
+int64
+BufFileTellPos(BufFile *file)
+{
+	return file->pos;
+}
+
+/*
+ * BufFileTell
+ *
+ * BufFileTellPos()와 같지만, 세그먼트 번호와 그 안의 오프셋으로 나타낸다.
  * 오프셋은 항상 MAX_PHYSICAL_FILESIZE보다 작다: 꽉 찬 세그먼트의 끝은 다음
  * 세그먼트의 시작으로 보고되며, 그 세그먼트는 아직 존재하지 않을 수 있다.
  */
@@ -1520,23 +1553,21 @@ BufFileTell(BufFile *file, int *fileno, pgoff_t *offset)
 }
 
 /*
- * BufFileSeekBlock --- block-oriented seek
+ * BufFileSeekBlock --- 블록 단위 seek
  *
- * Performs absolute seek to the start of the n'th BLCKSZ-sized block of
- * the file.  Note that users of this interface will fail if their files
- * exceed BLCKSZ * PG_INT64_MAX bytes, but that is quite a lot; we don't
- * work with tables bigger than that, either...
+ * 파일의 n번째 BLCKSZ 크기 블록의 시작으로 절대 seek를 수행한다.
  *
- * Result is 0 if OK, EOF if not.  Logical position is not moved if an
- * impossible seek is attempted.
+ * 결과는 정상이면 0, 아니면 EOF이다.  불가능한 seek를 시도하면 논리 위치는
+ * 움직이지 않는다.
  */
 int
 BufFileSeekBlock(BufFile *file, int64 blknum)
 {
-	return BufFileSeek(file,
-					   (int) (blknum / BUFFILE_SEG_SIZE),
-					   (pgoff_t) (blknum % BUFFILE_SEG_SIZE) * BLCKSZ,
-					   SEEK_SET);
+	int64		pos;
+
+	if (pg_mul_s64_overflow(blknum, BLCKSZ, &pos))
+		return EOF;
+	return BufFileSeekPos(file, pos, SEEK_SET);
 }
 
 /*
@@ -1567,8 +1598,7 @@ BufFileDiskSize(BufFile *file)
 						FilePathName(file->files[file->numFiles - 1]),
 						file->name)));
 
-	return ((file->numFiles - 1) * (int64) MAX_PHYSICAL_FILESIZE) +
-		lastFileSize;
+	return BufFileLogicalPos(file->numFiles - 1, lastFileSize);
 }
 
 /*
@@ -1620,27 +1650,83 @@ BufFileAppend(BufFile *target, BufFile *source)
 }
 
 /*
- * BufFileTruncateTemp
+ * BufFileTruncateFileSetPos
  *
- * BufFileCreateTemp()로 만든 파일을 주어진 fileno와 offset까지 뒤로
- * 잘라내며, 호출자는 이를 도중에 실패한 쓰기를 되돌리는 데 사용한다.
- * 아무것도 쓰지 않으므로 그 실패의 원인이 이를 막지 않는다; 그 지점
+ * BufFileCreateFileSet으로 만든 BufFile을 주어진 크기로 자른다.
+ */
+void
+BufFileTruncateFileSetPos(BufFile *file, int64 size)
+{
+	int			fileno = BufFilePosFile(size);
+	pgoff_t		offset = BufFilePosOffset(size);
+	int			numFiles;
+	char		segment_name[MAXPGPATH];
+	int			i;
+
+	Assert(size >= 0);
+
+	/* 버퍼 중 어느 부분이 살아남는지 알아내는 것보다 간단하다 */
+	BufFileFlush(file);
+	numFiles = file->numFiles;
+
+	/*
+	 * Loop over all the files up to the given fileno and remove the files
+	 * that are greater than the fileno and truncate the given file up to the
+	 * offset. Note that we also remove the given fileno if the offset is 0
+	 * provided it is not the first file in which we truncate it.
+	 */
+	for (i = file->numFiles - 1; i >= fileno; i--)
+	{
+		if ((i != fileno || offset == 0) && i != 0)
+		{
+			FileSetSegmentName(segment_name, file->name, i);
+			FileClose(file->files[i]);
+			if (!FileSetDelete(file->fileset, segment_name, true))
+				ereport(ERROR,
+						(errcode_for_file_access(),
+						 errmsg("could not delete fileset \"%s\": %m",
+								segment_name)));
+			numFiles--;
+		}
+		else
+		{
+			if (FileTruncate(file->files[i], offset,
+							 WAIT_EVENT_BUFFILE_TRUNCATE) < 0)
+				ereport(ERROR,
+						(errcode_for_file_access(),
+						 errmsg("could not truncate file \"%s\": %m",
+								FilePathName(file->files[i]))));
+		}
+	}
+
+	file->numFiles = numFiles;
+	file->size = BufFileDiskSize(file);
+
+	/* 위의 플러시 후 모든 버퍼가 깨끗하므로, 그냥 버린다 */
+	file->pos = Min(file->pos, size);
+	for (i = 0; i < file->nbufs; i++)
+	{
+		BufFileSetBlock(file, i, -1);
+		file->bufs[i].validlo = file->bufs[i].validhi = 0;
+	}
+	file->lastbuf = -1;
+}
+
+/*
+ * BufFileTruncateTempPos
+ *
+ * BufFileCreateTemp()로 만든 파일을 주어진 크기로 잘라, 도중에 실패한 쓰기를
+ * 되돌린다.  아무것도 쓰지 않으므로 쓰기 오류 뒤에도 동작한다.  'size'
  * 이전의 더티 데이터는 버퍼에 남는다.
  */
 void
-BufFileTruncateTemp(BufFile *file, int fileno, pgoff_t offset)
+BufFileTruncateTempPos(BufFile *file, int64 size)
 {
-	int64		size = BufFileLogicalPos(fileno, offset);
+	int			fileno = BufFilePosFile(size);
+	pgoff_t		offset = BufFilePosOffset(size);
 
 	Assert(file->fileset == NULL && !file->readOnly);
 	Assert(size >= 0 && size <= file->size);
-
-	/*
-	 * 세그먼트 하나를 넘어 주어졌을 때도 지점을 세그먼트와 그 안의 오프셋으로
-	 * 나타낸다
-	 */
-	fileno = (int) (size / MAX_PHYSICAL_FILESIZE);
-	offset = (pgoff_t) (size % MAX_PHYSICAL_FILESIZE);
 
 	/* 버퍼가 size 너머에 가진 것을 버린다 */
 	for (int i = 0; i < file->nbufs; i++)
@@ -1695,61 +1781,23 @@ BufFileTruncateTemp(BufFile *file, int fileno, pgoff_t offset)
 }
 
 /*
- * Truncate a BufFile created by BufFileCreateFileSet up to the given fileno
- * and the offset.
+ * BufFileTruncateFileSetPos()와 같지만, 크기를 세그먼트 번호와 그 안의
+ * 오프셋으로 받는다.
  */
 void
 BufFileTruncateFileSet(BufFile *file, int fileno, pgoff_t offset)
 {
-	int			numFiles;
-	int64		newSize;
-	char		segment_name[MAXPGPATH];
-	int			i;
+	Assert(fileno >= 0);
+	BufFileTruncateFileSetPos(file, BufFileLogicalPos(fileno, offset));
+}
 
-	/* 버퍼 중 어느 부분이 살아남는지 알아내는 것보다 간단하다 */
-	BufFileFlush(file);
-	numFiles = file->numFiles;
-
-	/*
-	 * Loop over all the files up to the given fileno and remove the files
-	 * that are greater than the fileno and truncate the given file up to the
-	 * offset. Note that we also remove the given fileno if the offset is 0
-	 * provided it is not the first file in which we truncate it.
-	 */
-	for (i = file->numFiles - 1; i >= fileno; i--)
-	{
-		if ((i != fileno || offset == 0) && i != 0)
-		{
-			FileSetSegmentName(segment_name, file->name, i);
-			FileClose(file->files[i]);
-			if (!FileSetDelete(file->fileset, segment_name, true))
-				ereport(ERROR,
-						(errcode_for_file_access(),
-						 errmsg("could not delete fileset \"%s\": %m",
-								segment_name)));
-			numFiles--;
-		}
-		else
-		{
-			if (FileTruncate(file->files[i], offset,
-							 WAIT_EVENT_BUFFILE_TRUNCATE) < 0)
-				ereport(ERROR,
-						(errcode_for_file_access(),
-						 errmsg("could not truncate file \"%s\": %m",
-								FilePathName(file->files[i]))));
-		}
-	}
-
-	file->numFiles = numFiles;
-	file->size = BufFileDiskSize(file);
-
-	/* 위의 플러시 후 모든 버퍼가 깨끗하므로, 그냥 버린다 */
-	newSize = BufFileLogicalPos(fileno, offset);
-	file->pos = Min(file->pos, newSize);
-	for (i = 0; i < file->nbufs; i++)
-	{
-		BufFileSetBlock(file, i, -1);
-		file->bufs[i].validlo = file->bufs[i].validhi = 0;
-	}
-	file->lastbuf = -1;
+/*
+ * BufFileTruncateTempPos()와 같지만, 크기를 세그먼트 번호와 그 안의
+ * 오프셋으로 받는다.
+ */
+void
+BufFileTruncateTemp(BufFile *file, int fileno, pgoff_t offset)
+{
+	Assert(fileno >= 0);
+	BufFileTruncateTempPos(file, BufFileLogicalPos(fileno, offset));
 }
