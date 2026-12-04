@@ -400,7 +400,7 @@ op_fileset(Stress *s)
 static void
 truncate_temp(BufFile *f, int fileno, pgoff_t offset)
 {
-	BufFileTruncateTemp(f, fileno, offset);
+	BufFileTruncateTempPos(f, (int64) fileno * SEGSIZE + offset);
 }
 
 /*
