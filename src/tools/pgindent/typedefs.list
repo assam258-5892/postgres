@@ -3011,6 +3011,7 @@ StopList
 StrategyNumber
 StreamCtl
 StreamStopReason
+Stress
 String
 StringInfo
 StringInfoData
@@ -3252,6 +3253,7 @@ TriggerInfo
 TriggerInstrumentation
 TriggerTransition
 TruncateStmt
+TsStress
 TscClockSourceInfo
 TsmRoutine
 TupOutputState
