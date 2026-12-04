@@ -2361,10 +2361,10 @@ tuplestore_get_stats(Tuplestorestate *state, bool *used_disk, int64 *max_space)
 /*
  * tuplestore_in_memory
  *
- * Returns true if the tuplestore has not spilled to disk since it was
- * created or last cleared.
+ * tuplestore가 생성되거나 마지막으로 비워진 이후 디스크로 넘치지 않았으면
+ * true를 반환한다.
  *
- * XXX exposing this is a violation of modularity ... should get rid of it.
+ * 코어에서는 사용하지 않는다; 확장을 위해 남겨 둔다.
  */
 bool
 tuplestore_in_memory(Tuplestorestate *state)
