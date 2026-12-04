@@ -1,7 +1,7 @@
 /*-------------------------------------------------------------------------
  *
  * buffile.c
- *	  Management of large buffered temporary files.
+ *	  큰 버퍼링된 임시 파일의 관리.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -11,35 +11,30 @@
  *
  * NOTES:
  *
- * BufFiles provide a very incomplete emulation of stdio atop virtual Files
- * (as managed by fd.c).  Currently, we only support the buffered-I/O
- * aspect of stdio: a read or write of the low-level File occurs only
- * when the buffer is filled or emptied.  This is an even bigger win
- * for virtual Files than for ordinary kernel files, since reducing the
- * frequency with which a virtual File is touched reduces "thrashing"
- * of opening/closing file descriptors.
+ * BufFile은 (fd.c가 관리하는) 가상 File 위에서 stdio를 매우 불완전하게 흉내
+ * 낸다. 현재는 stdio의 버퍼링된 I/O 측면만 지원한다: 저수준 File의 읽기나
+ * 쓰기는 버퍼가 채워지거나 비워질 때만 일어난다. 가상 File에 접근하는 빈도를
+ * 줄이면 파일 디스크립터 열기/닫기의 "thrashing"이 줄어들므로, 이는 일반 커널
+ * 파일보다 가상 File에서 훨씬 더 큰 이득이다. 예외는 버퍼를 다 쓴 뒤 남은 읽기
+ * 부분이 한 블록 이상일 때의 그 부분과, 역방향 읽기가 버퍼에서 가져올 수 없는
+ * 부분이며, 이들은 곧바로 호출자의 메모리로 들어간다.
  *
- * Note that BufFile structs are allocated with palloc(), and therefore
- * will go away automatically at query/transaction end.  Since the underlying
- * virtual Files are made with OpenTemporaryFile, all resources for
- * the file are certain to be cleaned up even if processing is aborted
- * by ereport(ERROR).  The data structures required are made in the
- * palloc context that was current when the BufFile was created, and
- * any external resources such as temp files are owned by the ResourceOwner
- * that was current at that time.
+ * BufFile 구조체는 palloc()으로 할당되므로 쿼리/트랜잭션 끝에서 자동으로
+ * 사라진다는 점에 유의하라. 기반 가상 File은 OpenTemporaryFile로 만들어지므로,
+ * 처리가 ereport(ERROR)로 중단되더라도 파일의 모든 자원은 확실히 정리된다.
+ * 필요한 자료 구조는 BufFile이 생성될 때 현재였던 palloc 컨텍스트에 만들어지며,
+ * 임시 파일 같은 외부 자원은 그 시점에 현재였던 ResourceOwner가 소유한다.
  *
- * BufFile also supports temporary files that exceed the OS file size limit
- * (by opening multiple fd.c temporary files).  This is an essential feature
- * for sorts and hashjoins on large amounts of data.
+ * BufFile은 OS 파일 크기 한도를 넘는 임시 파일도 (여러 fd.c 임시 파일을 열어)
+ * 지원한다. 이는 대량의 데이터에 대한 정렬과 해시 조인에 필수적인 기능이다.
  *
- * BufFile supports temporary files that can be shared with other backends, as
- * infrastructure for parallel execution.  Such files need to be created as a
- * member of a SharedFileSet that all participants are attached to.
+ * BufFile은 병렬 실행을 위한 기반으로서 다른 백엔드와 공유할 수 있는 임시
+ * 파일을 지원한다. 그런 파일은 모든 참여자가 연결된 SharedFileSet의 멤버로
+ * 생성되어야 한다.
  *
- * BufFile also supports temporary files that can be used by the single backend
- * when the corresponding files need to be survived across the transaction and
- * need to be opened and closed multiple times.  Such files need to be created
- * as a member of a FileSet.
+ * BufFile은 해당 파일이 트랜잭션을 넘어 유지되어야 하고 여러 번 열고 닫아야 할
+ * 때 단일 백엔드가 사용할 수 있는 임시 파일도 지원한다. 그런 파일은 FileSet의
+ * 멤버로 생성되어야 한다.
  *-------------------------------------------------------------------------
  */
 
@@ -425,31 +420,20 @@ BufFileClose(BufFile *file)
 }
 
 /*
- * BufFileLoadBuffer
+ * BufFileReadAt
  *
- * Load some data into buffer, if possible, starting from curOffset.
- * At call, must have dirty = false, pos and nbytes = 0.
- * On exit, nbytes is number of bytes loaded.
+ * 구성 파일 'fileno'의 'offset'에서부터 'dest'로 최대 'size' 바이트를
+ * 읽되, 그 파일의 끝에서 멈춘다.  읽은 바이트 수를 반환한다.  BufFile의
+ * 위치와 버퍼는 건드리지 않는다.
  */
-static void
-BufFileLoadBuffer(BufFile *file)
+static size_t
+BufFileReadAt(BufFile *file, int fileno, pgoff_t offset, void *dest,
+			  size_t size)
 {
-	File		thisfile;
+	File		thisfile = file->files[fileno];
 	instr_time	io_start;
 	instr_time	io_time;
 	ssize_t		rc;
-
-	/*
-	 * Advance to next component file if necessary and possible.
-	 */
-	if (file->curOffset >= MAX_PHYSICAL_FILESIZE &&
-		file->curFile + 1 < file->numFiles)
-	{
-		file->curFile++;
-		file->curOffset = 0;
-	}
-
-	thisfile = file->files[file->curFile];
 
 	if (track_io_timing)
 		INSTR_TIME_SET_CURRENT(io_start);
@@ -457,23 +441,18 @@ BufFileLoadBuffer(BufFile *file)
 		INSTR_TIME_SET_ZERO(io_start);
 
 	/*
-	 * Read whatever we can get, up to a full bufferload.
+	 * 'size'까지, 얻을 수 있는 만큼 읽는다.
 	 */
 	rc = FileRead(thisfile,
-				  file->buffer.data,
-				  sizeof(file->buffer.data),
-				  file->curOffset,
+				  dest,
+				  size,
+				  offset,
 				  WAIT_EVENT_BUFFILE_READ);
 	if (rc < 0)
-	{
-		file->nbytes = 0;
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not read file \"%s\": %m",
 						FilePathName(thisfile))));
-	}
-
-	file->nbytes = rc;
 
 	if (track_io_timing)
 	{
@@ -481,7 +460,36 @@ BufFileLoadBuffer(BufFile *file)
 		INSTR_TIME_ACCUM_DIFF(pgBufferUsage.temp_blk_read_time, io_time, io_start);
 	}
 
+	return rc;
+}
+
+/*
+ * 버퍼를 거치지 않은 읽기는 [start, start + nbytes) 안에서 시작하는 블록의
+ * 수로 계산한다.  그러면 연속된 직접 읽기는 요청이 블록을 어떻게 나누든
+ * 각 블록을 한 번씩 계산에 넣는다; 이것이 버퍼 읽어 들이기 한 번당 하나와
+ * 같아지는 것은 블록 정렬된 읽기에서뿐이다.
+ */
+static void
+BufFileCountDirectRead(pgoff_t start, size_t nbytes)
+{
+	pgBufferUsage.temp_blks_read += (start + nbytes + BLCKSZ - 1) / BLCKSZ -
+		(start + BLCKSZ - 1) / BLCKSZ;
+}
+
+/*
+ * BufFileLoadBuffer
+ *
+ * 가능하면 curOffset부터 시작해 버퍼에 데이터를 읽어 들인다.
+ * 호출 시 dirty = false, pos와 nbytes = 0이어야 한다.
+ * 종료 시 nbytes는 읽어 들인 바이트 수이다.
+ */
+static void
+BufFileLoadBuffer(BufFile *file)
+{
 	/* we choose not to advance curOffset here */
+	file->nbytes = BufFileReadAt(file, file->curFile, file->curOffset,
+								 file->buffer.data,
+								 sizeof(file->buffer.data));
 
 	if (file->nbytes > 0)
 		pgBufferUsage.temp_blks_read++;
@@ -616,6 +624,37 @@ BufFileReadCommon(BufFile *file, void *ptr, size_t size, bool exact, bool eofOK)
 			file->curOffset += file->pos;
 			file->pos = 0;
 			file->nbytes = 0;
+
+			/*
+			 * 필요하고 가능하면 다음 구성 파일로 넘어간다.
+			 */
+			if (file->curOffset >= MAX_PHYSICAL_FILESIZE &&
+				file->curFile + 1 < file->numFiles)
+			{
+				file->curFile++;
+				file->curOffset = 0;
+			}
+
+			/*
+			 * 버퍼를 다 쓰고 나면, 블록 하나 이상인 나머지를 호출자의
+			 * 메모리로 곧바로 읽는다.  여기에는 그 마지막 부분 블록도
+			 * 포함되는데, 이 블록은 버퍼를 거쳐서도 한 번의 읽기가 들 것이기
+			 * 때문이다.
+			 */
+			if (size >= BLCKSZ)
+			{
+				nthistime = BufFileReadAt(file, file->curFile,
+										  file->curOffset, ptr, size);
+				if (nthistime == 0)
+					break;		/* 더 이상 읽을 데이터가 없다 */
+				BufFileCountDirectRead(file->curOffset, nthistime);
+				file->curOffset += nthistime;
+				ptr = (char *) ptr + nthistime;
+				size -= nthistime;
+				nread += nthistime;
+				continue;
+			}
+
 			BufFileLoadBuffer(file);
 			if (file->nbytes <= 0)
 				break;			/* no more data available */
@@ -674,6 +713,124 @@ size_t
 BufFileReadMaybeEOF(BufFile *file, void *ptr, size_t size, bool eofOK)
 {
 	return BufFileReadCommon(file, ptr, size, true, eofOK);
+}
+
+/*
+ * BufFilePeekBackward
+ *
+ * 현재 위치보다 'skip' 바이트 앞에서 끝나는 정확히 'size' 바이트를
+ * 읽으며, 읽기가 실패하지 않는 한 위치를 옮기지 않는다.  'size'를
+ * 반환하거나, 위치가 파일의 시작이면 0을 반환한다.  요청이 파일의 시작보다
+ * 앞에서 시작하면 오류이다.
+ *
+ * 이것은 레코드를 역방향으로 차례로 이동하는 호출자를 위한 것이다.
+ * 'skip'은 각 튜플 뒤의 tuplestore 길이 워드처럼, 호출자가 다음에 한 스텝
+ * 뒤로 갈 때 다시 읽는 뒤쪽 바이트를 포함한다.  요청과 건너뛴 바이트가 한
+ * 블록에 들어가지만 모두 버퍼에 있지는 않을 때, 버퍼는 정방향 읽기가 읽어
+ * 들이는 그 위치에서 시작하는 블록이 아니라 그 위치에서 끝나는 블록으로
+ * 다시 채워지므로, 블록보다 훨씬 작은 레코드는 블록당 한 번의 읽기가
+ * 든다.
+ *
+ * 더 큰 요청은 버퍼가 담고 있는 만큼 버퍼에서 복사하고, 나머지는 버퍼를
+ * 그대로 둔 채 호출자의 메모리로 곧바로 읽는다.
+ */
+size_t
+BufFilePeekBackward(BufFile *file, void *ptr, size_t size, size_t skip)
+{
+	size_t		left = size;
+	int			fileno;
+	pgoff_t		end;
+
+	BufFileFlush(file);
+
+	if (file->curFile == 0 && file->curOffset + file->pos == 0)
+		return 0;
+
+	/* 위치에서 끝나는 블록으로 다시 채우고, 거기 있던 것은 버린다 */
+	if (file->pos < skip + size && skip + size <= BLCKSZ)
+	{
+		int			nload;
+
+		end = file->curOffset + file->pos;
+
+		/* 구성 파일의 시작이면, 이전 구성 파일의 끝으로 간다 */
+		if (end == 0)
+		{
+			Assert(file->curFile > 0);	/* 위치 0은 위에서 반환했다 */
+			file->curFile--;
+			end = MAX_PHYSICAL_FILESIZE;
+		}
+		nload = Min(end, BLCKSZ);
+		file->curOffset = end - nload;
+		file->pos = 0;
+		file->nbytes = 0;
+		BufFileLoadBuffer(file);
+		if (file->nbytes < nload)
+		{
+			/*
+			 * 그곳으로 seek한 뒤처럼 파일 끝을 넘은 곳이다.  버퍼는 비워 두고
+			 * 아래에서 요청을 곧바로 읽는다.
+			 */
+			file->curOffset = end;
+			file->nbytes = 0;
+		}
+		else
+			file->pos = nload;
+	}
+
+	/* 요청이 그만큼 닿는다면, 버퍼는 요청의 끝부분을 담고 있다 */
+	if (file->pos > skip)
+	{
+		size_t		inbuf = Min(left, (size_t) file->pos - skip);
+
+		left -= inbuf;
+		memcpy((char *) ptr + left,
+			   file->buffer.data + file->pos - skip - inbuf, inbuf);
+	}
+
+	/*
+	 * 나머지는 곧바로 호출자의 메모리로 읽는다.  요청이 건너뛴 바이트와 함께 한
+	 * 블록에 들어가지 않을 때, 요청이 구성 파일의 시작을 넘어 닿을 때, 또는
+	 * 끝을 넘어 seek한 뒤에는 나머지가 있다.  나머지는 복사된 부분이 시작하는
+	 * 곳에서 끝나고, 아무것도 복사되지 않았다면 위치보다 'skip' 바이트 앞에서
+	 * 끝난다.  여기서 'end'는 음수일 수 있다.
+	 */
+	fileno = file->curFile;
+	end = file->curOffset + Min((pgoff_t) file->pos - (pgoff_t) skip, 0);
+	while (left > 0)
+	{
+		size_t		nthistime;
+		size_t		nread;
+
+		/* 구성 파일의 시작이거나 그 앞이면, 이전 구성 파일로 간다 */
+		if (end <= 0)
+		{
+			if (fileno == 0)
+				break;
+			fileno--;
+			end += MAX_PHYSICAL_FILESIZE;
+			continue;
+		}
+		nthistime = Min(left, (size_t) end);
+		nread = BufFileReadAt(file, fileno, end - nthistime,
+							  (char *) ptr + left - nthistime, nthistime);
+		BufFileCountDirectRead(end - nthistime, nread);
+		left -= nread;
+		if (nread != nthistime)
+			break;
+		end -= nthistime;
+	}
+
+	if (left > 0)
+		ereport(ERROR,
+				errcode_for_file_access(),
+				file->name ?
+				errmsg("could not read from file set \"%s\": read only %zu of %zu bytes",
+					   file->name, size - left, size) :
+				errmsg("could not read from temporary file: read only %zu of %zu bytes",
+					   size - left, size));
+
+	return size;
 }
 
 /*

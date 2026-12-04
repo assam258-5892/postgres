@@ -173,12 +173,13 @@ struct Tuplestorestate
 	void		(*writetup) (Tuplestorestate *state, void *tup);
 
 	/*
-	 * Function to read a stored tuple from tape back into memory. 'len' is
-	 * the already-read length of the stored tuple.  Create and return a
-	 * palloc'd copy, and decrease state->availMem by the amount of memory
-	 * space consumed.
+	 * 저장된 튜플을 테이프에서 메모리로 다시 읽어 오는 함수.  'len'은 이미
+	 * 읽은 저장 튜플의 길이이다.  palloc된 사본을 만들어 반환하고, 소비한
+	 * 메모리 공간만큼 state->availMem을 줄인다.  'forward'는 테이프가
+	 * 어디에 위치해 있는지를 말한다; 아래 참조.
 	 */
-	void	   *(*readtup) (Tuplestorestate *state, unsigned int len);
+	void	   *(*readtup) (Tuplestorestate *state, unsigned int len,
+							bool forward);
 
 	/*
 	 * INMEM 상태이면 이 배열은 메모리 내 튜플에 대한 포인터를 담고 있다.
@@ -269,7 +270,7 @@ struct Tuplestorestate
 
 #define COPYTUP(state,tup)	((*(state)->copytup) (state, tup))
 #define WRITETUP(state,tup) ((*(state)->writetup) (state, tup))
-#define READTUP(state,len)	((*(state)->readtup) (state, len))
+#define READTUP(state,len,forward)	((*(state)->readtup) (state, len, forward))
 #define LACKMEM(state)		((state)->availMem < 0)
 #define USEMEM(state,amt)	((state)->availMem -= (amt))
 #define FREEMEM(state,amt)	((state)->availMem += (amt))
@@ -300,7 +301,9 @@ struct Tuplestorestate
  *
  * writetup은 튜플 데이터뿐 아니라 두 길이 워드도 쓸 것으로 기대된다. readtup이
  * 호출될 때 테이프는 앞쪽 길이 워드 바로 뒤에 위치해 있다; readtup은 튜플
- * 데이터를 읽고 뒤쪽 길이 워드(있다면)를 지나 전진해야 한다.
+ * 데이터를 읽고 뒤쪽 길이 워드(있다면)를 지나 전진해야 한다. 역방향으로 읽을
+ * 때는 대신 뒤쪽 길이 워드 바로 뒤에 위치한 상태로 호출되며, 위치를 옮기지 않고
+ * 그 워드 앞의 튜플 데이터를 읽어야 한다.
  *
  * write/read 루틴은 필요하면 Tuplestorestate 레코드에 저장된 튜플 설명 데이터를
  * 활용할 수 있다. 또한 해제하거나 소비한 메모리 공간(테이프 공간이 아니다!)만큼
@@ -346,12 +349,13 @@ static void check_read_pointer_rows(Tuplestorestate *state);
 #endif
 static void create_tempfile(Tuplestorestate *state);
 static void tuplestore_updatemax(Tuplestorestate *state);
-static unsigned int getlen(Tuplestorestate *state, bool eofOK);
+static unsigned int getlen(Tuplestorestate *state, bool forward);
 static void *copytup_heap(Tuplestorestate *state, void *tup);
 static void writetup_heap(Tuplestorestate *state, void *tup);
 static int64 tuple_file_size(void *tup, bool backward);
 static int64 dump_file_size(Tuplestorestate *state, void *tuple);
-static void *readtup_heap(Tuplestorestate *state, unsigned int len);
+static void *readtup_heap(Tuplestorestate *state, unsigned int len,
+						  bool forward);
 
 
 /*
@@ -1200,7 +1204,7 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 			{
 				if ((tuplen = getlen(state, true)) != 0)
 				{
-					tup = READTUP(state, tuplen);
+					tup = READTUP(state, tuplen, true);
 					readptr->row++;
 					return tup;
 				}
@@ -1212,72 +1216,32 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 			}
 
 			/*
-			 * Backward.
+			 * 역방향.
 			 *
-			 * if all tuples are fetched already then we return last tuple,
-			 * else tuple before last returned.
-			 *
-			 * Back up to fetch previously-returned tuple's ending length
-			 * word. If seek fails, assume we are at start of file.
+			 * 모든 튜플을 이미 가져왔으면 마지막 튜플을 반환하고, 그렇지 않으면
+			 * 마지막으로 반환한 튜플의 앞 튜플을 반환하며, 마지막으로 반환한
+			 * 튜플은 뒤로 건너뛴다.
 			 */
-			if (BufFileSeek(state->myfile, 0, -(pgoff_t) sizeof(unsigned int),
-							SEEK_CUR) != 0)
-			{
-				/* even a failed backwards fetch gets you out of eof state */
-				readptr->eof_reached = false;
-				readptr->row = state->rowstrimmed;
-				Assert(state->rowstrimmed == 0);
-				return NULL;
-			}
-			tuplen = getlen(state, false);
-
 			if (readptr->eof_reached)
 			{
 				readptr->eof_reached = false;
 				readptr->row = state->tuples;
-				/* We will return the tuple returned before returning NULL */
 			}
-			else
-			{
-				/*
-				 * Back up to get ending length word of tuple before it.
-				 */
-				if (BufFileSeek(state->myfile, 0,
-								-(pgoff_t) (tuplen + 2 * sizeof(unsigned int)),
-								SEEK_CUR) != 0)
-				{
-					/*
-					 * If that fails, presumably the prev tuple is the first
-					 * in the file.  Back up so that it becomes next to read
-					 * in forward direction (not obviously right, but that is
-					 * what in-memory case does).
-					 */
-					if (BufFileSeek(state->myfile, 0,
-									-(pgoff_t) (tuplen + sizeof(unsigned int)),
-									SEEK_CUR) != 0)
-						ereport(ERROR,
-								(errcode_for_file_access(),
-								 errmsg("could not seek in tuplestore temporary file")));
-					readptr->row = state->rowstrimmed;
-					Assert(state->rowstrimmed == 0);
-					return NULL;
-				}
-				tuplen = getlen(state, false);
+			else if (step_record_backward(state))
 				readptr->row--;
-			}
 
 			/*
-			 * Now we have the length of the prior tuple, back up and read it.
-			 * Note: READTUP expects we are positioned after the initial
-			 * length word of the tuple, so back up to that point.
+			 * 이제 반환할 튜플이 있다면 그 바로 뒤에 있다.  파일 시작에서는
+			 * 뒤로 건너뛴 튜플이 정방향으로 다음에 읽을 튜플로 남는다(명백히
+			 * 옳지는 않지만, 메모리 내 케이스가 그렇게 동작한다).
 			 */
-			if (BufFileSeek(state->myfile, 0,
-							-(pgoff_t) tuplen,
-							SEEK_CUR) != 0)
-				ereport(ERROR,
-						(errcode_for_file_access(),
-						 errmsg("could not seek in tuplestore temporary file")));
-			tup = READTUP(state, tuplen);
+			if ((tuplen = getlen(state, false)) == 0)
+			{
+				readptr->row = state->rowstrimmed;
+				Assert(state->rowstrimmed == 0);
+				return NULL;
+			}
+			tup = READTUP(state, tuplen, false);
 			return tup;
 
 		default:
@@ -1964,10 +1928,8 @@ step_record_backward(Tuplestorestate *state)
 	unsigned int tuplen;
 
 	Assert(state->backward);
-	if (BufFileSeek(state->myfile, 0, -(pgoff_t) sizeof(unsigned int),
-					SEEK_CUR) != 0)
+	if ((tuplen = getlen(state, false)) == 0)
 		return false;
-	tuplen = getlen(state, false);
 	if (BufFileSeek(state->myfile, 0,
 					-(pgoff_t) (tuplen + sizeof(unsigned int)),
 					SEEK_CUR) != 0)
@@ -2339,13 +2301,23 @@ tuplestore_in_memory(Tuplestorestate *state)
  * Tape interface routines
  */
 
+/*
+ * getlen - 위치의 길이 워드를 어느 방향으로든 읽는다
+ *
+ * 정방향이면 앞쪽 길이 워드를 읽고 그 뒤로 이동한다.  역방향이면 위치 바로
+ * 앞의 뒤쪽 길이 워드를 읽으며, 위치는 움직이지 않는다.  파일의 끝(또는
+ * 시작)에서는 0을 반환한다.
+ */
 static unsigned int
-getlen(Tuplestorestate *state, bool eofOK)
+getlen(Tuplestorestate *state, bool forward)
 {
 	unsigned int len;
 	size_t		nbytes;
 
-	nbytes = BufFileReadMaybeEOF(state->myfile, &len, sizeof(len), eofOK);
+	if (forward)
+		nbytes = BufFileReadMaybeEOF(state->myfile, &len, sizeof(len), true);
+	else
+		nbytes = BufFilePeekBackward(state->myfile, &len, sizeof(len), 0);
 	if (nbytes == 0)
 		return 0;
 	else
@@ -2423,17 +2395,31 @@ dump_file_size(Tuplestorestate *state, void *tuple)
 }
 
 static void *
-readtup_heap(Tuplestorestate *state, unsigned int len)
+readtup_heap(Tuplestorestate *state, unsigned int len, bool forward)
 {
 	unsigned int tupbodylen = len - sizeof(int);
 	unsigned int tuplen = tupbodylen + MINIMAL_TUPLE_DATA_OFFSET;
 	MinimalTuple tuple = (MinimalTuple) palloc(tuplen);
 	char	   *tupbody = (char *) tuple + MINIMAL_TUPLE_DATA_OFFSET;
 
-	/* read in the tuple proper */
 	tuple->t_len = tuplen;
-	BufFileReadExact(state->myfile, tupbody, tupbodylen);
-	if (state->backward)		/* need trailing length word? */
-		BufFileReadExact(state->myfile, &tuplen, sizeof(tuplen));
+	if (forward)
+	{
+		/* 튜플 본체를 읽어 들인다 */
+		BufFileReadExact(state->myfile, tupbody, tupbodylen);
+		if (state->backward)	/* 뒤쪽 길이 워드가 필요한가? */
+			BufFileReadExact(state->myfile, &tuplen, sizeof(tuplen));
+		return tuple;
+	}
+
+	/*
+	 * 역방향: 위치는 뒤쪽 길이 워드 바로 뒤에 있다.  그 워드에서 끝나는
+	 * 튜플 본체를 읽고, 위치는 바꾸지 않고 둔다.  레코드를 정방향으로 읽으면
+	 * 남게 될 바로 그 자리다.  다음 역방향 스텝이 워드를 읽으므로, 워드는
+	 * 읽지 않고 건너뛴다; BufFilePeekBackward() 참조.
+	 */
+	Assert(state->backward);
+	BufFilePeekBackward(state->myfile, tupbody, tupbodylen,
+						sizeof(unsigned int));
 	return tuple;
 }
