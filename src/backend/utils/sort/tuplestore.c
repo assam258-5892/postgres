@@ -33,12 +33,11 @@
  * 지점에서 자를 수 있게 된다.  (실제로 자르기가 일어나려면 호출자가
  * 적절한 시점에 tuplestore_trim을 명시적으로 호출해야 한다.)
  *
- * 참고: TSS_WRITEFILE 상태에서 임시 파일의 seek 위치는 현재 쓰기 위치이거나
- * put이 실패한 튜플 안(putstart_file 참조)이며, tuplestore의 쓰기 위치
- * 변수는 최신으로 유지되지 않는다.  마찬가지로 TSS_READFILE 상태에서 임시
- * 파일의 seek 위치는 활성 읽기 포인터의 위치이며, 그 읽기 포인터는 최신으로
- * 유지되지 않는다.  다른 상태로 전환하거나 다른 읽기 포인터를 활성화하기
- * 전에 BufFileTell()로 해당 변수를 갱신한다.
+ * 참고: TSS_WRITEFILE 상태에서 임시 파일의 seek 위치는 항상 파일의 끝인
+ * 현재 쓰기 위치이거나, put이 실패한 튜플 안(putstart 참조)이다.
+ * TSS_READFILE 상태에서 임시 파일의 seek 위치는 활성 읽기 포인터의 위치이며,
+ * 그 읽기 포인터는 최신으로 유지되지 않는다.  다른 상태로 전환하거나 다른
+ * 읽기 포인터를 활성화하기 전에 BufFileTellPos()로 그것을 갱신한다.
  *
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
@@ -78,17 +77,6 @@ typedef enum
 } TupStoreStatus;
 
 /*
- * BufFileTell이 보고하는 위치는 그 세그먼트 안에서 1GB 미만이므로,
- * posindex 항목이나 backlenpos에서 그 오프셋은 32비트에 담긴다;
- * tell_tuple_pos는 그래도 이를 검사한다.
- */
-typedef struct
-{
-	int32		file;			/* 임시 파일 번호 */
-	uint32		offset;			/* 파일 내 바이트 오프셋 */
-} TSFilePos;
-
-/*
  * 단일 읽기 포인터의 상태.
  *
  * eflags는 이 포인터에 필요한 기능 플래그를 나타낸다(포인터마다 다를 수
@@ -96,9 +84,9 @@ typedef struct
  *
  * eof_reached는 포인터가 EOF로 이동했을 때, 예컨대 정방향 읽기가 다음
  * 튜플을 가져오지 못했을 때 true로 설정된다.  이것이 true인 동안 포인터의
- * 읽기 위치는 암묵적으로 쓰기 위치와 같으며, row/current/file/offset을
- * 유지하지 않는다.  이 규칙 덕분에 쓸 때마다 그런 읽기 포인터를 갱신하지
- * 않아도 된다.
+ * 읽기 위치는 암묵적으로 쓰기 위치와 같으며, row/current/pos를 유지하지
+ * 않는다.  이 규칙 덕분에 쓸 때마다 그런 읽기 포인터를 갱신하지 않아도
+ * 된다.
  *
  * row는 이 포인터가 다음에 읽을 레코드의 절대 행 번호로, tuplestore 생성
  * 또는 tuplestore_clear() 이후 처음 삽입된 레코드를 0으로 하여 센다.
@@ -108,13 +96,12 @@ typedef struct
  * current는 INMEM 상태에서만 유효하다: 메모리 내 배열에 대한 인덱스로
  * 나타낸 포인터의 현재 읽기 위치이다.
  *
- * file/offset은 INMEM이 아닌 상태에서 유효하다: 하위 BufFile에서의 포인터의
- * 현재 읽기 위치를 나타낸다.  WRITEFILE 상태에서는 모든 포인터의 file/offset
- * 필드가 유효하다.  READFILE 상태에서는 비활성 읽기 포인터의 file/offset이
- * 유효하지만, 활성 읽기 포인터는 암묵적으로 임시 파일의 seek 위치와 같은
- * 위치를 가지며, 그 file/offset 필드는 갱신하지 않는다.  undo_failed_put()이
- * 도중에 실패한 덤프를 마칠 때까지, 아직 메모리에 있는 행에 놓인 포인터는
- * 계속 current를 사용한다.
+ * pos는 INMEM이 아닌 상태에서 유효하다: 하위 BufFile에서의 포인터의 현재
+ * 읽기 위치이다.  WRITEFILE 상태에서는 모든 포인터의 pos 필드가 유효하다.
+ * READFILE 상태에서는 비활성 읽기 포인터의 pos가 유효하지만, 활성 읽기
+ * 포인터는 암묵적으로 임시 파일의 seek 위치와 같은 위치를 가지며, 그 pos
+ * 필드는 갱신하지 않는다.  undo_failed_put()이 도중에 실패한 덤프를 마칠
+ * 때까지, 아직 메모리에 있는 행에 놓인 포인터는 계속 current를 사용한다.
  */
 typedef struct
 {
@@ -122,15 +109,14 @@ typedef struct
 	bool		eof_reached;	/* read has reached EOF */
 	int64		heldblk;		/* BufFile에서 점유한 파일 블록, 없으면 -1 */
 	/* 파일 위치 backlenpos 바로 앞의 길이 워드; 없으면 -1 */
-	TSFilePos	backlenpos;
+	int64		backlenpos;
 	unsigned int backlen;
 	/* remaining fields are only valid when !eof_reached */
 	int64		row;			/* next absolute row number to read */
 	/* fields only valid in INMEM state: */
 	int			current;		/* next array index to read */
 	/* fields only valid in WRITEFILE/READFILE state: */
-	int			file;			/* temp file# */
-	pgoff_t		offset;			/* byte offset in file */
+	int64		pos;			/* 임시 파일 내 바이트 위치 */
 } TSReadPointer;
 
 /*
@@ -221,21 +207,12 @@ struct Tuplestorestate
 	int64		rowstrimmed;	/* number of rows trimmed so far */
 
 	/*
-	 * These variables are used to keep track of the current read and write
-	 * positions; the read positions are in the read pointers.
-	 *
-	 * In state WRITEFILE, the current file seek position is the write point;
-	 * in state READFILE, the write position is remembered in writepos_xxx.
-	 * (The write position is the same as EOF, but since BufFileSeek doesn't
-	 * currently implement SEEK_END, we have to remember it explicitly.)
+	 * 읽기 위치는 읽기 포인터에 있다.  쓰기 위치는 항상 파일의 끝이다.
 	 */
 	TSReadPointer *readptrs;	/* array of read pointers */
 	int			activeptr;		/* index of the active read pointer */
 	int			readptrcount;	/* number of pointers currently valid */
 	int			readptrsize;	/* allocated length of readptrs array */
-
-	int			writepos_file;	/* file# (valid if READFILE state) */
-	pgoff_t		writepos_offset;	/* offset (valid if READFILE state) */
 
 	/*
 	 * 파일 상태에서 posindex[idx]는 절대 행 rowstrimmed + (idx << posshift)의
@@ -243,7 +220,7 @@ struct Tuplestorestate
 	 * availMem에 계상된다.  64비트 빌드에서는 memtuples 배열을 넘겨받는
 	 * 것으로 시작한다.  파일 상태에서는 늘 NULL이 아니다.
 	 */
-	TSFilePos  *posindex;		/* (1 << posshift)번째 행마다의 위치 */
+	int64	   *posindex;		/* (1 << posshift)번째 행마다의 위치 */
 	int			posindexsize;	/* posindex 배열의 할당된 길이 */
 	int			posshift;		/* posindex 항목 사이 행 수의 log2 */
 
@@ -256,8 +233,7 @@ struct Tuplestorestate
 	 * 위해 둘 중 어느 것이든 설정된 채로 남길 수 있다.  진행 중인 put이
 	 * 없으면 둘은 -1과 NULL이다.
 	 */
-	int			putstart_file;
-	pgoff_t		putstart_offset;
+	int64		putstart;
 	void	   *puttuple;
 };
 
@@ -283,12 +259,11 @@ struct Tuplestorestate
 #define FREEMEM(state,amt)	((state)->availMem += (amt))
 
 /*
- * 도중에 실패한 put으로, undo_failed_put()이 할 일이 남은 상태: 해제할 그
- * 튜플, putstart_file로 잘라낼 쓰기, 또는 덤프가 파일에 다 쓰지 못한 메모리의
- * 행들(끝난 덤프는 memtuples를 NULL로 남긴다).
+ * put이 도중에 실패해서 undo_failed_put()이 할 일이 남았는가?  putstart,
+ * puttuple, memtuples 참조.
  */
 #define PUT_FAILED(state) \
-	((state)->puttuple != NULL || (state)->putstart_file >= 0 || \
+	((state)->puttuple != NULL || (state)->putstart >= 0 || \
 	 ((state)->status != TSS_INMEM && (state)->memtuples != NULL))
 
 /*--------------------
@@ -344,8 +319,7 @@ static void dumptuples(Tuplestorestate *state);
 static void begin_posindex(Tuplestorestate *state);
 static void end_posindex(Tuplestorestate *state);
 static void grow_posindex(Tuplestorestate *state);
-static TSFilePos tell_tuple_pos(Tuplestorestate *state);
-static void note_tuple_pos(Tuplestorestate *state, int64 row, TSFilePos pos);
+static void note_tuple_pos(Tuplestorestate *state, int64 row, int64 pos);
 static void seek_nearest_known(Tuplestorestate *state, int64 row);
 static void release_heldtuple(Tuplestorestate *state);
 static void switch_to_readfile(Tuplestorestate *state);
@@ -387,7 +361,7 @@ tuplestore_begin_common(int eflags, bool interXact, int maxKBytes)
 	state->status = TSS_INMEM;
 	state->eflags = eflags;
 	state->interXact = interXact;
-	state->putstart_file = -1;
+	state->putstart = -1;
 	state->usedDisk = false;
 	state->maxSpace = 0;
 	state->allowedMem = maxKBytes * (int64) 1024;
@@ -427,7 +401,7 @@ tuplestore_begin_common(int eflags, bool interXact, int maxKBytes)
 	state->readptrs[0].row = 0;
 	state->readptrs[0].current = 0;
 	state->readptrs[0].heldblk = -1;
-	state->readptrs[0].backlenpos.file = -1;
+	state->readptrs[0].backlenpos = -1;
 	state->writeblk = -1;
 
 	return state;
@@ -548,9 +522,8 @@ tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 	if (state->status == TSS_READFILE &&
 		state->activeptr == 0 &&
 		!state->readptrs[0].eof_reached)
-		BufFileTell(state->myfile,
-					&state->readptrs[state->readptrcount].file,
-					&state->readptrs[state->readptrcount].offset);
+		state->readptrs[state->readptrcount].pos =
+			BufFileTellPos(state->myfile);
 
 	state->eflags |= eflags;
 
@@ -593,7 +566,7 @@ tuplestore_clear(Tuplestorestate *state)
 	state->myfile = NULL;
 	end_posindex(state);
 	forget_held_blocks(state);
-	state->putstart_file = -1;
+	state->putstart = -1;
 
 #ifdef USE_ASSERT_CHECKING
 	{
@@ -706,38 +679,21 @@ tuplestore_select_read_pointer(Tuplestorestate *state, int ptr)
 			 * become inactive.
 			 */
 			if (!oldptr->eof_reached)
-				BufFileTell(state->myfile,
-							&oldptr->file,
-							&oldptr->offset);
+				oldptr->pos = BufFileTellPos(state->myfile);
 			hold_block(state, state->activeptr, oldptr->eof_reached ? -1 :
 					   BufFileTellBlock(state->myfile));
 
 			/*
-			 * We have to make the temp file's seek position equal to the
-			 * logical position of the new read pointer.  In eof_reached
-			 * state, that's the EOF, which we have available from the saved
-			 * write position.
+			 * 임시 파일의 seek 위치를 새 읽기 포인터의 논리 위치와 같게
+			 * 만들어야 한다.  eof_reached 상태에서는 그것이 EOF이다.
 			 */
-			if (readptr->eof_reached)
-			{
-				if (BufFileSeek(state->myfile,
-								state->writepos_file,
-								state->writepos_offset,
-								SEEK_SET) != 0)
-					ereport(ERROR,
-							(errcode_for_file_access(),
-							 errmsg("could not seek in tuplestore temporary file")));
-			}
-			else
-			{
-				if (BufFileSeek(state->myfile,
-								readptr->file,
-								readptr->offset,
-								SEEK_SET) != 0)
-					ereport(ERROR,
-							(errcode_for_file_access(),
-							 errmsg("could not seek in tuplestore temporary file")));
-			}
+			if (BufFileSeekPos(state->myfile,
+							   readptr->eof_reached ?
+							   BufFileSize(state->myfile) : readptr->pos,
+							   SEEK_SET) != 0)
+				ereport(ERROR,
+						(errcode_for_file_access(),
+						 errmsg("could not seek in tuplestore temporary file")));
 			break;
 		default:
 			elog(ERROR, "invalid tuplestore state");
@@ -995,7 +951,7 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 {
 	TSReadPointer *readptr;
 	int			i;
-	TSFilePos	start;
+	int64		start;
 	int64		startblk;
 
 	check_read_pointer_rows(state);
@@ -1099,15 +1055,13 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 			 * Switch from reading to writing.
 			 */
 			if (!state->readptrs[state->activeptr].eof_reached)
-				BufFileTell(state->myfile,
-							&state->readptrs[state->activeptr].file,
-							&state->readptrs[state->activeptr].offset);
+				state->readptrs[state->activeptr].pos =
+					BufFileTellPos(state->myfile);
 			hold_block(state, state->activeptr,
 					   state->readptrs[state->activeptr].eof_reached ? -1 :
 					   BufFileTellBlock(state->myfile));
-			if (BufFileSeek(state->myfile,
-							state->writepos_file, state->writepos_offset,
-							SEEK_SET) != 0)
+			if (BufFileSeekPos(state->myfile, BufFileSize(state->myfile),
+							   SEEK_SET) != 0)
 				ereport(ERROR,
 						(errcode_for_file_access(),
 						 errmsg("could not seek in tuplestore temporary file")));
@@ -1124,11 +1078,10 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 			 * 않는다.  그래야 실패한 쓰기를 파일을 시작 위치로 잘라내서 되돌릴
 			 * 수 있다.
 			 */
-			start = tell_tuple_pos(state);
+			start = BufFileTellPos(state->myfile);
 			startblk = BufFileTellBlock(state->myfile);
 			follow_block(state, -1, startblk);
-			state->putstart_file = start.file;
-			state->putstart_offset = start.offset;
+			state->putstart = start;
 			state->puttuple = tuple;
 			WRITETUP(state, tuple);
 			state->puttuple = NULL;
@@ -1144,14 +1097,13 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 				{
 					readptr->eof_reached = false;
 					readptr->row = state->tuples;
-					readptr->file = start.file;
-					readptr->offset = start.offset;
+					readptr->pos = start;
 					hold_block(state, i, startblk);
 				}
 			}
 
 			state->tuples++;
-			state->putstart_file = -1;
+			state->putstart = -1;
 			break;
 		default:
 			elog(ERROR, "invalid tuplestore state");
@@ -1245,7 +1197,7 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 					/* 여기서의 역방향 가져오기는 이 길이로 시작한다 */
 					if (state->backward)
 					{
-						readptr->backlenpos = tell_tuple_pos(state);
+						readptr->backlenpos = BufFileTellPos(state->myfile);
 						readptr->backlen = tuplen;
 					}
 					readptr->row++;
@@ -1535,7 +1487,7 @@ tuplestore_seek(Tuplestorestate *state, int64 row)
 /*
  * dumptuples - 메모리에서 튜플을 제거하고 테이프에 쓴다
  *
- * 부수 효과로, 각 읽기 포인터의 위치를 "current" 형식에서 파일/오프셋 형식으로
+ * 부수 효과로, 각 읽기 포인터의 위치를 "current" 형식에서 파일 위치 형식으로
  * 변환해야 한다.  단 eof_reached 포인터는 상태를 바꿀 필요가 없다.  또한
  * posindex가 유지하는 행들의 파일 위치를 기록한다.
  */
@@ -1551,8 +1503,8 @@ dumptuples(Tuplestorestate *state)
 
 	for (i = state->memtupdeleted;; i++)
 	{
+		int64		pos = BufFileTellPos(state->myfile);
 		TSReadPointer *readptr = state->readptrs;
-		TSFilePos	pos;
 		int64		blk = BufFileTellBlock(state->myfile);
 		bool		here = false;
 		int			j;
@@ -1561,8 +1513,7 @@ dumptuples(Tuplestorestate *state)
 		{
 			if (i == readptr->current && !readptr->eof_reached)
 			{
-				BufFileTell(state->myfile,
-							&readptr->file, &readptr->offset);
+				readptr->pos = pos;
 				here = true;
 			}
 		}
@@ -1587,11 +1538,9 @@ dumptuples(Tuplestorestate *state)
 #endif
 
 		/* 실패한 쓰기는 행이 시작되는 곳까지 잘라낸다 */
-		pos = tell_tuple_pos(state);
-		state->putstart_file = pos.file;
-		state->putstart_offset = pos.offset;
+		state->putstart = pos;
 		WRITETUP(state, state->memtuples[i]);
-		state->putstart_file = -1;
+		state->putstart = -1;
 
 		/* 이제 블록이 버퍼에 들 수 있으므로 이 행의 포인터들이 점유한다 */
 		if (here)
@@ -1641,14 +1590,14 @@ begin_posindex(Tuplestorestate *state)
 	Assert(state->posindex == NULL);
 
 #if SIZEOF_VOID_P >= 8
-	StaticAssertStmt(sizeof(TSFilePos) <= sizeof(void *),
+	StaticAssertStmt(sizeof(int64) <= sizeof(void *),
 					 "posindex entries must fit memtuples slots");
 	state->posindex = (void *) state->memtuples;
 	state->posindexsize = state->memtupsize;
 #else
 	/* 첫 행에는 항상 항목이 필요하므로 availMem과 대조하지 않는다 */
 	state->posindex = MemoryContextAlloc(state->context->parent, 64);
-	state->posindexsize = 64 / sizeof(TSFilePos);
+	state->posindexsize = 64 / sizeof(int64);
 	USEMEM(state, GetMemoryChunkSpace(state->posindex));
 #endif
 	state->posshift = 0;
@@ -1689,15 +1638,15 @@ grow_posindex(Tuplestorestate *state)
 
 	/* repalloc은 차이만큼만 더한다. 청크 헤더를 위한 공간을 남긴다 */
 	newsize = state->posindexsize +
-		(state->availMem - POSINDEX_CHUNK_SLOP) / (int64) sizeof(TSFilePos);
+		(state->availMem - POSINDEX_CHUNK_SLOP) / (int64) sizeof(int64);
 	newsize = Min(newsize, 2 * (int64) state->posindexsize);
-	newsize = Min(newsize, (int64) (MaxAllocSize / sizeof(TSFilePos)));
+	newsize = Min(newsize, (int64) (MaxAllocSize / sizeof(int64)));
 
 	if (newsize > state->posindexsize)
 	{
 		int64		oldspace = GetMemoryChunkSpace(state->posindex);
 
-		state->posindex = repalloc_array(state->posindex, TSFilePos, newsize);
+		state->posindex = repalloc_array(state->posindex, int64, newsize);
 		FREEMEM(state, oldspace);
 		USEMEM(state, GetMemoryChunkSpace(state->posindex));
 		state->posindexsize = (int) newsize;
@@ -1712,25 +1661,6 @@ grow_posindex(Tuplestorestate *state)
 }
 
 /*
- * tell_tuple_pos - 다음 행이 시작될 파일 위치
- */
-static TSFilePos
-tell_tuple_pos(Tuplestorestate *state)
-{
-	TSFilePos	pos;
-	int			file;
-	pgoff_t		offset;
-
-	BufFileTell(state->myfile, &file, &offset);
-	if (offset < 0 || offset > PG_UINT32_MAX)
-		elog(ERROR, "tuplestore temporary file offset %lld out of range",
-			 (long long) offset);
-	pos.file = file;
-	pos.offset = (uint32) offset;
-	return pos;
-}
-
-/*
  * note_tuple_pos - 행이 파일 위치 "pos"에서 시작함을 기록한다
  *
  * 호출자는 TUPPOS_WANTED를 먼저 검사한다.  조회는 state->tuples 위치 또는 그
@@ -1738,7 +1668,7 @@ tell_tuple_pos(Tuplestorestate *state)
  * 항목이 남지 않는다.
  */
 static void
-note_tuple_pos(Tuplestorestate *state, int64 row, TSFilePos pos)
+note_tuple_pos(Tuplestorestate *state, int64 row, int64 pos)
 {
 	int64		nrows = row - state->rowstrimmed;	/* 그 앞의 행들 */
 	int64		idx;
@@ -1777,10 +1707,9 @@ jump_steps(Tuplestorestate *state, int64 from, int64 target)
  * seek_nearest_known - 스텝이 줄어들면 활성 읽기 포인터를 "row" 근처의
  * 알려진 파일 위치로 점프시킨다. 나머지는 호출자가 차례로 이동한다
  *
- * 알려진 위치는 목표 양쪽의 색인 항목(끝은 쓰기 위치가 대신한다)과 다른 읽기
- * 포인터들이다.  그중 jump_steps가 가장 적은 것을 사용하되, 포인터가 있는
- * 곳에서 차례로 이동하는 것이 더 많이 들지 않으면 사용하지 않는다.  역방향
- * 이동은 스텝 비용이 더 크므로 동점이면 진다.
+ * 알려진 위치는 목표 양쪽의 색인 항목과 다른 읽기 포인터들이다.  그중
+ * jump_steps가 가장 적은 것을 사용하되, 현재 위치에서 차례로 이동하는 비용이
+ * 더 크지 않으면 사용하지 않는다.
  */
 static void
 seek_nearest_known(Tuplestorestate *state, int64 row)
@@ -1791,10 +1720,9 @@ seek_nearest_known(Tuplestorestate *state, int64 row)
 	int64		next;
 	int64		start;
 	int64		steps;
+	int64		pos;
 	int64		cur;
 	int			anchor = -1;
-	int			file;
-	pgoff_t		offset;
 
 	/* target 위치 또는 그 앞의 항목과 그 다음 항목(없으면 끝)의 행 */
 	Assert(state->posindex != NULL);
@@ -1851,27 +1779,20 @@ seek_nearest_known(Tuplestorestate *state, int64 row)
 	if (target >= readptr->row ? cur <= steps : cur < steps)
 		return;
 
-	/* 끝에는 색인 항목이 없으므로, 그 위치는 쓰기 위치이다 */
+	/* 끝에는 색인 항목이 없으므로, 그 위치는 파일의 끝이다 */
 	if (anchor >= 0)
-	{
-		file = state->readptrs[anchor].file;
-		offset = state->readptrs[anchor].offset;
-	}
+		pos = state->readptrs[anchor].pos;
 	else if (start == state->tuples)
-	{
-		file = state->writepos_file;
-		offset = state->writepos_offset;
-	}
+		pos = BufFileSize(state->myfile);
 	else
 	{
 		int64		idx = (start - state->rowstrimmed) >> state->posshift;
 
 		Assert(idx < state->posindexsize);
-		file = state->posindex[idx].file;
-		offset = state->posindex[idx].offset;
+		pos = state->posindex[idx];
 	}
 
-	if (BufFileSeek(state->myfile, file, offset, SEEK_SET) != 0)
+	if (BufFileSeekPos(state->myfile, pos, SEEK_SET) != 0)
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not seek in tuplestore temporary file")));
@@ -1892,9 +1813,9 @@ release_heldtuple(Tuplestorestate *state)
 }
 
 /*
- * switch_to_readfile - switch from state TSS_WRITEFILE to TSS_READFILE
+ * switch_to_readfile - 상태 TSS_WRITEFILE에서 TSS_READFILE로 전환한다
  *
- * Save the write position and seek to the active read pointer's position.
+ * 활성 읽기 포인터의 위치가 끝이 아니면 그 위치로 seek한다.
  */
 static void
 switch_to_readfile(Tuplestorestate *state)
@@ -1904,13 +1825,9 @@ switch_to_readfile(Tuplestorestate *state)
 	Assert(state->status == TSS_WRITEFILE);
 	if (unlikely(PUT_FAILED(state)))
 		undo_failed_put(state);
-	BufFileTell(state->myfile,
-				&state->writepos_file, &state->writepos_offset);
 	hold_block(state, -1, BufFileTellBlock(state->myfile));
 	if (!readptr->eof_reached)
-		if (BufFileSeek(state->myfile,
-						readptr->file, readptr->offset,
-						SEEK_SET) != 0)
+		if (BufFileSeekPos(state->myfile, readptr->pos, SEEK_SET) != 0)
 			ereport(ERROR,
 					(errcode_for_file_access(),
 					 errmsg("could not seek in tuplestore temporary file")));
@@ -1940,16 +1857,14 @@ undo_failed_put(Tuplestorestate *state)
 
 	/* 파일 상태에는 늘 색인이 있고, 실패한 덤프도 빠진 항목을 남기지 않는다 */
 	Assert(state->posindex != NULL);
-	if (state->putstart_file >= 0)
+	if (state->putstart >= 0)
 	{
-		BufFileTruncateTemp(state->myfile, state->putstart_file,
-							state->putstart_offset);
-		if (BufFileSeek(state->myfile, state->putstart_file,
-						state->putstart_offset, SEEK_SET) != 0)
+		BufFileTruncateTempPos(state->myfile, state->putstart);
+		if (BufFileSeekPos(state->myfile, state->putstart, SEEK_SET) != 0)
 			ereport(ERROR,
 					(errcode_for_file_access(),
 					 errmsg("could not seek in tuplestore temporary file")));
-		state->putstart_file = -1;
+		state->putstart = -1;
 	}
 	if (state->memtuples != NULL)
 		dumptuples(state);
@@ -1964,7 +1879,7 @@ static bool
 step_record_forward(Tuplestorestate *state)
 {
 	unsigned int tuplen = getlen(state, true);
-	pgoff_t		rest;
+	int64		rest;
 
 	if (tuplen == 0)
 		return false;
@@ -1972,7 +1887,7 @@ step_record_forward(Tuplestorestate *state)
 		rest = tuplen;
 	else
 		rest = tuplen - sizeof(unsigned int);
-	if (BufFileSeek(state->myfile, 0, rest, SEEK_CUR) != 0)
+	if (BufFileSeekPos(state->myfile, rest, SEEK_CUR) != 0)
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not seek in tuplestore temporary file")));
@@ -1992,9 +1907,9 @@ step_record_backward(Tuplestorestate *state)
 	Assert(state->backward);
 	if ((tuplen = getlen(state, false)) == 0)
 		return false;
-	if (BufFileSeek(state->myfile, 0,
-					-(pgoff_t) (tuplen + sizeof(unsigned int)),
-					SEEK_CUR) != 0)
+	if (BufFileSeekPos(state->myfile,
+					   -(int64) (tuplen + sizeof(unsigned int)),
+					   SEEK_CUR) != 0)
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not seek in tuplestore temporary file")));
@@ -2026,14 +1941,13 @@ tuplestore_rescan(Tuplestorestate *state)
 				undo_failed_put(state);
 			readptr->eof_reached = false;
 			readptr->row = 0;
-			readptr->file = 0;
-			readptr->offset = 0;
+			readptr->pos = 0;
 			hold_block(state, state->activeptr, 0);
 			break;
 		case TSS_READFILE:
 			readptr->eof_reached = false;
 			readptr->row = 0;
-			if (BufFileSeek(state->myfile, 0, 0, SEEK_SET) != 0)
+			if (BufFileSeekPos(state->myfile, 0, SEEK_SET) != 0)
 				ereport(ERROR,
 						(errcode_for_file_access(),
 						 errmsg("could not seek in tuplestore temporary file")));
@@ -2100,32 +2014,18 @@ tuplestore_copy_read_pointer(Tuplestorestate *state,
 			 */
 			if (destptr == state->activeptr)
 			{
-				if (dptr->eof_reached)
-				{
-					if (BufFileSeek(state->myfile,
-									state->writepos_file,
-									state->writepos_offset,
-									SEEK_SET) != 0)
-						ereport(ERROR,
-								(errcode_for_file_access(),
-								 errmsg("could not seek in tuplestore temporary file")));
-				}
-				else
-				{
-					if (BufFileSeek(state->myfile,
-									dptr->file, dptr->offset,
-									SEEK_SET) != 0)
-						ereport(ERROR,
-								(errcode_for_file_access(),
-								 errmsg("could not seek in tuplestore temporary file")));
-				}
+				if (BufFileSeekPos(state->myfile,
+								   dptr->eof_reached ?
+								   BufFileSize(state->myfile) : dptr->pos,
+								   SEEK_SET) != 0)
+					ereport(ERROR,
+							(errcode_for_file_access(),
+							 errmsg("could not seek in tuplestore temporary file")));
 			}
 			else if (srcptr == state->activeptr)
 			{
 				if (!dptr->eof_reached)
-					BufFileTell(state->myfile,
-								&dptr->file,
-								&dptr->offset);
+					dptr->pos = BufFileTellPos(state->myfile);
 			}
 			break;
 		default:
@@ -2387,7 +2287,7 @@ forget_held_blocks(Tuplestorestate *state)
 	for (int i = 0; i < state->readptrcount; i++)
 	{
 		state->readptrs[i].heldblk = -1;
-		state->readptrs[i].backlenpos.file = -1;
+		state->readptrs[i].backlenpos = -1;
 	}
 	state->writeblk = -1;
 }
@@ -2466,15 +2366,14 @@ getlen(Tuplestorestate *state, bool forward)
 		nbytes = BufFileReadMaybeEOF(state->myfile, &len, sizeof(len), true);
 	else
 	{
-		TSFilePos	pos = tell_tuple_pos(state);
+		int64		pos = BufFileTellPos(state->myfile);
 
 		/*
 		 * 여기서 전에 읽은 워드는 여전히 유효하다.  파일은 읽은 부분 아래로는
 		 * 결코 잘리지 않기 때문이다.  이것을 다시 읽지 않으므로, 역방향 스캔은
 		 * 위치 앞의 튜플을 읽고 나면 그 위치의 블록을 놓아줄 수 있다.
 		 */
-		if (pos.file == readptr->backlenpos.file &&
-			pos.offset == readptr->backlenpos.offset)
+		if (pos == readptr->backlenpos)
 			return readptr->backlen;
 		nbytes = BufFilePeekBackward(state->myfile, &len, sizeof(len), 0);
 		if (nbytes != 0)

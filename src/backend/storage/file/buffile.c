@@ -1504,6 +1504,7 @@ BufFileSeekPos(BufFile *file, int64 offset, int whence)
  *
  * BufFileSeekPos()와 같지만, 절대 위치를 세그먼트 번호와 그 안의 오프셋으로
  * 받는다.  상대 seek는 오프셋만 사용하고, 끝으로의 seek는 둘 다 무시한다.
+ * 코어 밖 호출자를 위해 남겨 둔다.
  */
 int
 BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence)
@@ -1544,6 +1545,7 @@ BufFileTellPos(BufFile *file)
  * BufFileTellPos()와 같지만, 세그먼트 번호와 그 안의 오프셋으로 나타낸다.
  * 오프셋은 항상 MAX_PHYSICAL_FILESIZE보다 작다: 꽉 찬 세그먼트의 끝은 다음
  * 세그먼트의 시작으로 보고되며, 그 세그먼트는 아직 존재하지 않을 수 있다.
+ * 코어 밖 호출자를 위해 남겨 둔다.
  */
 void
 BufFileTell(BufFile *file, int *fileno, pgoff_t *offset)
@@ -1782,22 +1784,11 @@ BufFileTruncateTempPos(BufFile *file, int64 size)
 
 /*
  * BufFileTruncateFileSetPos()와 같지만, 크기를 세그먼트 번호와 그 안의
- * 오프셋으로 받는다.
+ * 오프셋으로 받는다.  코어 밖 호출자를 위해 남겨 둔다.
  */
 void
 BufFileTruncateFileSet(BufFile *file, int fileno, pgoff_t offset)
 {
 	Assert(fileno >= 0);
 	BufFileTruncateFileSetPos(file, BufFileLogicalPos(fileno, offset));
-}
-
-/*
- * BufFileTruncateTempPos()와 같지만, 크기를 세그먼트 번호와 그 안의
- * 오프셋으로 받는다.
- */
-void
-BufFileTruncateTemp(BufFile *file, int fileno, pgoff_t offset)
-{
-	Assert(fileno >= 0);
-	BufFileTruncateTempPos(file, BufFileLogicalPos(fileno, offset));
 }
