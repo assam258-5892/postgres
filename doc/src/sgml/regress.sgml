@@ -378,6 +378,28 @@ make check-world PG_TEST_EXTRA='kerberos ldap ssl load_balance libpq_encryption'
     </varlistentry>
 
     <varlistentry>
+     <term><literal>spill_bench</literal></term>
+     <listitem>
+      <para>
+       <filename>src/test/modules/test_spill</filename>의 벤치마크를 실행한다.
+       이 벤치마크는 임시 파일로 넘치는 쿼리의 시간을 잰다.
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry>
+     <term><literal>spill_stress</literal></term>
+     <listitem>
+      <para>
+       <filename>src/test/modules/test_spill</filename>에서 무작위 연산으로
+       임시 파일, tuplestore와 그 호출자를 검사하는 테스트와, 1GB 세그먼트의
+       끝 근처를 다루는 고정된 케이스를 실행한다.
+       이 테스트는 수 기가바이트의 임시 파일을 쓴다.
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry>
      <term><literal>ssl</literal></term>
      <listitem>
       <para>

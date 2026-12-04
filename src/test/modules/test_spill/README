@@ -1,0 +1,83 @@
+test_spill
+==========
+
+work_mem이 부족할 때 임시 파일로 넘치는 코드에 대한 테스트다: BufFile,
+tuplestore, 그리고 이들을 사용하는 윈도우 절, 커서와 기타 호출자.
+t/001_semantics.pl을 빼면 너무 느리거나 빌드에 너무 많이 의존해서 기본으로는
+실행하지 않으며, PG_TEST_EXTRA가 이들을 지정할 때만 실행한다.
+
+t/001_semantics.pl은 기본으로 실행한다.  파일이 담고 있는 메모리처럼 스트레스
+테스트가 다루지 못하는 BufFile 동작과, temp_file_limit에서 put이 실패한 뒤에도
+tuplestore를 계속 사용할 수 있는지를 검사하고, 하나라도 성립하지 않으면
+실패한다.  세그먼트의 1GB 끝 근처에 쓰는 검사는 sparse 파일이 없는 파일
+시스템에서 그만큼 디스크를 쓰므로 PG_TEST_EXTRA=spill_stress일 때만 실행한다.
+
+t/002_stress.pl은 PG_TEST_EXTRA=spill_stress일 때 실행한다.  임시 BufFile과
+fileset BufFile에 대한 무작위 연산을, 파일 시작 근처와 첫 1GB 세그먼트의 끝
+주변에서 메모리 내 모델과 대조해 검사한다; 후자는 시드마다 약 1GB를 쓴다.
+메모리에 머무는 tuplestore와 넘치는 tuplestore에 대한 무작위 호출을 서로
+대조해 검사한다.  SPILL_STRESS_SEEDS, SPILL_STRESS_BOUNDARY_SEEDS,
+SPILL_STRESS_OPS가 그 규모를 정한다.  각 행의 첫 실패는 그것을 재현하는
+구문과 함께 기록된다.
+
+t/003_window.pl은 PG_TEST_EXTRA=spill_stress일 때 실행한다.  무작위 윈도우
+쿼리(프레임 모드, 경계, 제외, 파티셔닝, 함수)와 고정된 커서, CTE, 전이
+테이블, 다수 읽기 포인터, 넓은 해시 조인 시나리오는 넘치게 되는 work_mem
+64kB와 1GB에서 같은 결과를 내야 한다.  SPILL_WINDOW_QUERIES와
+SPILL_WINDOW_SEED가 무작위 쿼리를 정한다.
+
+t/004_bench.pl은 PG_TEST_EXTRA=spill_bench일 때 실행하며, assertion 없는
+빌드에서 실행하는 것이 가장 좋다.  넘치는 쿼리의 시간을 잰다;
+SPILL_BENCH_RUNS가 케이스당 실행 횟수를 정한다.  케이스 이름은 영역별로
+붙는다:
+
+    W   움직이는 윈도우 프레임: ROWS 프레임에 대한 max와 sum, 무작위 lag
+    L   한 쌍부터 140쌍까지의 lag와 lead, 위에 LIMIT가 있는 케이스 하나
+    C   FETCH ABSOLUTE, RELATIVE, MOVE, FIRST로 이동하는 holdable 커서와,
+        블록 경계를 가로지르는 FETCH PRIOR/NEXT 쌍
+    F   holdable 커서에 대한 FETCH NEXT(홀수)와 PRIOR(짝수) 루프
+    T   큰 튜플(5kB에서 64kB)로 된 CTE
+    A   넘치는 해시 집계
+    H   해시 조인; H3부터 H5까지는 temp_file_extra_buffers가 있으면 이를 설정한다
+    R   머지 조인의 양쪽이 읽는 CTE, 한쪽이 같은 키 그룹 하나만큼 다른
+        쪽보다 앞선다
+    M   내부 쪽이 파일로 넘친 같은 키 그룹들을 거슬러 가는 머지 조인
+    S   대조군인 정렬과 기타 단순 스캔
+
+각 테스트는 정렬된 텍스트로 된 요약을 <kind>-<label>.txt라는 이름으로
+자신의 tmp_check 디렉터리(meson 빌드에서는 testrun/test_spill/<test>/data)
+아래나, 존재하는 디렉터리를 절대 경로로 준 SPILL_RESULT_DIR(테스트는
+자기 디렉터리에서 돈다) 아래에 쓴다.  SPILL_LABEL이 레이블을 정하며
+기본값은 "run"이다; 한 SPILL_RESULT_DIR에 여러 실행을 모을 때는 실행마다
+고유한 레이블을 준다.  예를 들어 bench-run.txt는 다음과 같다:
+
+    # test_spill bench
+    # label    run
+    # version  PostgreSQL 20devel on aarch64-darwin, ...
+    # when     2026-12-03 22:40:00
+    # runs     5
+
+    case  median_ms  ...  result    description
+    W1        132.5  ...  4f1c2a9b  window max, 2000 PRECEDING, 4k rows, 64kB
+    F2         36.4  ...  9d03e7aa  FETCH PRIOR loop, 200k x 100B, 64kB
+
+여기서 생략한 열은 min_ms, max_ms, temp_read, temp_written이다.
+
+"result"는 버전들이 일치하는지 보기 위한 쿼리 결과의 다이제스트다.
+이런 파일 두 개를 "diff -y"로 비교한다.  빌드 디렉터리 "bld"에서, 이 모듈을
+추가하는 커밋부터 패치 시리즈의 각 스텝을 측정하려면 다음과 같이 한다.
+결과는 git이 무시하고 rebase가 건드리지 않는 빌드 디렉터리 아래에 모은다
+(testrun/은 실행할 때마다 그 테스트의 디렉터리를 지우므로 쓸 수 없다):
+
+    mkdir -p bld/spill
+    git rebase -x 'ninja -C bld && meson test -C bld -q --suite setup &&
+        PG_TEST_EXTRA=spill_bench SPILL_RESULT_DIR=$PWD/bld/spill \
+        SPILL_LABEL=$(git rev-parse --short HEAD) \
+        meson test -C bld --suite test_spill --timeout-multiplier 0' \
+        <the commit before it>
+
+벤치마크는 meson의 테스트 시간 한도보다 오래 걸릴 수 있으며,
+--timeout-multiplier 0이 그 한도를 끈다.
+
+시간은 실행마다 다르다.  스텝들을 비교하려면 시리즈를 여러 번 측정하되
+매번 다른 스텝에서 시작하고, 그 회차들에 걸친 중앙값을 비교한다.
