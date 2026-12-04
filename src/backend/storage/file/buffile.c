@@ -87,9 +87,11 @@
 /*
  * We break BufFiles into gigabyte-sized segments, regardless of RELSEG_SIZE.
  * The reason is that we'd like large BufFiles to be spread across multiple
- * tablespaces when available.
+ * tablespaces when available.  The size is a power of two, so a position
+ * splits into a segment number and an offset by shifting and masking.
  */
-#define MAX_PHYSICAL_FILESIZE	0x40000000
+#define BUFFILE_SEG_SHIFT		30
+#define MAX_PHYSICAL_FILESIZE	((pgoff_t) 1 << BUFFILE_SEG_SHIFT)
 #define BUFFILE_SEG_SIZE		(MAX_PHYSICAL_FILESIZE / BLCKSZ)
 
 /* A buffer holds one block, so it never crosses a segment */
@@ -98,12 +100,13 @@ StaticAssertDecl(MAX_PHYSICAL_FILESIZE % BLCKSZ == 0,
 
 /*
  * Positions are kept as byte offsets within the logical file, which runs
- * through the segments one after another.
+ * through the segments one after another.  They are never negative, and
+ * neither is a segment number.
  */
 #define BufFileLogicalPos(fileno, offset) \
-	((int64) (fileno) * MAX_PHYSICAL_FILESIZE + (offset))
-#define BufFilePosFile(lpos)	((int) ((lpos) / MAX_PHYSICAL_FILESIZE))
-#define BufFilePosOffset(lpos)	((pgoff_t) ((lpos) % MAX_PHYSICAL_FILESIZE))
+	(((int64) (fileno) << BUFFILE_SEG_SHIFT) + (offset))
+#define BufFilePosFile(lpos)	((int) ((lpos) >> BUFFILE_SEG_SHIFT))
+#define BufFilePosOffset(lpos)	((pgoff_t) ((lpos) & (MAX_PHYSICAL_FILESIZE - 1)))
 #define BufFileBlockStart(blkno)	((int64) (blkno) * BLCKSZ)
 
 /* The farthest position, so that a segment number fits in an int */
@@ -1457,41 +1460,34 @@ BufFileFlush(BufFile *file)
 }
 
 /*
- * BufFileSeek
+ * BufFileSeekPos
  *
- * Like fseek(), except that target position needs two values in order to
- * work when logical filesize exceeds maximum value representable by pgoff_t.
- * We do not support relative seeks across more than that, however.  No data
- * is read or written.  Any position up to BUFFILE_MAX_POS may be sought: a
- * read past the end gets nothing, and a write there leaves a hole, filling
- * the segments before it (see BufFileFillSegments).
+ * Like fseek(), with the offset in bytes from the start of the logical file,
+ * the current position or the end.  No data is read or written.  Any
+ * position up to BUFFILE_MAX_POS may be sought: a read past the end gets
+ * nothing, and a write there leaves a hole, filling the segments before it
+ * (see BufFileFillSegments).
  *
  * Result is 0 if OK, EOF if the position would be negative or past that
  * limit, in which case the logical position is not moved.
  */
 int
-BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence)
+BufFileSeekPos(BufFile *file, int64 offset, int whence)
 {
 	int64		newPos;
 
 	switch (whence)
 	{
 		case SEEK_SET:
-			if (fileno < 0 ||
-				pg_add_s64_overflow(BufFileLogicalPos(fileno, 0), offset,
-									&newPos))
-				return EOF;
+			newPos = offset;
 			break;
 		case SEEK_CUR:
-
-			/*
-			 * Relative seek considers only the signed offset, ignoring
-			 * fileno.
-			 */
-			newPos = file->pos + offset;
+			if (pg_add_s64_overflow(file->pos, offset, &newPos))
+				return EOF;
 			break;
 		case SEEK_END:
-			newPos = BufFileKnownSize(file);
+			if (pg_add_s64_overflow(BufFileKnownSize(file), offset, &newPos))
+				return EOF;
 			break;
 		default:
 			elog(ERROR, "invalid whence: %d", whence);
@@ -1506,8 +1502,51 @@ BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence)
 }
 
 /*
- * The offset is always less than MAX_PHYSICAL_FILESIZE: the end of a full
- * segment is reported as the start of the next one, which may not exist yet.
+ * BufFileSeek
+ *
+ * Like BufFileSeekPos(), with an absolute position given as a segment number
+ * and an offset in it.  A relative seek uses only the offset, and a seek to
+ * the end ignores it.
+ */
+int
+BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence)
+{
+	switch (whence)
+	{
+		case SEEK_SET:
+			{
+				int64		pos;
+
+				if (fileno < 0 ||
+					pg_add_s64_overflow(BufFileLogicalPos(fileno, 0), offset,
+										&pos))
+					return EOF;
+				return BufFileSeekPos(file, pos, SEEK_SET);
+			}
+		case SEEK_END:
+			return BufFileSeekPos(file, 0, SEEK_END);
+		default:
+			return BufFileSeekPos(file, offset, whence);
+	}
+}
+
+/*
+ * BufFileTellPos
+ *
+ * Like ftell(): the position in bytes from the start of the logical file.
+ */
+int64
+BufFileTellPos(BufFile *file)
+{
+	return file->pos;
+}
+
+/*
+ * BufFileTell
+ *
+ * Like BufFileTellPos(), as a segment number and an offset in it.  The offset
+ * is always less than MAX_PHYSICAL_FILESIZE: the end of a full segment is
+ * reported as the start of the next one, which may not exist yet.
  */
 void
 BufFileTell(BufFile *file, int *fileno, pgoff_t *offset)
@@ -1520,9 +1559,7 @@ BufFileTell(BufFile *file, int *fileno, pgoff_t *offset)
  * BufFileSeekBlock --- block-oriented seek
  *
  * Performs absolute seek to the start of the n'th BLCKSZ-sized block of
- * the file.  Note that users of this interface will fail if their files
- * exceed BLCKSZ * PG_INT64_MAX bytes, but that is quite a lot; we don't
- * work with tables bigger than that, either...
+ * the file.
  *
  * Result is 0 if OK, EOF if not.  Logical position is not moved if an
  * impossible seek is attempted.
@@ -1530,10 +1567,11 @@ BufFileTell(BufFile *file, int *fileno, pgoff_t *offset)
 int
 BufFileSeekBlock(BufFile *file, int64 blknum)
 {
-	return BufFileSeek(file,
-					   (int) (blknum / BUFFILE_SEG_SIZE),
-					   (pgoff_t) (blknum % BUFFILE_SEG_SIZE) * BLCKSZ,
-					   SEEK_SET);
+	int64		pos;
+
+	if (pg_mul_s64_overflow(blknum, BLCKSZ, &pos))
+		return EOF;
+	return BufFileSeekPos(file, pos, SEEK_SET);
 }
 
 /*
@@ -1565,8 +1603,7 @@ BufFileDiskSize(BufFile *file)
 						FilePathName(file->files[file->numFiles - 1]),
 						file->name)));
 
-	return ((file->numFiles - 1) * (int64) MAX_PHYSICAL_FILESIZE) +
-		lastFileSize;
+	return BufFileLogicalPos(file->numFiles - 1, lastFileSize);
 }
 
 /*
@@ -1629,24 +1666,80 @@ BufFileAppend(BufFile *target, BufFile *source)
 }
 
 /*
- * BufFileTruncateTemp
- *
- * Cut a file made by BufFileCreateTemp() back to the given fileno and offset,
- * which a caller uses to undo a write that failed part way.  Writes nothing,
- * so the cause of that failure does not stop it; dirty data before that
- * point stays in the buffers.
+ * Truncate a BufFile created by BufFileCreateFileSet to the given size.
  */
 void
-BufFileTruncateTemp(BufFile *file, int fileno, pgoff_t offset)
+BufFileTruncateFileSetPos(BufFile *file, int64 size)
 {
-	int64		size = BufFileLogicalPos(fileno, offset);
+	int			fileno = BufFilePosFile(size);
+	pgoff_t		offset = BufFilePosOffset(size);
+	int			numFiles;
+	char		segment_name[MAXPGPATH];
+	int			i;
+
+	/* Simpler than working out what part of the buffers survives */
+	BufFileFlush(file);
+	numFiles = file->numFiles;
+
+	/*
+	 * Loop over all the files up to the given fileno and remove the files
+	 * that are greater than the fileno and truncate the given file up to the
+	 * offset. Note that we also remove the given fileno if the offset is 0
+	 * provided it is not the first file in which we truncate it.
+	 */
+	for (i = file->numFiles - 1; i >= fileno; i--)
+	{
+		if ((i != fileno || offset == 0) && i != 0)
+		{
+			FileSetSegmentName(segment_name, file->name, i);
+			FileClose(file->files[i]);
+			if (!FileSetDelete(file->fileset, segment_name, true))
+				ereport(ERROR,
+						(errcode_for_file_access(),
+						 errmsg("could not delete fileset \"%s\": %m",
+								segment_name)));
+			numFiles--;
+		}
+		else
+		{
+			if (FileTruncate(file->files[i], offset,
+							 WAIT_EVENT_BUFFILE_TRUNCATE) < 0)
+				ereport(ERROR,
+						(errcode_for_file_access(),
+						 errmsg("could not truncate file \"%s\": %m",
+								FilePathName(file->files[i]))));
+		}
+	}
+
+	file->numFiles = numFiles;
+	file->size = BufFileDiskSize(file);
+
+	/* All buffers are clean after the flush above, so just drop them */
+	file->pos = Min(file->pos, size);
+	for (i = 0; i < file->nbufs; i++)
+	{
+		BufFileSetBlock(file, i, -1);
+		file->bufs[i].validlo = file->bufs[i].validhi = 0;
+	}
+	file->lastbuf = -1;
+}
+
+/*
+ * BufFileTruncateTempPos
+ *
+ * Cut a file made by BufFileCreateTemp() back to the given size, which a
+ * caller uses to undo a write that failed part way.  Writes nothing, so the
+ * cause of that failure does not stop it; dirty data before 'size' stays in
+ * the buffers.
+ */
+void
+BufFileTruncateTempPos(BufFile *file, int64 size)
+{
+	int			fileno = BufFilePosFile(size);
+	pgoff_t		offset = BufFilePosOffset(size);
 
 	Assert(file->fileset == NULL && !file->readOnly);
 	Assert(size >= 0 && size <= file->size);
-
-	/* Name the point as a segment and an offset in it, also if given past one */
-	fileno = (int) (size / MAX_PHYSICAL_FILESIZE);
-	offset = (pgoff_t) (size % MAX_PHYSICAL_FILESIZE);
 
 	/* Drop what the buffers hold past size */
 	for (int i = 0; i < file->nbufs; i++)
@@ -1701,61 +1794,23 @@ BufFileTruncateTemp(BufFile *file, int fileno, pgoff_t offset)
 }
 
 /*
- * Truncate a BufFile created by BufFileCreateFileSet up to the given fileno
- * and the offset.
+ * Like BufFileTruncateFileSetPos(), with the size given as a segment number
+ * and an offset in it.
  */
 void
 BufFileTruncateFileSet(BufFile *file, int fileno, pgoff_t offset)
 {
-	int			numFiles;
-	int64		newSize;
-	char		segment_name[MAXPGPATH];
-	int			i;
+	Assert(fileno >= 0);
+	BufFileTruncateFileSetPos(file, BufFileLogicalPos(fileno, offset));
+}
 
-	/* Simpler than working out what part of the buffers survives */
-	BufFileFlush(file);
-	numFiles = file->numFiles;
-
-	/*
-	 * Loop over all the files up to the given fileno and remove the files
-	 * that are greater than the fileno and truncate the given file up to the
-	 * offset. Note that we also remove the given fileno if the offset is 0
-	 * provided it is not the first file in which we truncate it.
-	 */
-	for (i = file->numFiles - 1; i >= fileno; i--)
-	{
-		if ((i != fileno || offset == 0) && i != 0)
-		{
-			FileSetSegmentName(segment_name, file->name, i);
-			FileClose(file->files[i]);
-			if (!FileSetDelete(file->fileset, segment_name, true))
-				ereport(ERROR,
-						(errcode_for_file_access(),
-						 errmsg("could not delete fileset \"%s\": %m",
-								segment_name)));
-			numFiles--;
-		}
-		else
-		{
-			if (FileTruncate(file->files[i], offset,
-							 WAIT_EVENT_BUFFILE_TRUNCATE) < 0)
-				ereport(ERROR,
-						(errcode_for_file_access(),
-						 errmsg("could not truncate file \"%s\": %m",
-								FilePathName(file->files[i]))));
-		}
-	}
-
-	file->numFiles = numFiles;
-	file->size = BufFileDiskSize(file);
-
-	/* All buffers are clean after the flush above, so just drop them */
-	newSize = BufFileLogicalPos(fileno, offset);
-	file->pos = Min(file->pos, newSize);
-	for (i = 0; i < file->nbufs; i++)
-	{
-		BufFileSetBlock(file, i, -1);
-		file->bufs[i].validlo = file->bufs[i].validhi = 0;
-	}
-	file->lastbuf = -1;
+/*
+ * Like BufFileTruncateTempPos(), with the size given as a segment number and
+ * an offset in it.
+ */
+void
+BufFileTruncateTemp(BufFile *file, int fileno, pgoff_t offset)
+{
+	Assert(fileno >= 0);
+	BufFileTruncateTempPos(file, BufFileLogicalPos(fileno, offset));
 }

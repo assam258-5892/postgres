@@ -946,6 +946,46 @@ check_limit_buffers(void)
 	return ok;
 }
 
+/*
+ * The functions that take a position as one offset: a seek from the end, a
+ * seek that would overflow or pass the farthest position, which moves
+ * nothing, and cutting a fileset file back from its second segment
+ */
+static bool
+check_pos_functions(void)
+{
+	int64		maxpos = (int64) INT_MAX * SEGSIZE;
+	FileSet		fs;
+	BufFile    *f;
+	char		buf[10];
+	bool		ok;
+
+	FileSetInit(&fs);
+	f = BufFileCreateFileSet(&fs, "pos");
+	BufFileWrite(f, "0123456789", 10);
+	ok = BufFileTellPos(f) == 10 &&
+		BufFileSeekPos(f, -3, SEEK_END) == 0 && BufFileTellPos(f) == 7 &&
+		BufFileRead(f, buf, 10) == 3 && memcmp(buf, "789", 3) == 0;
+	ok = ok && BufFileSeekPos(f, -11, SEEK_END) == EOF &&
+		BufFileSeekPos(f, PG_INT64_MAX, SEEK_END) == EOF &&
+		BufFileSeekPos(f, PG_INT64_MAX, SEEK_CUR) == EOF &&
+		BufFileSeekPos(f, maxpos + 1, SEEK_SET) == EOF &&
+		BufFileTellPos(f) == 10;
+	ok = ok && BufFileSeekPos(f, maxpos, SEEK_SET) == 0 &&
+		BufFileTellPos(f) == maxpos && BufFileRead(f, buf, 1) == 0;
+
+	ok = ok && BufFileSeekPos(f, SEGSIZE + 5, SEEK_SET) == 0;
+	BufFileWrite(f, "abcde", 5);
+	BufFileTruncateFileSetPos(f, SEGSIZE - 2);
+	ok = ok && BufFileSize(f) == SEGSIZE - 2 &&
+		BufFileTellPos(f) == SEGSIZE - 2;
+	BufFileSeekPos(f, SEGSIZE - 4, SEEK_SET);
+	ok = ok && BufFileRead(f, buf, 10) == 2 && all_zero(buf, 2);
+	BufFileClose(f);
+	FileSetDeleteAll(&fs);
+	return ok;
+}
+
 /* Seek to an offset in the logical file */
 static void
 seek_to(BufFile *f, int64 pos)
@@ -1173,6 +1213,7 @@ test_spill_buffile_semantics(PG_FUNCTION_ARGS)
 			  check_round_trip_keeps_blocks());
 	put_check(rsinfo, "limit_buffers_writes_out_and_frees",
 			  check_limit_buffers());
+	put_check(rsinfo, "position_functions", check_pos_functions());
 	check_append(&hole_zero, &read_only);
 	put_check(rsinfo, "append_hole_reads_zero", hole_zero);
 	put_check(rsinfo, "append_leaves_target_read_only", read_only);
