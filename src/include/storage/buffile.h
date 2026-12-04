@@ -51,6 +51,8 @@ extern size_t BufFileReadMaybeEOF(BufFile *file, void *ptr, size_t size, bool eo
 extern size_t BufFilePeekBackward(BufFile *file, void *ptr, size_t size,
 								  size_t skip);
 extern void BufFileWrite(BufFile *file, const void *ptr, size_t size);
+extern int	BufFileSeekPos(BufFile *file, int64 offset, int whence);
+extern int64 BufFileTellPos(BufFile *file);
 extern int	BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence);
 extern void BufFileTell(BufFile *file, int *fileno, pgoff_t *offset);
 extern int	BufFileSeekBlock(BufFile *file, int64 blknum);
@@ -63,6 +65,8 @@ extern BufFile *BufFileOpenFileSet(FileSet *fileset, const char *name,
 								   int mode, bool missing_ok);
 extern void BufFileDeleteFileSet(FileSet *fileset, const char *name,
 								 bool missing_ok);
+extern void BufFileTruncateFileSetPos(BufFile *file, int64 size);
+extern void BufFileTruncateTempPos(BufFile *file, int64 size);
 extern void BufFileTruncateFileSet(BufFile *file, int fileno, pgoff_t offset);
 extern void BufFileTruncateTemp(BufFile *file, int fileno, pgoff_t offset);
 
