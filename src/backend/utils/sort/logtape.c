@@ -112,14 +112,14 @@ typedef struct TapeBlockTrailer
 	(TapeBlockGetTrailer(buf)->next = -(nbytes))
 
 /*
- * When multiple tapes are being written to concurrently (as in HashAgg),
- * avoid excessive fragmentation by preallocating block numbers to individual
- * tapes. Each preallocation doubles in size starting at
- * TAPE_WRITE_PREALLOC_MIN blocks up to TAPE_WRITE_PREALLOC_MAX blocks.
+ * 여러 테이프에 동시에 쓰고 있을 때(HashAgg처럼), 개별 테이프에 블록
+ * 번호를 미리 할당해 과도한 단편화를 피한다. 각 미리 할당의 크기는
+ * TAPE_WRITE_PREALLOC_MIN 블록에서 시작해 TAPE_WRITE_PREALLOC_MAX 블록까지
+ * 두 배씩 커진다.
  *
- * No filesystem operations are performed for preallocation; only the block
- * numbers are reserved. This may lead to sparse writes, which will cause
- * ltsWriteBlock() to fill in holes with zeros.
+ * 미리 할당을 위한 파일 시스템 작업은 하지 않는다; 블록 번호만 예약된다.
+ * 이로 인해 띄엄띄엄 쓰기가 생길 수 있으며, 이는 BufFile이 0으로 읽는 구멍을
+ * 남긴다.
  */
 #define TAPE_WRITE_PREALLOC_MIN 8
 #define TAPE_WRITE_PREALLOC_MAX 128
@@ -191,14 +191,12 @@ struct LogicalTapeSet
 	int			worker;			/* worker # if shared, -1 for leader/serial */
 
 	/*
-	 * File size tracking.  nBlocksWritten is the size of the underlying file,
-	 * in BLCKSZ blocks.  nBlocksAllocated is the number of blocks allocated
-	 * by ltsReleaseBlock(), and it is always greater than or equal to
-	 * nBlocksWritten.  Blocks between nBlocksAllocated and nBlocksWritten are
-	 * blocks that have been allocated for a tape, but have not been written
-	 * to the underlying file yet.  nHoleBlocks tracks the total number of
-	 * blocks that are in unused holes between worker spaces following BufFile
-	 * concatenation.
+	 * 파일 크기 추적.  nBlocksWritten은 기반 파일의 크기로, 쓰인 가장 높은
+	 * 블록까지를 BLCKSZ 블록 단위로 나타낸다.  nBlocksAllocated는
+	 * ltsReleaseBlock()이 할당한 블록 수이며, 항상 nBlocksWritten 이상이다.
+	 * nBlocksWritten 아래의 블록은 아직 쓰이지 않았을 수도 있다.
+	 * nHoleBlocks는 BufFile 연결 이후 워커 공간 사이의 사용되지 않는 구멍에
+	 * 있는 블록의 총수를 추적한다.
 	 */
 	int64		nBlocksAllocated;	/* # of blocks allocated */
 	int64		nBlocksWritten; /* # of blocks used in underlying file */
@@ -238,38 +236,25 @@ static void
 ltsWriteBlock(LogicalTapeSet *lts, int64 blocknum, const void *buffer)
 {
 	/*
-	 * BufFile does not support "holes", so if we're about to write a block
-	 * that's past the current end of file, fill the space between the current
-	 * end of file and the target block with zeros.
+	 * 현재 파일 끝을 넘는 블록은 구멍을 남기며, BufFile은 이를 0으로 읽는다.
+	 * 이는 테이프가 블록을 미리 할당할 때나, 플러시되지 않았을 수 있는 테이프의
+	 * 마지막 블록에서 일어날 수 있다.
 	 *
-	 * This can happen either when tapes preallocate blocks; or for the last
-	 * block of a tape which might not have been flushed.
-	 *
-	 * Note that BufFile concatenation can leave "holes" in BufFile between
-	 * worker-owned block ranges.  These are tracked for reporting purposes
-	 * only.  We never read from nor write to these hole blocks, and so they
-	 * are not considered here.
+	 * BufFile 연결이 워커 소유 블록 범위 사이에서 BufFile에 "구멍"을 남길 수
+	 * 있음에 유의하라.  이는 보고 목적으로만 추적된다.  이 구멍 블록은 결코
+	 * 읽거나 쓰지 않으므로, 여기서는 고려하지 않는다.
 	 */
-	while (blocknum > lts->nBlocksWritten)
-	{
-		PGIOAlignedBlock zerobuf;
-
-		MemSet(zerobuf.data, 0, sizeof(zerobuf));
-
-		ltsWriteBlock(lts, lts->nBlocksWritten, zerobuf.data);
-	}
-
-	/* Write the requested block */
 	if (BufFileSeekBlock(lts->pfile, blocknum) != 0)
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not seek to block %" PRId64 " of temporary file",
 						blocknum)));
+
+	/* 요청된 블록을 쓴다 */
 	BufFileWrite(lts->pfile, buffer, BLCKSZ);
 
 	/* Update nBlocksWritten, if we extended the file */
-	if (blocknum == lts->nBlocksWritten)
-		lts->nBlocksWritten++;
+	lts->nBlocksWritten = Max(lts->nBlocksWritten, blocknum + 1);
 }
 
 /*
@@ -1171,8 +1156,9 @@ LogicalTapeTell(LogicalTape *lt, int64 *blocknum, int *offset)
 }
 
 /*
- * Obtain total disk space currently used by a LogicalTapeSet, in blocks. Does
- * not account for open write buffer, if any.
+ * LogicalTapeSet 아래 파일의 크기를, 워커 공간 사이의 구멍을 빼고 블록
+ * 단위로 얻는다.  열린 쓰기 버퍼가 있어도 반영하지 않는다.  쓰인 가장 높은
+ * 블록 아래의 블록은 아직 쓰이지 않았어도 센다.
  */
 int64
 LogicalTapeSetBlocks(LogicalTapeSet *lts)
