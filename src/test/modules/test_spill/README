@@ -15,7 +15,9 @@ t/002_stress.pl runs with PG_TEST_EXTRA=spill_stress.  Random operations on
 temporary and fileset BufFiles are checked against an in-memory model, near
 the start of a file and around the end of its first 1GB segment; the latter
 writes about 1GB per seed.  Random calls on a tuplestore that stays in memory
-and one that spills are checked against each other.  SPILL_STRESS_SEEDS,
+and one that spills are checked against each other, also with rows of a few
+bytes, which take an eighth of the seeds and eight times the operations to
+thin the spilled store's position index.  SPILL_STRESS_SEEDS,
 SPILL_STRESS_BOUNDARY_SEEDS and SPILL_STRESS_OPS set its size.  The first
 failure of each row is recorded with the statement that repeats it.
 
