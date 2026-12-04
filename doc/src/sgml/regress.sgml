@@ -378,6 +378,28 @@ make check-world PG_TEST_EXTRA='kerberos ldap ssl load_balance libpq_encryption'
     </varlistentry>
 
     <varlistentry>
+     <term><literal>spill_bench</literal></term>
+     <listitem>
+      <para>
+       Runs the benchmark in
+       <filename>src/test/modules/test_spill</filename>, which times queries
+       that spill to temporary files.
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry>
+     <term><literal>spill_stress</literal></term>
+     <listitem>
+      <para>
+       Runs the tests in <filename>src/test/modules/test_spill</filename>,
+       which drive temporary files and tuplestores with random operations.
+       This writes several gigabytes of temporary files.
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry>
      <term><literal>ssl</literal></term>
      <listitem>
       <para>
