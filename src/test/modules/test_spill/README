@@ -16,9 +16,10 @@ t/002_stress.pl은 PG_TEST_EXTRA=spill_stress일 때 실행한다.  임시 BufFi
 fileset BufFile에 대한 무작위 연산을, 파일 시작 근처와 첫 1GB 세그먼트의 끝
 주변에서 메모리 내 모델과 대조해 검사한다; 후자는 시드마다 약 1GB를 쓴다.
 메모리에 머무는 tuplestore와 넘치는 tuplestore에 대한 무작위 호출을 서로
-대조해 검사한다.  SPILL_STRESS_SEEDS, SPILL_STRESS_BOUNDARY_SEEDS,
-SPILL_STRESS_OPS가 그 규모를 정한다.  각 행의 첫 실패는 그것을 재현하는
-구문과 함께 기록된다.
+대조해 검사하며, 몇 바이트짜리 행으로도 검사하는데, 이 행들은 넘친 저장소의
+위치 색인을 솎아내기 위해 시드의 8분의 1과 8배의 연산을 쓴다.
+SPILL_STRESS_SEEDS, SPILL_STRESS_BOUNDARY_SEEDS, SPILL_STRESS_OPS가 그
+규모를 정한다.  각 행의 첫 실패는 그것을 재현하는 구문과 함께 기록된다.
 
 t/003_window.pl은 PG_TEST_EXTRA=spill_stress일 때 실행한다.  무작위 윈도우
 쿼리(프레임 모드, 경계, 제외, 파티셔닝, 함수)와 고정된 커서, CTE, 전이

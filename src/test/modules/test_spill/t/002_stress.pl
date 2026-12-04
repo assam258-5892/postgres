@@ -3,7 +3,8 @@
 # 모델과 대조해 검사하는 무작위 BufFile 연산을 임시 파일과 fileset 파일에
 # 대해, 파일 시작 근처와 첫 1GB 세그먼트의 끝 주변에서 수행한다(시드마다
 # 약 1GB를 쓴다); 그리고 메모리에 머무는 저장소와 넘치는 저장소에 대한
-# 무작위 tuplestore 호출을 서로 대조해 검사한다.
+# 무작위 tuplestore 호출을 서로 대조해 검사하며, 넘친 저장소의 위치 색인을
+# 솎아낼 만큼 많은 몇 바이트짜리 행으로도 검사한다.
 # 요약은 stress-<label>.txt로 간다.
 #
 # SPILL_STRESS_SEEDS(기본값 200)와 SPILL_STRESS_BOUNDARY_SEEDS(기본값 4)가
@@ -36,7 +37,7 @@ my @rows;
 # 시드마다 호출을 하나씩 실행하고, 실패 횟수와 첫 번째 실패를 기록한다
 sub run_seeds
 {
-	my ($what, $n, $call) = @_;
+	my ($what, $n, $call, $ops) = @_;
 	my ($fail, $first) = (0, '');
 
 	for my $seed (1 .. $n)
@@ -50,7 +51,7 @@ sub run_seeds
 			($first = "$sql: $err") =~ s/\s+/ /g;
 		}
 	}
-	push @rows, [ $what, $n, $nops, $fail, $first ];
+	push @rows, [ $what, $n, $ops // $nops, $fail, $first ];
 	is($fail, 0, "$what, $n seeds") or diag($first);
 }
 
@@ -71,6 +72,14 @@ foreach my $kind (0, 1)
 }
 run_seeds('tuplestore, memory against spilled',
 	$seeds, sub { "test_spill_tuplestore_stress($_[0], $nops, 70000)" });
+
+# 좁은 행은 색인을 채우려면 더 많은 연산이 필요하다: 시드는 더 적게, 각각은 더 길게
+my $narrow_ops = 8 * $nops;
+run_seeds(
+	'tuplestore, narrow rows',
+	int(($seeds + 7) / 8),
+	sub { "test_spill_tuplestore_stress($_[0], $narrow_ops, 0)" },
+	$narrow_ops);
 
 my $file = SpillResult::write_table('stress', $node,
 	[ 'test', 'seeds', 'ops', 'failures', 'first failure' ], \@rows);

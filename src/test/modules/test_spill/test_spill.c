@@ -837,6 +837,65 @@ put_check(ReturnSetInfo *rsinfo, const char *name, bool holds)
 }
 
 /*
+ * 위치 색인이 여러 번 솎아진 넘친 저장소에서의 seek: 세 읽기 포인터가
+ * 차례로 멀리 떨어진 행에 닿고, 포인터 2는 포인터 1 바로 다음에 닿으며,
+ * 올바른 키를 다시 읽어야 한다.
+ */
+static bool
+check_posindex_seeks(void)
+{
+	int			eflags = EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND;
+	int64		nrows = 300000;
+	int64		prev = 0;
+	TupleDesc	desc;
+	Tuplestorestate *ts;
+	TupleTableSlot *slot;
+	Datum		values[1];
+	bool		nulls[1] = {false};
+	bool		isnull;
+	bool		ok = true;
+
+	desc = CreateTemplateTupleDesc(1);
+	TupleDescInitEntry(desc, 1, "k", INT8OID, -1, 0);
+	TupleDescFinalize(desc);
+	ts = tuplestore_begin_heap(true, false, 64);
+	tuplestore_set_eflags(ts, eflags);
+	for (int p = 1; p < 3; p++)
+		(void) tuplestore_alloc_read_pointer(ts, eflags);
+	slot = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
+	for (int64 i = 0; i < nrows; i++)
+	{
+		values[0] = Int64GetDatum(i);
+		tuplestore_putvalues(ts, desc, values, nulls);
+	}
+
+	for (int64 k = 0; ok && k < 300; k++)
+	{
+		int			p = k % 3;
+		int64		target = p == 2 ? prev + 3 : (k * 7919) % nrows;
+
+		tuplestore_select_read_pointer(ts, p);
+		ok = tuplestore_seek(ts, target) &&
+			tuplestore_gettupleslot(ts, true, false, slot) &&
+			DatumGetInt64(slot_getattr(slot, 1, &isnull)) == target;
+		prev = target;
+	}
+
+	/* 마지막 행 다음, 그리고 뒤로 가면 마지막 행이 나오는 EOF에서 */
+	ok = ok && tuplestore_seek(ts, nrows) &&
+		tuplestore_gettupleslot(ts, false, false, slot) &&
+		DatumGetInt64(slot_getattr(slot, 1, &isnull)) == nrows - 2;
+	ok = ok && tuplestore_seek(ts, nrows + 1) &&
+		tuplestore_gettupleslot(ts, false, false, slot) &&
+		DatumGetInt64(slot_getattr(slot, 1, &isnull)) == nrows - 1;
+	ok = ok && !tuplestore_seek(ts, nrows + 2);
+
+	ExecDropSingleTupleTableSlot(slot);
+	tuplestore_end(ts);
+	return ok;
+}
+
+/*
  * 1GB 세그먼트의 끝 근처에 쓰는 검사는 sparse 파일이 없는 파일 시스템에서
  * 그만큼 디스크가 필요하므로 'segments'가 참일 때만 돈다
  */
@@ -869,6 +928,8 @@ test_spill_buffile_semantics(PG_FUNCTION_ARGS)
 	check_wide_memory(&write_kept, &read_kept);
 	put_check(rsinfo, "wide_sequential_write_keeps_memory", write_kept);
 	put_check(rsinfo, "wide_sequential_read_keeps_memory", read_kept);
+	put_check(rsinfo, "tuplestore_seeks_with_thinned_index",
+			  check_posindex_seeks());
 	return (Datum) 0;
 }
 
@@ -896,6 +957,7 @@ typedef struct TsStress
 	int32	   *width;			/* 키별 페이로드 폭 */
 	int64		widthsize;
 	int			maxwidth;
+	bool		narrow;			/* 몇 바이트짜리 행, 드물게 비워짐 */
 	int64		bytes;
 	char	   *payload;
 	pg_prng_state rng;
@@ -933,7 +995,9 @@ ts_put(TsStress *t)
 	bool		nulls[2] = {false, false};
 	text	   *p;
 
-	if (c < 60)
+	if (t->narrow)
+		w = ts_rnd(t, 1, 8);
+	else if (c < 60)
 		w = ts_rnd(t, 1, 200);
 	else if (c < 85)
 		w = ts_rnd(t, 200, 2000);
@@ -1074,7 +1138,8 @@ ts_pointer(TsStress *t)
 	}
 	else
 	{
-		if (!t->trimming)
+		/* 좁은 행에서는 초기에만 한다. 그렇지 않으면 저장소가 결코 넘치지 않는다 */
+		if (!t->trimming || (t->narrow && t->nextkey >= 500))
 			return;
 		snprintf(t->lastop, sizeof(t->lastop), "trim");
 		for (int i = 0; i < 2; i++)
@@ -1098,10 +1163,11 @@ ts_compare_state(TsStress *t)
  * test_spill_tuplestore_stress(seed, nops, maxwidth)
  *
  * 두 저장소 모두에 무작위 호출을 nops번 실행하며, 행은 최대 maxwidth
- * 바이트이다.  일부 시드는 trim하고 역방향으로는 결코 이동하지 않는다.
- * 나머지는 읽기 포인터에 무작위 BACKWARD 및 REWIND 플래그를 주고 trim하지
- * 않는다.  한 저장소만 trim하고 다른 저장소는 trim하지 않으면 비교할 수
- * 없기 때문이다.
+ * 바이트이다.  maxwidth가 0이면 행은 1에서 8바이트이고 저장소는 드물게
+ * 비워지므로, 넘친 저장소는 그 위치 색인을 솎아낼 만큼 많은 행을 얻는다.
+ * tuplestore_trim()은 메모리에 있는 저장소에만 작용하므로, trim하는 시드는
+ * 역방향으로 이동하지 않는다.  나머지 시드는 읽기 포인터에 무작위
+ * BACKWARD 및 REWIND 플래그를 주고 trim하지 않는다.
  */
 PG_FUNCTION_INFO_V1(test_spill_tuplestore_stress);
 Datum
@@ -1115,6 +1181,7 @@ test_spill_tuplestore_stress(PG_FUNCTION_ARGS)
 
 	memset(&t, 0, sizeof(t));
 	pg_prng_seed(&t.rng, (uint64) seed);
+	t.narrow = maxwidth == 0;
 	t.maxwidth = Max(maxwidth, 9000);
 	t.payload = palloc(t.maxwidth);
 	t.widthsize = 1024;
@@ -1156,7 +1223,7 @@ test_spill_tuplestore_stress(PG_FUNCTION_ARGS)
 			ts_seek(&t);
 		else if (c < 998)
 			ts_pointer(&t);
-		else
+		else if (!t.narrow || ts_rnd(&t, 0, 399) == 0)
 		{
 			snprintf(t.lastop, sizeof(t.lastop), "clear");
 			for (int i = 0; i < 2; i++)
