@@ -124,9 +124,8 @@ typedef struct
 } TSReadPointer;
 
 /*
- * A position BufFileTell reports is at most 1GB plus one buffer into its
- * segment, so 32 bits hold the offset of a posindex entry; tell_tuple_pos
- * checks it anyway.
+ * A position BufFileTell reports is less than 1GB into its segment, so 32
+ * bits hold the offset of a posindex entry; tell_tuple_pos checks it anyway.
  */
 typedef struct
 {
@@ -248,6 +247,10 @@ struct Tuplestorestate
 	int			posindexsize;	/* allocated length of posindex array */
 	int			posshift;		/* log2 of rows between posindex entries */
 
+	/* The length word just before file position backlenpos; -1 if none */
+	TSFilePos	backlenpos;
+	unsigned int backlen;
+
 	/*
 	 * Where the put being written to the file started, and its tuple until
 	 * WRITETUP frees it.  Still set when a write fails part way; the next put
@@ -307,7 +310,9 @@ struct Tuplestorestate
  *
  * We count space allocated for tuples against the maxKBytes limit,
  * plus the space used by the variable-size arrays memtuples and posindex.
- * Fixed-size space (primarily the BufFile I/O buffer) is not counted.
+ * The BufFile's buffers are not counted: a block for each read pointer plus
+ * one, as asked of it with BufFileSetBuffers(), or temp_file_buffers blocks
+ * if that is more.
  * We don't worry about the size of the read pointer array, either.
  *
  * Note that we count actual space used (as shown by GetMemoryChunkSpace)
@@ -535,7 +540,11 @@ tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 
 	state->eflags |= eflags;
 
-	return state->readptrcount++;
+	state->readptrcount++;
+	if (state->myfile)
+		BufFileSetBuffers(state->myfile, state->readptrcount + 1);
+
+	return state->readptrcount - 1;
 }
 
 /*
@@ -557,6 +566,7 @@ tuplestore_clear(Tuplestorestate *state)
 		BufFileClose(state->myfile);
 	state->myfile = NULL;
 	end_posindex(state);
+	state->backlenpos.file = -1;
 	state->putstart_file = -1;
 
 #ifdef USE_ASSERT_CHECKING
@@ -1042,6 +1052,9 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 
 			state->myfile = BufFileCreateTemp(state->interXact);
 
+			/* A buffer for each read pointer and the write end */
+			BufFileSetBuffers(state->myfile, state->readptrcount + 1);
+
 			MemoryContextSwitchTo(oldcxt);
 
 			CurrentResourceOwner = oldowner;
@@ -1052,6 +1065,7 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 			 * though callers might drop the requirement.
 			 */
 			state->backward = (state->eflags & EXEC_FLAG_BACKWARD) != 0;
+			state->backlenpos.file = -1;
 
 			/*
 			 * Update the maximum space used before dumping the tuples.  It's
@@ -1215,6 +1229,12 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 				if ((tuplen = getlen(state, true)) != 0)
 				{
 					tup = READTUP(state, tuplen, true);
+					/* A backward fetch from here starts with this length */
+					if (state->backward)
+					{
+						state->backlenpos = tell_tuple_pos(state);
+						state->backlen = tuplen;
+					}
 					readptr->row++;
 					return tup;
 				}
@@ -1656,10 +1676,6 @@ tell_tuple_pos(Tuplestorestate *state)
 	int			file;
 	pgoff_t		offset;
 
-	/*
-	 * This may be past the segment's end while the buffer straddles it;
-	 * BufFileSeek normalizes such a position.
-	 */
 	BufFileTell(state->myfile, &file, &offset);
 	if (offset < 0 || offset > PG_UINT32_MAX)
 		elog(ERROR, "tuplestore temporary file offset %lld out of range",
@@ -2279,7 +2295,25 @@ getlen(Tuplestorestate *state, bool forward)
 	if (forward)
 		nbytes = BufFileReadMaybeEOF(state->myfile, &len, sizeof(len), true);
 	else
+	{
+		TSFilePos	pos = tell_tuple_pos(state);
+
+		/*
+		 * The word was read when the position was last here, by a fetch in
+		 * either direction; the file is only appended to, so it still holds.
+		 * Not reading it again lets a backward scan leave behind the block of
+		 * the position once it has read the tuple before it.
+		 */
+		if (pos.file == state->backlenpos.file &&
+			pos.offset == state->backlenpos.offset)
+			return state->backlen;
 		nbytes = BufFilePeekBackward(state->myfile, &len, sizeof(len), 0);
+		if (nbytes != 0)
+		{
+			state->backlenpos = pos;
+			state->backlen = len;
+		}
+	}
 	if (nbytes == 0)
 		return 0;
 	else
@@ -2377,8 +2411,8 @@ readtup_heap(Tuplestorestate *state, unsigned int len, bool forward)
 	 * Backward: the position is just after the trailing length word.  Read
 	 * the tuple proper, which ends at that word, and leave the position
 	 * unchanged, where reading the record forward would leave it.  The word
-	 * is skipped, not read, since the next step back reads it; see
-	 * BufFilePeekBackward().
+	 * is skipped, not read: getlen() has noted the length, so the next
+	 * backward fetch need not read it again.
 	 */
 	Assert(state->backward);
 	BufFilePeekBackward(state->myfile, tupbody, tupbodylen,

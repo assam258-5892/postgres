@@ -17,9 +17,33 @@
  * when the buffer is filled or emptied.  This is an even bigger win
  * for virtual Files than for ordinary kernel files, since reducing the
  * frequency with which a virtual File is touched reduces "thrashing"
- * of opening/closing file descriptors.  The exceptions are a read of
- * a block or more and the part of a backward read that the buffer
- * does not hold, which go straight into the caller's memory.
+ * of opening/closing file descriptors.  The exceptions are whole blocks
+ * that a read or write covers and no buffer holds, which go straight
+ * between the file and the caller's memory; a file only ever read and
+ * written in whole blocks at block boundaries therefore never allocates
+ * a buffer.
+ *
+ * Reads and writes share a small pool of buffers, each for one block at a
+ * block boundary, so that no two of them ever hold the same byte.
+ * A caller moving between a few places, writing in one and reading in
+ * others, finds each of them in its own buffer instead of reloading one at
+ * every switch.  Written data stays in its buffer until the buffer is reused
+ * or the file must be complete on disk; reads take from the pool what the
+ * file on disk does not have yet, and a write into a block reads from it
+ * only what lies between the bytes written and those the buffer holds.
+ * A block no buffer holds gets a new buffer, up to temp_file_buffers as it
+ * was when the file was made, or more if the file's user asks with
+ * BufFileSetBuffers(), so a file longer than that holds them all, even if
+ * accessed in order; a user that opens many files and passes through each in
+ * order keeps each file at one buffer with BufFileLimitBuffers().  Once the
+ * pool is full, a pass moving on to the next block reuses the buffer of the
+ * block two behind, keeping the one it just left, or in a small pool the
+ * buffer it just left; any other access reuses the least recently used one.
+ * The buffers are not counted in any work_mem budget.
+ *
+ * temp_blks_read counts a block once per call that reads any of it from the
+ * file, and temp_blks_written once per buffer written out or per whole block
+ * written directly.
  *
  * Note that BufFile structs are allocated with palloc(), and therefore
  * will go away automatically at query/transaction end.  Since the underlying
@@ -48,12 +72,15 @@
 #include "postgres.h"
 
 #include "commands/tablespace.h"
+#include "common/int.h"
 #include "executor/instrument.h"
 #include "miscadmin.h"
 #include "pgstat.h"
+#include "port/pg_bitutils.h"
 #include "storage/buffile.h"
 #include "storage/bufmgr.h"
 #include "storage/fd.h"
+#include "utils/memutils.h"
 #include "utils/resowner.h"
 #include "utils/wait_event.h"
 
@@ -65,6 +92,47 @@
 #define MAX_PHYSICAL_FILESIZE	0x40000000
 #define BUFFILE_SEG_SIZE		(MAX_PHYSICAL_FILESIZE / BLCKSZ)
 
+/* A buffer holds one block, so it never crosses a segment */
+StaticAssertDecl(MAX_PHYSICAL_FILESIZE % BLCKSZ == 0,
+				 "BufFile segment size must be a multiple of BLCKSZ");
+
+/*
+ * Positions are kept as byte offsets within the logical file, which runs
+ * through the segments one after another.
+ */
+#define BufFileLogicalPos(fileno, offset) \
+	((int64) (fileno) * MAX_PHYSICAL_FILESIZE + (offset))
+#define BufFilePosFile(lpos)	((int) ((lpos) / MAX_PHYSICAL_FILESIZE))
+#define BufFilePosOffset(lpos)	((pgoff_t) ((lpos) % MAX_PHYSICAL_FILESIZE))
+#define BufFileBlockStart(blkno)	((int64) (blkno) * BLCKSZ)
+
+/* The farthest position, so that a segment number fits in an int */
+#define BUFFILE_MAX_POS		BufFileLogicalPos(INT_MAX, 0)
+
+/* GUC: the most buffers a BufFile holds at once, unless its user asks more */
+int			temp_file_buffers = 1;
+
+/*
+ * One buffer of the pool.  It holds the bytes [validlo, validhi) of block
+ * blkno, always one range, which never extends past the logical size.  A
+ * read loads what the block has beyond them; a write loads nothing unless it
+ * would leave a gap next to them, which is loaded first (BufFileFillGap).
+ * What the file on disk lacks below the logical size is a hole, which reads
+ * as zeros.  The bytes [dirtylo, dirtyhi), within the valid ones, are newer
+ * than the file on disk.  No two buffers hold the same block.
+ */
+typedef struct BufFileBuffer
+{
+	int64		blkno;			/* block held, or -1 for none */
+	int			validlo;		/* start of the bytes held */
+	int			validhi;		/* end of them; equal to validlo if none */
+	int			dirtylo;		/* start of bytes to write out */
+	int			dirtyhi;		/* end of them; equal to dirtylo if clean */
+	uint64		lastuse;		/* BufFile's usecount at the last access */
+	int			next;			/* next buffer in its hash chain, or -1 */
+	char	   *data;			/* BLCKSZ bytes */
+} BufFileBuffer;
+
 /*
  * This data structure represents a buffered file that consists of one or
  * more physical files (each accessed through a virtual file descriptor
@@ -73,46 +141,60 @@
 struct BufFile
 {
 	int			numFiles;		/* number of physical files in set */
-	/* all files except the last have length exactly MAX_PHYSICAL_FILESIZE */
+
+	/*
+	 * All files except the last have length exactly MAX_PHYSICAL_FILESIZE,
+	 * unless BufFileAppend() left a read-only target's last one short.
+	 */
 	File	   *files;			/* palloc'd array with numFiles entries */
 
 	bool		isInterXact;	/* keep open over transactions? */
-	bool		dirty;			/* does buffer need to be written? */
 	bool		readOnly;		/* has the file been set to read only? */
 
 	FileSet    *fileset;		/* space for fileset based segment files */
 	const char *name;			/* name of fileset based BufFile */
 
 	/*
-	 * resowner is the ResourceOwner to use for underlying temp files.  (We
-	 * don't need to remember the memory context we're using explicitly,
-	 * because after creation we only repalloc our arrays larger.)
+	 * resowner is the ResourceOwner to use for underlying temp files, and
+	 * context is where the buffers are allocated when first needed.
 	 */
 	ResourceOwner resowner;
+	MemoryContext context;
+
+	int64		pos;			/* next read/write position in logical file */
 
 	/*
-	 * "current pos" is position of start of buffer within the logical file.
-	 * Position as seen by user of BufFile is (curFile, curOffset + pos).
+	 * The logical size, including unwritten buffers.  A file opened read-only
+	 * has -1 until something needs it; its reads stop where the file on disk
+	 * does.
 	 */
-	int			curFile;		/* file index (0..n) part of current pos */
-	pgoff_t		curOffset;		/* offset part of current pos */
-	int64		pos;			/* next read/write position in buffer */
-	int64		nbytes;			/* total # of valid bytes in buffer */
+	int64		size;
 
 	/*
-	 * XXX Should ideally use PGIOAlignedBlock, but might need a way to avoid
-	 * wasting per-file alignment padding when some users create many files.
+	 * The buffer pool.  Buffers are allocated when first needed, up to
+	 * maxbufs.  lastbuf is the buffer of the last access.
 	 */
-	PGAlignedBlock buffer;
+	BufFileBuffer *bufs;		/* nbufs entries */
+	int			nbufs;			/* # of buffers allocated */
+	int			maxbufs;		/* most buffers to allocate */
+	int			lastbuf;		/* index of buffer last used, or -1; it always
+								 * holds a block */
+	uint64		usecount;		/* # of buffer accesses, for LRU */
+	int		   *buckets;		/* heads of hash chains, or NULL */
+	int64		bucketmask;		/* # of buckets - 1 */
 };
 
 static BufFile *makeBufFileCommon(int nfiles);
 static BufFile *makeBufFile(File firstfile);
 static void extendBufFile(BufFile *file);
-static void BufFileLoadBuffer(BufFile *file);
-static void BufFileDumpBuffer(BufFile *file);
+static void BufFileWriteAt(BufFile *file, int64 start, const void *src,
+						   size_t nbytes);
+static void BufFileSetBlock(BufFile *file, int i, int64 blkno);
+static void BufFileFlushBuffer(BufFile *file, BufFileBuffer *buf);
 static void BufFileFlush(BufFile *file);
 static File MakeNewFileSetSegment(BufFile *buffile, int segment);
+static int64 BufFileDiskSize(BufFile *file);
+static void BufFileFillSegments(BufFile *file, int64 end);
 
 /*
  * Create BufFile and perform the common initialization.
@@ -124,12 +206,17 @@ makeBufFileCommon(int nfiles)
 
 	file->numFiles = nfiles;
 	file->isInterXact = false;
-	file->dirty = false;
 	file->resowner = CurrentResourceOwner;
-	file->curFile = 0;
-	file->curOffset = 0;
+	file->context = CurrentMemoryContext;
 	file->pos = 0;
-	file->nbytes = 0;
+	file->size = 0;
+	file->bufs = NULL;
+	file->nbufs = 0;
+	file->maxbufs = temp_file_buffers;
+	file->lastbuf = -1;
+	file->usecount = 0;
+	file->buckets = NULL;
+	file->bucketmask = 0;
 
 	return file;
 }
@@ -346,6 +433,7 @@ BufFileOpenFileSet(FileSet *fileset, const char *name, int mode,
 	file->readOnly = (mode == O_RDONLY);
 	file->fileset = fileset;
 	file->name = pstrdup(name);
+	file->size = file->readOnly ? -1 : BufFileDiskSize(file);
 
 	return file;
 }
@@ -422,135 +510,587 @@ BufFileClose(BufFile *file)
 	for (i = 0; i < file->numFiles; i++)
 		FileClose(file->files[i]);
 	/* release the buffer space */
+	for (i = 0; i < file->nbufs; i++)
+		pfree(file->bufs[i].data);
+	if (file->bufs != NULL)
+		pfree(file->bufs);
+	if (file->buckets != NULL)
+		pfree(file->buckets);
 	pfree(file->files);
 	pfree(file);
+}
+
+/*
+ * BufFileRehash
+ *
+ * Make as many hash buckets as the pool may have buffers, rounded up to a
+ * power of two, and put the buffers that hold a block in them.
+ */
+static void
+BufFileRehash(BufFile *file)
+{
+	int			nbuckets = (int) pg_nextpower2_32((uint32) file->maxbufs);
+	int		   *buckets;
+
+	buckets = MemoryContextAlloc(file->context, nbuckets * sizeof(int));
+	memset(buckets, -1, nbuckets * sizeof(int));
+	if (file->buckets != NULL)
+		pfree(file->buckets);
+	file->buckets = buckets;
+	file->bucketmask = nbuckets - 1;
+	for (int i = 0; i < file->nbufs; i++)
+	{
+		BufFileBuffer *buf = &file->bufs[i];
+
+		buf->next = -1;
+		if (buf->blkno >= 0)
+		{
+			int		   *head = &file->buckets[buf->blkno & file->bucketmask];
+
+			buf->next = *head;
+			*head = i;
+		}
+	}
+}
+
+/*
+ * BufFileSetBuffers
+ *
+ * Let the file hold up to 'nbufs' buffers, for a user that moves between
+ * that many places in it.  Only raises the limit set by temp_file_buffers,
+ * up to BUFFILE_MAX_BUFFERS.
+ */
+void
+BufFileSetBuffers(BufFile *file, int nbufs)
+{
+	nbufs = Min(nbufs, BUFFILE_MAX_BUFFERS);
+	if (nbufs <= file->maxbufs)
+		return;
+	file->maxbufs = nbufs;
+
+	/* Keep the chains short */
+	if (file->buckets != NULL && nbufs > file->bucketmask + 1)
+		BufFileRehash(file);
+}
+
+/*
+ * BufFileLimitBuffers
+ *
+ * Let the file hold at most 'nbufs' buffers, whatever temp_file_buffers
+ * says, for a user known to gain nothing from more, such as one that opens a
+ * file per batch and passes through each in order.  Buffers past the limit
+ * are written out and freed.
+ */
+void
+BufFileLimitBuffers(BufFile *file, int nbufs)
+{
+	nbufs = Max(nbufs, 1);
+	if (nbufs >= file->maxbufs)
+		return;
+	file->maxbufs = nbufs;
+
+	while (file->nbufs > nbufs)
+	{
+		int			i = file->nbufs - 1;
+		BufFileBuffer *buf = &file->bufs[i];
+
+		BufFileFlushBuffer(file, buf);
+		BufFileSetBlock(file, i, -1);
+		pfree(buf->data);
+		file->nbufs--;
+		if (file->lastbuf == i)
+			file->lastbuf = -1;
+	}
 }
 
 /*
  * BufFileReadAt
  *
  * Read up to 'size' bytes into 'dest' from 'offset' of component file
- * 'fileno', stopping at its end.  Returns the number of bytes read.  The
- * BufFile's position and buffer are not touched.
+ * 'fileno', stopping at its end.  Returns the number of bytes read, which is
+ * zero for a component file that does not exist yet.  The BufFile's position
+ * and buffers are not touched.
  */
 static size_t
 BufFileReadAt(BufFile *file, int fileno, pgoff_t offset, void *dest,
 			  size_t size)
 {
-	File		thisfile = file->files[fileno];
-	instr_time	io_start;
-	instr_time	io_time;
-	ssize_t		rc;
-
-	if (track_io_timing)
-		INSTR_TIME_SET_CURRENT(io_start);
-	else
-		INSTR_TIME_SET_ZERO(io_start);
+	File		thisfile;
+	size_t		done = 0;
 
 	/*
-	 * Read whatever we can get, up to 'size'.
+	 * Not created yet: a position at the end of a full segment, data that is
+	 * only in a buffer, which creates the segment when written out, or a
+	 * position past the end of a file whose size is not known.
 	 */
-	rc = FileRead(thisfile,
-				  dest,
-				  size,
-				  offset,
-				  WAIT_EVENT_BUFFILE_READ);
-	if (rc < 0)
-		ereport(ERROR,
-				(errcode_for_file_access(),
-				 errmsg("could not read file \"%s\": %m",
-						FilePathName(thisfile))));
+	if (fileno >= file->numFiles)
+		return 0;
+	thisfile = file->files[fileno];
 
-	if (track_io_timing)
+	/* A short read is not the end of the file until one returns nothing */
+	while (done < size)
 	{
-		INSTR_TIME_SET_CURRENT(io_time);
-		INSTR_TIME_ACCUM_DIFF(pgBufferUsage.temp_blk_read_time, io_time, io_start);
+		instr_time	io_start;
+		instr_time	io_time;
+		ssize_t		rc;
+
+		if (track_io_timing)
+			INSTR_TIME_SET_CURRENT(io_start);
+		else
+			INSTR_TIME_SET_ZERO(io_start);
+
+		rc = FileRead(thisfile,
+					  (char *) dest + done,
+					  size - done,
+					  offset + done,
+					  WAIT_EVENT_BUFFILE_READ);
+		if (rc < 0)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not read file \"%s\": %m",
+							FilePathName(thisfile))));
+
+		if (track_io_timing)
+		{
+			INSTR_TIME_SET_CURRENT(io_time);
+			INSTR_TIME_ACCUM_DIFF(pgBufferUsage.temp_blk_read_time, io_time, io_start);
+		}
+
+		if (rc == 0)
+			break;
+		done += rc;
 	}
 
-	return rc;
+	return done;
 }
 
 /*
- * Count a read that bypassed the buffer as the number of blocks starting
- * within [start, start + nbytes).  Consecutive direct reads then count each
- * block once however the requests divide it; this equals one per buffer
- * load only for block-aligned reads.
- */
-static void
-BufFileCountDirectRead(pgoff_t start, size_t nbytes)
-{
-	pgBufferUsage.temp_blks_read += (start + nbytes + BLCKSZ - 1) / BLCKSZ -
-		(start + BLCKSZ - 1) / BLCKSZ;
-}
-
-/*
- * BufFileLoadBuffer
+ * BufFileReadLimit
  *
- * Load some data into buffer, if possible, starting from curOffset.
- * At call, must have dirty = false, pos and nbytes = 0.
- * On exit, nbytes is number of bytes loaded.
+ * Where reads stop: the logical size, or nowhere while it is not known.
+ */
+static inline int64
+BufFileReadLimit(BufFile *file)
+{
+	return file->size >= 0 ? file->size : PG_INT64_MAX;
+}
+
+/*
+ * BufFileReportShortRead
+ *
+ * Report that only 'nread' of 'size' bytes could be read.
+ */
+pg_noreturn static void
+BufFileReportShortRead(BufFile *file, size_t nread, size_t size)
+{
+	ereport(ERROR,
+			errcode_for_file_access(),
+			file->name ?
+			errmsg("could not read from file set \"%s\": read only %zu of %zu bytes",
+				   file->name, nread, size) :
+			errmsg("could not read from temporary file: read only %zu of %zu bytes",
+				   nread, size));
+}
+
+/*
+ * BufFileAddRange
+ *
+ * Widen the range [*lo, *hi) to cover [off, end).  An empty range may sit at
+ * any offset, so it is replaced rather than widened.
+ */
+static inline void
+BufFileAddRange(int *lo, int *hi, int off, int end)
+{
+	if (*lo == *hi)
+	{
+		*lo = off;
+		*hi = end;
+	}
+	else
+	{
+		*lo = Min(*lo, off);
+		*hi = Max(*hi, end);
+	}
+}
+
+/*
+ * BufFileCopyToBuffer
+ *
+ * Copy 'n' bytes into a buffer at 'off', which must touch or overlap the bytes
+ * it holds unless it holds none, and add them to its dirty bytes.
+ */
+static inline void
+BufFileCopyToBuffer(BufFileBuffer *buf, int off, const void *src, int n)
+{
+	Assert(off + n <= BLCKSZ);
+	Assert(buf->validlo == buf->validhi ||
+		   (off <= buf->validhi && off + n >= buf->validlo));
+
+	memcpy(buf->data + off, src, n);
+	BufFileAddRange(&buf->validlo, &buf->validhi, off, off + n);
+	BufFileAddRange(&buf->dirtylo, &buf->dirtyhi, off, off + n);
+}
+
+/*
+ * BufFileFindBuffer
+ *
+ * Return the index of the buffer holding block 'blkno', or -1.  The buffer
+ * last used is checked first.  The others hang in chains off buckets chosen
+ * by block number modulo the number of buckets, a power of two no smaller
+ * than the pool, so a chain is short.
+ */
+static inline int
+BufFileFindBuffer(BufFile *file, int64 blkno)
+{
+	if (file->lastbuf >= 0 && file->bufs[file->lastbuf].blkno == blkno)
+		return file->lastbuf;
+	if (file->buckets == NULL)
+		return -1;				/* no buffer yet */
+	for (int i = file->buckets[blkno & file->bucketmask]; i >= 0;
+		 i = file->bufs[i].next)
+	{
+		if (file->bufs[i].blkno == blkno)
+			return i;
+	}
+	return -1;
+}
+
+/*
+ * BufFileSetBlock
+ *
+ * Make buffer 'i' hold block 'blkno', or none if it is -1, keeping its hash
+ * chain current.
  */
 static void
-BufFileLoadBuffer(BufFile *file)
+BufFileSetBlock(BufFile *file, int i, int64 blkno)
 {
-	/* we choose not to advance curOffset here */
-	file->nbytes = BufFileReadAt(file, file->curFile, file->curOffset,
-								 file->buffer.data,
-								 sizeof(file->buffer.data));
+	BufFileBuffer *buf = &file->bufs[i];
 
-	if (file->nbytes > 0)
+	if (buf->blkno >= 0)
+	{
+		int		   *link = &file->buckets[buf->blkno & file->bucketmask];
+
+		while (*link != i)
+			link = &file->bufs[*link].next;
+		*link = buf->next;
+	}
+	buf->blkno = blkno;
+	buf->next = -1;
+	if (blkno >= 0)
+	{
+		int		   *head = &file->buckets[blkno & file->bucketmask];
+
+		buf->next = *head;
+		*head = i;
+	}
+}
+
+/*
+ * BufFileLoad
+ *
+ * Read the bytes [lo, hi) of block 'blkno' into the same place in a buffer.
+ * Returns how many from 'lo' are valid: all of them, with what the file on
+ * disk lacks below the logical size and everything past it read as zeros,
+ * or, while the size is not known, as many as the file on disk has.  Sets
+ * *didread if anything was read from the file, for the caller to count the
+ * block once.
+ */
+static int
+BufFileLoad(BufFile *file, BufFileBuffer *buf, int64 blkno, int lo, int hi,
+			bool *didread)
+{
+	int64		start = BufFileBlockStart(blkno);
+	int			ondisk = (int) Max(lo, Min(hi, BufFileReadLimit(file) - start));
+	size_t		nread = 0;
+
+	if (ondisk > lo)
+	{
+		nread = BufFileReadAt(file, BufFilePosFile(start),
+							  BufFilePosOffset(start) + lo, buf->data + lo,
+							  ondisk - lo);
+		if (nread > 0)
+			*didread = true;
+	}
+	if (file->size < 0)
+		return (int) nread;
+	memset(buf->data + lo + nread, 0, hi - lo - nread);
+	return hi - lo;
+}
+
+/*
+ * BufFileLoadForRead
+ *
+ * Make a buffer hold every byte of its block below the logical size (or,
+ * while that is not known, that the file on disk has), for a read.
+ */
+static void
+BufFileLoadForRead(BufFile *file, BufFileBuffer *buf)
+{
+	int64		start = BufFileBlockStart(buf->blkno);
+	int			want = (int) Min(BLCKSZ, BufFileReadLimit(file) - start);
+	bool		didread = false;
+
+	if (buf->validlo == buf->validhi)
+		buf->validlo = buf->validhi = 0;
+	if (buf->validlo > 0)
+	{
+		/* Only a write leaves the start of a block out, and it knows the size */
+		Assert(file->size >= 0);
+		(void) BufFileLoad(file, buf, buf->blkno, 0, buf->validlo, &didread);
+		buf->validlo = 0;
+	}
+	if (buf->validhi < want)
+		buf->validhi += BufFileLoad(file, buf, buf->blkno, buf->validhi, want,
+									&didread);
+	if (didread)
 		pgBufferUsage.temp_blks_read++;
 }
 
 /*
- * BufFileDumpBuffer
+ * BufFileUseBuffer
  *
- * Dump buffer contents starting at curOffset.
- * At call, should have dirty = true, nbytes > 0.
- * On exit, dirty is cleared if successful write, and curOffset is advanced.
- * A write that fails leaves the buffer and its position as they were.
+ * Note an access to buffer 'i', and return it.
  */
-static void
-BufFileDumpBuffer(BufFile *file)
+static inline BufFileBuffer *
+BufFileUseBuffer(BufFile *file, int i)
 {
-	int64		wpos = 0;
-	File		thisfile;
-	int			curFile = file->curFile;
-	pgoff_t		curOffset = file->curOffset;
+	BufFileBuffer *buf = &file->bufs[i];
+
+	buf->lastuse = ++file->usecount;
+	file->lastbuf = i;
+	return buf;
+}
+
+/*
+ * BufFileAddBuffer
+ *
+ * Add a buffer that holds no block to the pool, and return its index.
+ */
+static int
+BufFileAddBuffer(BufFile *file)
+{
+	BufFileBuffer *buf;
+	char	   *data;
+	int			i;
 
 	/*
-	 * Unlike BufFileLoadBuffer, we must dump the whole buffer even if it
-	 * crosses a component-file boundary; so we need a loop.
+	 * Grow the arrays first and allocate the data last, so that a failure
+	 * leaves the pool usable and nothing unreferenced.  Temporary files do
+	 * not use direct I/O, so the data needs no alignment padding.
 	 */
-	while (wpos < file->nbytes)
+	if (file->buckets == NULL)
+		BufFileRehash(file);
+	if (file->bufs == NULL)
+		file->bufs = MemoryContextAlloc(file->context, sizeof(BufFileBuffer));
+	else
+		file->bufs = repalloc_array(file->bufs, BufFileBuffer,
+									file->nbufs + 1);
+	data = MemoryContextAlloc(file->context, BLCKSZ);
+	i = file->nbufs++;
+	buf = &file->bufs[i];
+	buf->blkno = -1;
+	buf->validlo = buf->validhi = 0;
+	buf->dirtylo = buf->dirtyhi = 0;
+	buf->lastuse = 0;
+	buf->next = -1;
+	buf->data = data;
+	return i;
+}
+
+/*
+ * BufFileChooseVictim
+ *
+ * Choose a buffer of the full pool to take block 'blkno'.  A pass through the
+ * file reuses the buffer of the block two before 'blkno' in the direction
+ * 'forward' gives, keeping the block just left for a reader still in it or a
+ * step back; failing that, the buffer last used if it holds the block just
+ * before.  So a pass keeps two buffers, or one, instead of pushing the others
+ * out.  Otherwise the least recently used buffer is reused.
+ */
+static int
+BufFileChooseVictim(BufFile *file, int64 blkno, bool forward)
+{
+	int64		behind = forward ? blkno - 2 : blkno + 2;
+	int			i = behind >= 0 ? BufFileFindBuffer(file, behind) : -1;
+	int			last = file->lastbuf;
+	int			keep = -1;
+
+	if (i < 0 && last >= 0 &&
+		file->bufs[last].blkno == (forward ? blkno - 1 : blkno + 1))
+		i = last;
+
+	/*
+	 * Only a backward read can meet the block being written at the end of the
+	 * file this way; leave that one alone, also when falling back to LRU.
+	 */
+	if (i >= 0 && !forward && file->bufs[i].dirtylo != file->bufs[i].dirtyhi &&
+		file->bufs[i].blkno >= (file->size - 1) / BLCKSZ)
 	{
-		int64		availbytes;
+		keep = i;
+		i = -1;
+	}
+	if (i < 0)
+	{
+		for (int j = 0; j < file->nbufs; j++)
+		{
+			if (j != keep &&
+				(i < 0 || file->bufs[j].lastuse < file->bufs[i].lastuse))
+				i = j;
+		}
+		if (i < 0)
+			i = keep;			/* a pool of one */
+	}
+	return i;
+}
+
+/*
+ * BufFileGetBuffer
+ *
+ * Return the buffer holding block 'blkno', taking one for it if none does.
+ * For a read the buffer holds the bytes [off, end) of the block on return;
+ * a write is left to fill it.  A new buffer is allocated while maxbufs
+ * allows; otherwise BufFileChooseVictim() picks one, which is written out
+ * first if dirty.
+ */
+static BufFileBuffer *
+BufFileGetBuffer(BufFile *file, int64 blkno, int off, int end,
+				 bool forward, bool write)
+{
+	int			i = BufFileFindBuffer(file, blkno);
+	BufFileBuffer *buf;
+
+	if (i < 0)
+	{
+		if (file->nbufs < file->maxbufs)
+			i = BufFileAddBuffer(file);
+		else
+			i = BufFileChooseVictim(file, blkno, forward);
+		buf = &file->bufs[i];
+		BufFileFlushBuffer(file, buf);
+
+		/* Holding no bytes of the block is safe if the load below fails */
+		BufFileSetBlock(file, i, blkno);
+		buf->validlo = buf->validhi = 0;
+	}
+
+	buf = BufFileUseBuffer(file, i);
+	if (!write && (off < buf->validlo || end > buf->validhi))
+		BufFileLoadForRead(file, buf);
+	return buf;
+}
+
+/*
+ * BufFileFillGap
+ *
+ * Load what a buffer lacks between the bytes it holds and [off, end), for a
+ * write there that does not touch them, so that the bytes held stay one
+ * range.
+ */
+static void
+BufFileFillGap(BufFile *file, BufFileBuffer *buf, int off, int end)
+{
+	bool		didread = false;
+
+	if (buf->validlo == buf->validhi)
+		return;
+	if (off > buf->validhi)
+	{
+		(void) BufFileLoad(file, buf, buf->blkno, buf->validhi, off, &didread);
+		buf->validhi = off;
+	}
+	else if (end < buf->validlo)
+	{
+		(void) BufFileLoad(file, buf, buf->blkno, end, buf->validlo, &didread);
+		buf->validlo = end;
+	}
+	if (didread)
+		pgBufferUsage.temp_blks_read++;
+}
+
+/*
+ * BufFileDirectRunEnd
+ *
+ * The end of the run of whole blocks from 'start', a block boundary, up to
+ * 'end', that no buffer holds, stopping at the end of the component file.
+ * The caller has checked the block at 'start'.
+ */
+static int64
+BufFileDirectRunEnd(BufFile *file, int64 start, int64 end)
+{
+	int64		segend = BufFileLogicalPos(BufFilePosFile(start) + 1, 0);
+	int64		stop = start + BLCKSZ;
+
+	while (stop + BLCKSZ <= end && stop < segend &&
+		   BufFileFindBuffer(file, stop / BLCKSZ) < 0)
+		stop += BLCKSZ;
+	return stop;
+}
+
+/*
+ * BufFileReadBlocks
+ *
+ * Read the whole blocks [start, stop), which no buffer holds and which lie in
+ * one component file, straight into 'dest', stopping at the logical end of
+ * the file.  Returns the number of bytes read, at least one if the size is
+ * known.  What the file on disk lacks is a hole; while the size is not known,
+ * the read stops where it ends.
+ */
+static size_t
+BufFileReadBlocks(BufFile *file, int64 start, int64 stop, void *dest)
+{
+	size_t		want;
+	size_t		nread;
+
+	Assert(start % BLCKSZ == 0 && start < BufFileReadLimit(file));
+
+	want = Min(stop, BufFileReadLimit(file)) - start;
+	nread = BufFileReadAt(file, BufFilePosFile(start), BufFilePosOffset(start),
+						  dest, want);
+	pgBufferUsage.temp_blks_read += (nread + BLCKSZ - 1) / BLCKSZ;
+	if (file->size < 0)
+		return nread;
+	if (nread < want)
+		memset((char *) dest + nread, 0, want - nread);
+	return want;
+}
+
+/*
+ * BufFileKnownSize
+ *
+ * The logical size, taken from the file on disk the first time it is needed
+ * for a file opened read-only.
+ */
+static int64
+BufFileKnownSize(BufFile *file)
+{
+	if (file->size < 0)
+		file->size = BufFileDiskSize(file);
+	return file->size;
+}
+
+/*
+ * Write 'nbytes' at logical offset 'start', which lie within one component
+ * file.  That file is added here if this is its first data.
+ */
+static void
+BufFileWriteAt(BufFile *file, int64 start, const void *src, size_t nbytes)
+{
+	int			fileno = BufFilePosFile(start);
+	pgoff_t		offset = BufFilePosOffset(start);
+	size_t		done = 0;
+	File		thisfile;
+
+	Assert(BufFilePosFile(start + nbytes - 1) == fileno);
+
+	while (fileno >= file->numFiles)
+		extendBufFile(file);
+	thisfile = file->files[fileno];
+
+	while (done < nbytes)
+	{
 		instr_time	io_start;
 		instr_time	io_time;
-		size_t		bytestowrite;
 		ssize_t		rc;
-
-		/*
-		 * Advance to next component file if necessary and possible.
-		 */
-		if (curOffset >= MAX_PHYSICAL_FILESIZE)
-		{
-			while (curFile + 1 >= file->numFiles)
-				extendBufFile(file);
-			curFile++;
-			curOffset = 0;
-		}
-
-		/*
-		 * Determine how much we need to write into this file.
-		 */
-		bytestowrite = file->nbytes - wpos;
-		availbytes = MAX_PHYSICAL_FILESIZE - curOffset;
-
-		if (bytestowrite > availbytes)
-			bytestowrite = availbytes;
-
-		thisfile = file->files[curFile];
 
 		if (track_io_timing)
 			INSTR_TIME_SET_CURRENT(io_start);
@@ -558,9 +1098,9 @@ BufFileDumpBuffer(BufFile *file)
 			INSTR_TIME_SET_ZERO(io_start);
 
 		rc = FileWrite(thisfile,
-					   file->buffer.data + wpos,
-					   bytestowrite,
-					   curOffset,
+					   (const char *) src + done,
+					   nbytes - done,
+					   offset + done,
 					   WAIT_EVENT_BUFFILE_WRITE);
 		if (rc <= 0)
 			ereport(ERROR,
@@ -574,34 +1114,25 @@ BufFileDumpBuffer(BufFile *file)
 			INSTR_TIME_ACCUM_DIFF(pgBufferUsage.temp_blk_write_time, io_time, io_start);
 		}
 
-		curOffset += rc;
-		wpos += rc;
-
-		pgBufferUsage.temp_blks_written++;
+		done += rc;
 	}
-	file->dirty = false;
+}
 
-	/*
-	 * At this point, curOffset has been advanced to the end of the buffer,
-	 * ie, its original value + nbytes.  We need to make it point to the
-	 * logical file position, ie, original value + pos, in case that is less
-	 * (as could happen due to a small backwards seek in a dirty buffer!)
-	 */
-	curOffset -= (file->nbytes - file->pos);
-	if (curOffset < 0)			/* handle possible segment crossing */
-	{
-		curFile--;
-		Assert(curFile >= 0);
-		curOffset += MAX_PHYSICAL_FILESIZE;
-	}
-	file->curFile = curFile;
-	file->curOffset = curOffset;
+/*
+ * BufFileFlushBuffer
+ *
+ * Write out what a buffer holds that the file on disk lacks.
+ */
+static void
+BufFileFlushBuffer(BufFile *file, BufFileBuffer *buf)
+{
+	if (buf->dirtylo == buf->dirtyhi)
+		return;
 
-	/*
-	 * Now we can set the buffer empty without changing the logical position
-	 */
-	file->pos = 0;
-	file->nbytes = 0;
+	BufFileWriteAt(file, BufFileBlockStart(buf->blkno) + buf->dirtylo,
+				   buf->data + buf->dirtylo, buf->dirtyhi - buf->dirtylo);
+	pgBufferUsage.temp_blks_written++;
+	buf->dirtylo = buf->dirtyhi = 0;
 }
 
 /*
@@ -621,58 +1152,57 @@ BufFileReadCommon(BufFile *file, void *ptr, size_t size, bool exact, bool eofOK)
 	size_t		nread = 0;
 	size_t		nthistime;
 
-	BufFileFlush(file);
-
-	while (size > 0)
+	/* The buffer last used often holds the whole request */
+	if (file->lastbuf >= 0)
 	{
-		if (file->pos >= file->nbytes)
+		BufFileBuffer *buf = &file->bufs[file->lastbuf];
+		int64		off = file->pos - BufFileBlockStart(buf->blkno);
+
+		Assert(file->size < 0 || buf->validlo == buf->validhi ||
+			   BufFileBlockStart(buf->blkno) + buf->validhi <= file->size);
+		if (off >= buf->validlo && off + (int64) size <= buf->validhi)
 		{
-			/* Try to load more data into buffer. */
-			file->curOffset += file->pos;
-			file->pos = 0;
-			file->nbytes = 0;
-
-			/*
-			 * Advance to next component file if necessary and possible.
-			 */
-			if (file->curOffset >= MAX_PHYSICAL_FILESIZE &&
-				file->curFile + 1 < file->numFiles)
-			{
-				file->curFile++;
-				file->curOffset = 0;
-			}
-
-			/*
-			 * Once the buffer is used up, read a remainder of a block or more
-			 * straight into the caller's memory.  That includes its last
-			 * partial block, which would cost a read through the buffer as
-			 * well.
-			 */
-			if (size >= BLCKSZ)
-			{
-				nthistime = BufFileReadAt(file, file->curFile,
-										  file->curOffset, ptr, size);
-				if (nthistime == 0)
-					break;		/* no more data available */
-				BufFileCountDirectRead(file->curOffset, nthistime);
-				file->curOffset += nthistime;
-				ptr = (char *) ptr + nthistime;
-				size -= nthistime;
-				nread += nthistime;
-				continue;
-			}
-
-			BufFileLoadBuffer(file);
-			if (file->nbytes <= 0)
-				break;			/* no more data available */
+			memcpy(ptr, buf->data + off, size);
+			(void) BufFileUseBuffer(file, file->lastbuf);
+			file->pos += size;
+			return size;
 		}
+	}
 
-		nthistime = file->nbytes - file->pos;
-		if (nthistime > size)
-			nthistime = size;
-		Assert(nthistime > 0);
+	while (size > 0 && file->pos < BufFileReadLimit(file))
+	{
+		int64		blkno = file->pos / BLCKSZ;
+		int			off = (int) (file->pos - BufFileBlockStart(blkno));
 
-		memcpy(ptr, file->buffer.data + file->pos, nthistime);
+		/*
+		 * Whole blocks that the request covers and no buffer holds are read
+		 * straight into the caller's memory.  A block the request covers only
+		 * in part is shared with what precedes or follows, which is likely
+		 * read next, so it is loaded into a buffer.
+		 */
+		if (off == 0 && size >= BLCKSZ &&
+			BufFileFindBuffer(file, blkno) < 0)
+		{
+			nthistime = BufFileReadBlocks(file, file->pos,
+										  BufFileDirectRunEnd(file, file->pos,
+															  file->pos + (int64) size),
+										  ptr);
+			if (nthistime == 0)
+				break;			/* the end of a file of unknown size */
+		}
+		else
+		{
+			BufFileBuffer *buf;
+			int			end = off + (int) Min(size, (size_t) (BLCKSZ - off));
+
+			end = (int) Min(end, BufFileReadLimit(file) - BufFileBlockStart(blkno));
+			buf = BufFileGetBuffer(file, blkno, off, end, true, false);
+			end = Min(end, buf->validhi);
+			if (end <= off)
+				break;			/* the end of a file of unknown size */
+			nthistime = end - off;
+			memcpy(ptr, buf->data + off, nthistime);
+		}
 
 		file->pos += nthistime;
 		ptr = (char *) ptr + nthistime;
@@ -682,13 +1212,7 @@ BufFileReadCommon(BufFile *file, void *ptr, size_t size, bool exact, bool eofOK)
 
 	if (exact &&
 		(nread != start_size && !(nread == 0 && eofOK)))
-		ereport(ERROR,
-				errcode_for_file_access(),
-				file->name ?
-				errmsg("could not read from file set \"%s\": read only %zu of %zu bytes",
-					   file->name, nread, start_size) :
-				errmsg("could not read from temporary file: read only %zu of %zu bytes",
-					   nread, start_size));
+		BufFileReportShortRead(file, nread, start_size);
 
 	return nread;
 }
@@ -727,118 +1251,117 @@ BufFileReadMaybeEOF(BufFile *file, void *ptr, size_t size, bool eofOK)
  *
  * Read exactly 'size' bytes that end 'skip' bytes before the current
  * position, without moving the position.  Returns 'size', or 0 if the
- * position is the start of the file.  It is an error for the request to
- * begin before the start of the file.
+ * position is the start of the file.  It is an error for any of the request
+ * to lie outside the file.
  *
  * This is for a caller walking backward through records.  'skip' covers
- * trailing bytes that the caller's next step back reads again, such as
- * tuplestore's length word after each tuple.  When the request and the
- * skipped bytes fit in one block but are not all in the buffer, the buffer
- * is refilled with the block that ends at the position, rather than the one
- * starting there that a forward read loads, so records much smaller than a
- * block cost one read per block.
+ * trailing bytes that the caller need not read, such as tuplestore's length
+ * word after each tuple, which getlen() has noted.
  *
- * A larger request is copied from the buffer as far as it holds it, and the
- * rest is read straight into the caller's memory, leaving the buffer as it
- * is.
+ * The request is collected from its end, so that a walk back moves into the
+ * previous block as a walk forward moves into the next, and the pool reuses
+ * buffers for both alike.  As for a forward read, whole
+ * blocks the request covers and no buffer holds are read straight into the
+ * caller's memory.
  */
 size_t
 BufFilePeekBackward(BufFile *file, void *ptr, size_t size, size_t skip)
 {
-	size_t		left = size;
-	int			fileno;
-	pgoff_t		end;
+	int64		reqend = file->pos - (int64) skip;
+	int64		reqstart = reqend - (int64) size;
+	int64		end = reqend;
 
-	BufFileFlush(file);
-
-	if (file->curFile == 0 && file->curOffset + file->pos == 0)
+	if (file->pos == 0)
 		return 0;
 
-	/* Refill with the block ending at the position, dropping what is there */
-	if (file->pos < skip + size && skip + size <= BLCKSZ)
+	/* Nothing of the request can be read if it is not all in the file */
+	if (reqstart < 0 || reqend > BufFileKnownSize(file))
+		BufFileReportShortRead(file, 0, size);
+
+	/* The buffer last used often holds the whole request */
+	if (file->lastbuf >= 0)
 	{
-		int			nload;
+		BufFileBuffer *buf = &file->bufs[file->lastbuf];
+		int64		start = BufFileBlockStart(buf->blkno);
 
-		end = file->curOffset + file->pos;
-
-		/* At the start of a component file, go to the previous one's end */
-		if (end == 0)
+		if (reqstart >= start + buf->validlo && reqend <= start + buf->validhi)
 		{
-			Assert(file->curFile > 0);	/* position 0 returned above */
-			file->curFile--;
-			end = MAX_PHYSICAL_FILESIZE;
+			memcpy(ptr, buf->data + (reqstart - start), size);
+			(void) BufFileUseBuffer(file, file->lastbuf);
+			return size;
 		}
-		nload = Min(end, BLCKSZ);
-		file->curOffset = end - nload;
-		file->pos = 0;
-		file->nbytes = 0;
-		BufFileLoadBuffer(file);
-		if (file->nbytes < nload)
+	}
+
+	while (end > reqstart)
+	{
+		int64		blkno = (end - 1) / BLCKSZ;
+		int64		start = BufFileBlockStart(blkno);
+		int64		lo = Max(reqstart, start);
+
+		if (lo == start && end == start + BLCKSZ &&
+			BufFileFindBuffer(file, blkno) < 0)
 		{
-			/*
-			 * Past the end of the file, as after a seek there; leave the
-			 * buffer empty and read the request directly below.
-			 */
-			file->curOffset = end;
-			file->nbytes = 0;
+			/* Extend the run of whole blocks back within the component file */
+			int64		segstart = BufFileLogicalPos(BufFilePosFile(start), 0);
+
+			size_t		nread PG_USED_FOR_ASSERTS_ONLY;
+
+			while (lo - BLCKSZ >= reqstart && lo > segstart &&
+				   BufFileFindBuffer(file, lo / BLCKSZ - 1) < 0)
+				lo -= BLCKSZ;
+			nread = BufFileReadBlocks(file, lo, end,
+									  (char *) ptr + (lo - reqstart));
+			Assert(nread == (size_t) (end - lo));
 		}
 		else
-			file->pos = nload;
-	}
-
-	/* The buffer holds the tail of the request, if it reaches that far */
-	if (file->pos > skip)
-	{
-		size_t		inbuf = Min(left, (size_t) file->pos - skip);
-
-		left -= inbuf;
-		memcpy((char *) ptr + left,
-			   file->buffer.data + file->pos - skip - inbuf, inbuf);
-	}
-
-	/*
-	 * Read the rest straight into the caller's memory.  There is a rest when
-	 * the request does not fit in one block with the skipped bytes, when it
-	 * reaches past the start of a component file, or after a seek past the
-	 * end.  It ends where the copied part starts, or 'skip' bytes before the
-	 * position if nothing was copied; 'end' may be negative here.
-	 */
-	fileno = file->curFile;
-	end = file->curOffset + Min((pgoff_t) file->pos - (pgoff_t) skip, 0);
-	while (left > 0)
-	{
-		size_t		nthistime;
-		size_t		nread;
-
-		/* At or before the start of a component file, go to the previous one */
-		if (end <= 0)
 		{
-			if (fileno == 0)
-				break;
-			fileno--;
-			end += MAX_PHYSICAL_FILESIZE;
-			continue;
-		}
-		nthistime = Min(left, (size_t) end);
-		nread = BufFileReadAt(file, fileno, end - nthistime,
-							  (char *) ptr + left - nthistime, nthistime);
-		BufFileCountDirectRead(end - nthistime, nread);
-		left -= nread;
-		if (nread != nthistime)
-			break;
-		end -= nthistime;
-	}
+			BufFileBuffer *buf = BufFileGetBuffer(file, blkno,
+												  (int) (lo - start),
+												  (int) (end - start),
+												  false, false);
 
-	if (left > 0)
-		ereport(ERROR,
-				errcode_for_file_access(),
-				file->name ?
-				errmsg("could not read from file set \"%s\": read only %zu of %zu bytes",
-					   file->name, size - left, size) :
-				errmsg("could not read from temporary file: read only %zu of %zu bytes",
-					   size - left, size));
+			Assert(start + buf->validlo <= lo && end <= start + buf->validhi);
+			memcpy((char *) ptr + (lo - reqstart), buf->data + (lo - start),
+				   end - lo);
+		}
+		end = lo;
+	}
 
 	return size;
+}
+
+/*
+ * Fill every segment before 'end', which starts a segment, from the one the
+ * file ends in: a segment that exists gets its last byte written, and one that
+ * does not is made first.  The file system leaves the rest unallocated and it
+ * reads as zeros, so every segment but the last keeps its full length when a
+ * write or an append goes on in a later segment.  fd.c charges the segment's
+ * full length against temp_file_limit all the same.
+ */
+static void
+BufFileFillSegments(BufFile *file, int64 end)
+{
+	char		zero = 0;
+
+	Assert(BufFilePosOffset(end) == 0);
+
+	for (int fileno = BufFilePosFile(file->size);
+		 fileno < BufFilePosFile(end); fileno++)
+	{
+		/* Nothing has been written there, the buffers included */
+		Assert(BufFileLogicalPos(fileno + 1, 0) - 1 >= file->size);
+		CHECK_FOR_INTERRUPTS();
+
+		while (fileno >= file->numFiles)
+			extendBufFile(file);
+		if (FileWrite(file->files[fileno], &zero, 1,
+					  MAX_PHYSICAL_FILESIZE - 1,
+					  WAIT_EVENT_BUFFILE_WRITE) != 1)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not write to file \"%s\": %m",
+							FilePathName(file->files[fileno]))));
+	}
 }
 
 /*
@@ -851,36 +1374,71 @@ void
 BufFileWrite(BufFile *file, const void *ptr, size_t size)
 {
 	size_t		nthistime;
+	int64		segstart;
 
-	Assert(!file->readOnly);
+	if (file->readOnly)
+		elog(ERROR, "cannot write to read-only BufFile");
+	Assert(file->size >= 0);
+
+	/*
+	 * The buffer last used often takes the whole write, continuing or
+	 * overwriting its data without leaving a gap.
+	 */
+	if (file->lastbuf >= 0 && size > 0)
+	{
+		BufFileBuffer *buf = &file->bufs[file->lastbuf];
+		int64		off = file->pos - BufFileBlockStart(buf->blkno);
+
+		if (off >= buf->validlo && off <= buf->validhi &&
+			off + (int64) size <= BLCKSZ)
+		{
+			BufFileCopyToBuffer(buf, (int) off, ptr, (int) size);
+			(void) BufFileUseBuffer(file, file->lastbuf);
+			file->pos += size;
+			file->size = Max(file->size, file->pos);
+			return;
+		}
+	}
+
+	/*
+	 * A write past the end leaves a hole, which reads as zeros.  The segments
+	 * before it are filled first if the write starts in a later one.
+	 */
+	segstart = BufFileLogicalPos(BufFilePosFile(file->pos), 0);
+	if (size > 0 && file->size < segstart)
+		BufFileFillSegments(file, segstart);
 
 	while (size > 0)
 	{
-		if (file->pos >= BLCKSZ)
+		int64		blkno = file->pos / BLCKSZ;
+		int			off = (int) (file->pos - BufFileBlockStart(blkno));
+
+		if (off == 0 && size >= BLCKSZ &&
+			BufFileFindBuffer(file, blkno) < 0)
 		{
-			/* Buffer full, dump it out */
-			if (file->dirty)
-				BufFileDumpBuffer(file);
-			else
-			{
-				/* Hmm, went directly from reading to writing? */
-				file->curOffset += file->pos;
-				file->pos = 0;
-				file->nbytes = 0;
-			}
+			/*
+			 * Write whole blocks that no buffer holds straight from the
+			 * caller's memory, up to the segment end.
+			 */
+			nthistime = BufFileDirectRunEnd(file, file->pos,
+											file->pos + (int64) size) -
+				file->pos;
+			BufFileWriteAt(file, file->pos, ptr, nthistime);
+			pgBufferUsage.temp_blks_written += nthistime / BLCKSZ;
+		}
+		else
+		{
+			BufFileBuffer *buf;
+
+			nthistime = Min(size, BLCKSZ - off);
+			buf = BufFileGetBuffer(file, blkno, off, off + (int) nthistime,
+								   true, true);
+			BufFileFillGap(file, buf, off, off + (int) nthistime);
+			BufFileCopyToBuffer(buf, off, ptr, (int) nthistime);
 		}
 
-		nthistime = BLCKSZ - file->pos;
-		if (nthistime > size)
-			nthistime = size;
-		Assert(nthistime > 0);
-
-		memcpy(file->buffer.data + file->pos, ptr, nthistime);
-
-		file->dirty = true;
 		file->pos += nthistime;
-		if (file->nbytes < file->pos)
-			file->nbytes = file->pos;
+		file->size = Max(file->size, file->pos);
 		ptr = (const char *) ptr + nthistime;
 		size -= nthistime;
 	}
@@ -894,10 +1452,8 @@ BufFileWrite(BufFile *file, const void *ptr, size_t size)
 static void
 BufFileFlush(BufFile *file)
 {
-	if (file->dirty)
-		BufFileDumpBuffer(file);
-
-	Assert(!file->dirty);
+	for (int i = 0; i < file->nbufs; i++)
+		BufFileFlushBuffer(file, &file->bufs[i]);
 }
 
 /*
@@ -905,25 +1461,26 @@ BufFileFlush(BufFile *file)
  *
  * Like fseek(), except that target position needs two values in order to
  * work when logical filesize exceeds maximum value representable by pgoff_t.
- * We do not support relative seeks across more than that, however.
- * I/O errors are reported by ereport().
+ * We do not support relative seeks across more than that, however.  No data
+ * is read or written.  Any position up to BUFFILE_MAX_POS may be sought: a
+ * read past the end gets nothing, and a write there leaves a hole, filling
+ * the segments before it (see BufFileFillSegments).
  *
- * Result is 0 if OK, EOF if not.  Logical position is not moved if an
- * impossible seek is attempted.
+ * Result is 0 if OK, EOF if the position would be negative or past that
+ * limit, in which case the logical position is not moved.
  */
 int
 BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence)
 {
-	int			newFile;
-	pgoff_t		newOffset;
+	int64		newPos;
 
 	switch (whence)
 	{
 		case SEEK_SET:
-			if (fileno < 0)
+			if (fileno < 0 ||
+				pg_add_s64_overflow(BufFileLogicalPos(fileno, 0), offset,
+									&newPos))
 				return EOF;
-			newFile = fileno;
-			newOffset = offset;
 			break;
 		case SEEK_CUR:
 
@@ -931,83 +1488,32 @@ BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence)
 			 * Relative seek considers only the signed offset, ignoring
 			 * fileno.
 			 */
-			newFile = file->curFile;
-			newOffset = (file->curOffset + file->pos) + offset;
+			newPos = file->pos + offset;
 			break;
 		case SEEK_END:
-
-			/*
-			 * The file size of the last file gives us the end offset of that
-			 * file.
-			 */
-			newFile = file->numFiles - 1;
-			newOffset = FileSize(file->files[file->numFiles - 1]);
-			if (newOffset < 0)
-				ereport(ERROR,
-						(errcode_for_file_access(),
-						 errmsg("could not determine size of temporary file \"%s\" from BufFile \"%s\": %m",
-								FilePathName(file->files[file->numFiles - 1]),
-								file->name)));
+			newPos = BufFileKnownSize(file);
 			break;
 		default:
 			elog(ERROR, "invalid whence: %d", whence);
 			return EOF;
 	}
-	while (newOffset < 0)
-	{
-		if (--newFile < 0)
-			return EOF;
-		newOffset += MAX_PHYSICAL_FILESIZE;
-	}
-	if (newFile == file->curFile &&
-		newOffset >= file->curOffset &&
-		newOffset <= file->curOffset + file->nbytes)
-	{
-		/*
-		 * Seek is to a point within existing buffer; we can just adjust
-		 * pos-within-buffer, without flushing buffer.  Note this is OK
-		 * whether reading or writing, but buffer remains dirty if we were
-		 * writing.
-		 */
-		file->pos = (int64) (newOffset - file->curOffset);
-		return 0;
-	}
-	/* Otherwise, must reposition buffer, so flush any dirty data */
-	BufFileFlush(file);
-
-	/*
-	 * At this point and no sooner, check for seek past last segment. The
-	 * above flush could have created a new segment, so checking sooner would
-	 * not work (at least not with this code).
-	 */
-
-	/* convert seek to "start of next seg" to "end of last seg" */
-	if (newFile == file->numFiles && newOffset == 0)
-	{
-		newFile--;
-		newOffset = MAX_PHYSICAL_FILESIZE;
-	}
-	while (newOffset > MAX_PHYSICAL_FILESIZE)
-	{
-		if (++newFile >= file->numFiles)
-			return EOF;
-		newOffset -= MAX_PHYSICAL_FILESIZE;
-	}
-	if (newFile >= file->numFiles)
+	if (newPos < 0 || newPos > BUFFILE_MAX_POS)
 		return EOF;
-	/* Seek is OK! */
-	file->curFile = newFile;
-	file->curOffset = newOffset;
-	file->pos = 0;
-	file->nbytes = 0;
+
+	/* Seek is OK!  The buffers stay as they are. */
+	file->pos = newPos;
 	return 0;
 }
 
+/*
+ * The offset is always less than MAX_PHYSICAL_FILESIZE: the end of a full
+ * segment is reported as the start of the next one, which may not exist yet.
+ */
 void
 BufFileTell(BufFile *file, int *fileno, pgoff_t *offset)
 {
-	*fileno = file->curFile;
-	*offset = file->curOffset + file->pos;
+	*fileno = BufFilePosFile(file->pos);
+	*offset = BufFilePosOffset(file->pos);
 }
 
 /*
@@ -1031,17 +1537,26 @@ BufFileSeekBlock(BufFile *file, int64 blknum)
 }
 
 /*
- * Returns the amount of data in the given BufFile, in bytes.
- *
- * Returned value includes the size of any holes left behind by BufFileAppend.
- * ereport()s on failure.
+ * Returns the logical size of the given BufFile, in bytes, including data
+ * still in buffers and any holes, whether left by a write past the end or
+ * by BufFileAppend.
  */
 int64
 BufFileSize(BufFile *file)
 {
+	return BufFileKnownSize(file);
+}
+
+/*
+ * Size of the file on disk, from the size of its last physical file.
+ * ereport()s on failure.  Caller must have no dirty buffers; an appended
+ * target has its size set by BufFileAppend().
+ */
+static int64
+BufFileDiskSize(BufFile *file)
+{
 	int64		lastFileSize;
 
-	/* Get the size of the last physical file. */
 	lastFileSize = FileSize(file->files[file->numFiles - 1]);
 	if (lastFileSize < 0)
 		ereport(ERROR,
@@ -1065,8 +1580,8 @@ BufFileSize(BufFile *file)
  * This operation works by manipulating lists of segment files, so the
  * file content is always appended at a MAX_PHYSICAL_FILESIZE-aligned
  * boundary, typically creating empty holes before the boundary.  These
- * areas do not contain any interesting data, and cannot be read from by
- * caller.
+ * areas do not contain any interesting data, and read as zeros.  The target
+ * becomes read-only, as what is appended to it is.
  *
  * Returns the block number within target where the contents of source
  * begins.  Caller should apply this as an offset when working off block
@@ -1075,19 +1590,39 @@ BufFileSize(BufFile *file)
 int64
 BufFileAppend(BufFile *target, BufFile *source)
 {
-	int64		startBlock = (int64) target->numFiles * BUFFILE_SEG_SIZE;
-	int			newNumFiles = target->numFiles + source->numFiles;
+	int64		startBlock;
+	int			newNumFiles;
 	int			i;
 
 	Assert(source->readOnly);
-	Assert(!source->dirty);
 
 	if (target->resowner != source->resowner)
 		elog(ERROR, "could not append BufFile with non-matching resource owner");
 
+	/* Buffered data's segment must exist before others follow it */
+	BufFileFlush(target);
+	(void) BufFileKnownSize(target);
+
+	/*
+	 * Fill the target's last segment, so that only the last segment of the
+	 * result is short.  A read-only target cannot be written, so it keeps a
+	 * short segment, whose missing part reads as zeros.
+	 */
+	if (!target->readOnly &&
+		target->size < BufFileLogicalPos(target->numFiles, 0))
+		BufFileFillSegments(target, BufFileLogicalPos(target->numFiles, 0));
+
+	/* What follows cannot be written, so nothing more is written to target */
+	target->readOnly = true;
+
+	startBlock = (int64) target->numFiles * BUFFILE_SEG_SIZE;
+	newNumFiles = target->numFiles + source->numFiles;
+
 	target->files = repalloc_array(target->files, File, newNumFiles);
 	for (i = target->numFiles; i < newNumFiles; i++)
 		target->files[i] = source->files[i - target->numFiles];
+	target->size = BufFileLogicalPos(target->numFiles, 0) +
+		BufFileKnownSize(source);
 	target->numFiles = newNumFiles;
 
 	return startBlock;
@@ -1099,55 +1634,47 @@ BufFileAppend(BufFile *target, BufFile *source)
  * Cut a file made by BufFileCreateTemp() back to the given fileno and offset,
  * which a caller uses to undo a write that failed part way.  Writes nothing,
  * so the cause of that failure does not stop it; dirty data before that
- * point stays in the buffer.  Everything before that point stays readable,
- * also a hole that only the buffer's data, cut off, would have made.
+ * point stays in the buffers.
  */
 void
 BufFileTruncateTemp(BufFile *file, int fileno, pgoff_t offset)
 {
-	int64		size = (int64) fileno * MAX_PHYSICAL_FILESIZE + offset;
-	int64		bufstart = (int64) file->curFile * MAX_PHYSICAL_FILESIZE +
-		file->curOffset;
+	int64		size = BufFileLogicalPos(fileno, offset);
 
 	Assert(file->fileset == NULL && !file->readOnly);
-	Assert(fileno >= 0 && offset >= 0);
+	Assert(size >= 0 && size <= file->size);
 
-	/*
-	 * Name the point by the segment holding the byte before it, as
-	 * BufFileSeek() does; BufFileTell() can give an offset past a segment.
-	 */
-	fileno = size > 0 ? (int) ((size - 1) / MAX_PHYSICAL_FILESIZE) : 0;
-	offset = (pgoff_t) (size - (int64) fileno * MAX_PHYSICAL_FILESIZE);
+	/* Name the point as a segment and an offset in it, also if given past one */
+	fileno = (int) (size / MAX_PHYSICAL_FILESIZE);
+	offset = (pgoff_t) (size % MAX_PHYSICAL_FILESIZE);
 
-	if (size > bufstart)
+	/* Drop what the buffers hold past size */
+	for (int i = 0; i < file->nbufs; i++)
 	{
-		/* Drop what the buffer holds past that point */
-		file->nbytes = Min(file->nbytes, size - bufstart);
-		file->pos = Min(file->pos, file->nbytes);
-		if (file->nbytes == 0)
-			file->dirty = false;
-	}
-	else if (file->dirty && size > BufFileSize(file))
-	{
-		/*
-		 * The buffer lies past a hole that the cut ends in.  Keep the hole's
-		 * last byte as the data to write, so that the file still ends there.
-		 */
-		file->curFile = fileno;
-		file->curOffset = offset - 1;
-		file->buffer.data[0] = 0;
-		file->pos = file->nbytes = 1;
-	}
-	else
-	{
-		file->curFile = fileno;
-		file->curOffset = offset;
-		file->pos = file->nbytes = 0;
-		file->dirty = false;
+		BufFileBuffer *buf = &file->bufs[i];
+		int64		keep;
+
+		if (buf->blkno < 0)
+			continue;
+		keep = size - BufFileBlockStart(buf->blkno);
+		if (keep <= 0)
+		{
+			BufFileSetBlock(file, i, -1);
+			buf->validlo = buf->validhi = 0;
+			buf->dirtylo = buf->dirtyhi = 0;
+			if (file->lastbuf == i)
+				file->lastbuf = -1;
+			continue;
+		}
+		buf->validhi = Min(buf->validhi, keep);
+		buf->validlo = Min(buf->validlo, buf->validhi);
+		buf->dirtyhi = Min(buf->dirtyhi, keep);
+		if (buf->dirtylo >= buf->dirtyhi)
+			buf->dirtylo = buf->dirtyhi = 0;
 	}
 
-	/* Close the component files past that point, which deletes them */
-	while (file->numFiles - 1 > fileno)
+	/* Close the component files past size, which deletes them */
+	while (file->numFiles - 1 > Max(fileno, 0))
 		FileClose(file->files[--file->numFiles]);
 
 	/* Cut the last one */
@@ -1168,6 +1695,9 @@ BufFileTruncateTemp(BufFile *file, int fileno, pgoff_t offset)
 					 errmsg("could not truncate file \"%s\": %m",
 							FilePathName(file->files[fileno]))));
 	}
+
+	file->size = size;
+	file->pos = Min(file->pos, size);
 }
 
 /*
@@ -1177,11 +1707,14 @@ BufFileTruncateTemp(BufFile *file, int fileno, pgoff_t offset)
 void
 BufFileTruncateFileSet(BufFile *file, int fileno, pgoff_t offset)
 {
-	int			numFiles = file->numFiles;
-	int			newFile = fileno;
-	pgoff_t		newOffset = file->curOffset;
+	int			numFiles;
+	int64		newSize;
 	char		segment_name[MAXPGPATH];
 	int			i;
+
+	/* Simpler than working out what part of the buffers survives */
+	BufFileFlush(file);
+	numFiles = file->numFiles;
 
 	/*
 	 * Loop over all the files up to the given fileno and remove the files
@@ -1201,14 +1734,6 @@ BufFileTruncateFileSet(BufFile *file, int fileno, pgoff_t offset)
 						 errmsg("could not delete fileset \"%s\": %m",
 								segment_name)));
 			numFiles--;
-			newOffset = MAX_PHYSICAL_FILESIZE;
-
-			/*
-			 * This is required to indicate that we have deleted the given
-			 * fileno.
-			 */
-			if (i == fileno)
-				newFile--;
 		}
 		else
 		{
@@ -1218,49 +1743,19 @@ BufFileTruncateFileSet(BufFile *file, int fileno, pgoff_t offset)
 						(errcode_for_file_access(),
 						 errmsg("could not truncate file \"%s\": %m",
 								FilePathName(file->files[i]))));
-			newOffset = offset;
 		}
 	}
 
 	file->numFiles = numFiles;
+	file->size = BufFileDiskSize(file);
 
-	/*
-	 * If the truncate point is within existing buffer then we can just adjust
-	 * pos within buffer.
-	 */
-	if (newFile == file->curFile &&
-		newOffset >= file->curOffset &&
-		newOffset <= file->curOffset + file->nbytes)
+	/* All buffers are clean after the flush above, so just drop them */
+	newSize = BufFileLogicalPos(fileno, offset);
+	file->pos = Min(file->pos, newSize);
+	for (i = 0; i < file->nbufs; i++)
 	{
-		/* No need to reset the current pos if the new pos is greater. */
-		if (newOffset <= file->curOffset + file->pos)
-			file->pos = (int64) newOffset - file->curOffset;
-
-		/* Adjust the nbytes for the current buffer. */
-		file->nbytes = (int64) newOffset - file->curOffset;
+		BufFileSetBlock(file, i, -1);
+		file->bufs[i].validlo = file->bufs[i].validhi = 0;
 	}
-	else if (newFile == file->curFile &&
-			 newOffset < file->curOffset)
-	{
-		/*
-		 * The truncate point is within the existing file but prior to the
-		 * current position, so we can forget the current buffer and reset the
-		 * current position.
-		 */
-		file->curOffset = newOffset;
-		file->pos = 0;
-		file->nbytes = 0;
-	}
-	else if (newFile < file->curFile)
-	{
-		/*
-		 * The truncate point is prior to the current file, so need to reset
-		 * the current position accordingly.
-		 */
-		file->curFile = newFile;
-		file->curOffset = newOffset;
-		file->pos = 0;
-		file->nbytes = 0;
-	}
-	/* Nothing to do, if the truncate point is beyond current file. */
+	file->lastbuf = -1;
 }

@@ -351,6 +351,7 @@ BtreeLastVisibleEntry
 BtreeLevel
 Bucket
 BufFile
+BufFileBuffer
 Buffer
 BufferAccessStrategy
 BufferAccessStrategyType

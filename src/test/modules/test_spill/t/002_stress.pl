@@ -4,7 +4,9 @@
 # files, near the start of a file and around the end of its first 1GB
 # segment (about 1GB written per seed); and random tuplestore calls on a
 # store that stays in memory and one that spills, checked against each other.
-# The summary goes to stress-<label>.txt.
+# Near the start of a file the BufFile operations run with temp_file_buffers
+# set to 1, 3 and 16, the seeds split among them.  The summary goes to
+# stress-<label>.txt.
 #
 # SPILL_STRESS_SEEDS (default 200) and SPILL_STRESS_BOUNDARY_SEEDS (default
 # 4) set the number of seeds, SPILL_STRESS_OPS (default 20000) the
@@ -37,12 +39,12 @@ my @rows;
 # Run one call per seed; record the count of failures and the first one
 sub run_seeds
 {
-	my ($what, $n, $call) = @_;
+	my ($what, $n, $call, $setup) = @_;
 	my ($fail, $first) = (0, '');
 
 	for my $seed (1 .. $n)
 	{
-		my $sql = "SELECT " . $call->($seed);
+		my $sql = ($setup // '') . "SELECT " . $call->($seed);
 		my ($ret, $out, $err) = $node->psql('postgres', $sql);
 		next if $ret == 0 && $out =~ /^ok/;
 		$fail++;
@@ -55,19 +57,28 @@ sub run_seeds
 	is($fail, 0, "$what, $n seeds") or diag($first);
 }
 
+# Buffer counts to try near the start of a file
+my @nbufs = (1, 3, 16);
+
 foreach my $kind (0, 1)
 {
 	foreach my $boundary (0, 1)
 	{
-		run_seeds(
-			'buffile '
-			  . ($kind     ? 'fileset'            : 'temporary')
-			  . ($boundary ? ', segment boundary' : ', file start'),
-			$boundary ? $bseeds : $seeds,
-			sub {
-				"test_spill_buffile_stress($_[0], $nops, $kind, "
-				  . ($boundary ? 'true' : 'false') . ")";
-			});
+		foreach my $nb ($boundary ? (undef) : @nbufs)
+		{
+			run_seeds(
+					'buffile '
+				  . ($kind       ? 'fileset'            : 'temporary')
+				  . ($boundary   ? ', segment boundary' : ', file start')
+				  . (defined $nb ? ", $nb buffers"      : ''),
+				# seeds split among the buffer counts, rounded up
+				$boundary ? $bseeds : int(($seeds + $#nbufs) / @nbufs),
+				sub {
+					"test_spill_buffile_stress($_[0], $nops, $kind, "
+					  . ($boundary ? 'true' : 'false') . ")";
+				},
+				defined $nb ? "SET temp_file_buffers = $nb;\n" : undef);
+		}
 	}
 }
 run_seeds('tuplestore, memory against spilled',

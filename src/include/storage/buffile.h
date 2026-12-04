@@ -32,12 +32,20 @@
 
 typedef struct BufFile BufFile;
 
+/* The most buffers a BufFile can hold, as for the GUC */
+#define BUFFILE_MAX_BUFFERS		256
+
+/* GUC */
+extern PGDLLIMPORT int temp_file_buffers;
+
 /*
  * prototypes for functions in buffile.c
  */
 
 extern BufFile *BufFileCreateTemp(bool interXact);
 extern void BufFileClose(BufFile *file);
+extern void BufFileSetBuffers(BufFile *file, int nbufs);
+extern void BufFileLimitBuffers(BufFile *file, int nbufs);
 pg_nodiscard extern size_t BufFileRead(BufFile *file, void *ptr, size_t size);
 extern void BufFileReadExact(BufFile *file, void *ptr, size_t size);
 extern size_t BufFileReadMaybeEOF(BufFile *file, void *ptr, size_t size, bool eofOK);

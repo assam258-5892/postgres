@@ -29,6 +29,7 @@
 #include "access/xact.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
+#include "executor/instrument.h"
 #include "executor/tuptable.h"
 #include "common/pg_prng.h"
 #include "fmgr.h"
@@ -233,6 +234,21 @@ op_wide_run(Stress *s)
 	}
 }
 
+/* Raise, or lower, the number of buffers a file may hold */
+static void
+op_buffers(Stress *s)
+{
+	int			n = (int) rnd(s, 1, 16);
+	bool		lower = rnd(s, 0, 1) == 0;
+
+	snprintf(s->lastop, sizeof(s->lastop), "%s buffers %d",
+			 lower ? "limit" : "set", n);
+	if (lower)
+		BufFileLimitBuffers(s->f, n);
+	else
+		BufFileSetBuffers(s->f, n);
+}
+
 static void
 op_peek(Stress *s)
 {
@@ -269,7 +285,7 @@ op_tell(Stress *s)
 		FAIL(s, "tell gave (%d, " INT64_FORMAT ")", fileno, (int64) offset);
 }
 
-/* The end of the segment the file ends in, as far as a seek may go */
+/* The end of the segment the file ends in */
 static int64
 seek_limit(Stress *s)
 {
@@ -280,6 +296,7 @@ static void
 op_seek(Stress *s)
 {
 	int64		target = rnd_pos(s);
+	int64		save;
 	int			r;
 
 	switch (rnd(s, 0, 5))
@@ -287,6 +304,11 @@ op_seek(Stress *s)
 		case 0:
 			snprintf(s->lastop, sizeof(s->lastop), "seek cur to " INT64_FORMAT, target);
 			r = BufFileSeek(s->f, 0, (pgoff_t) (target - s->pos), SEEK_CUR);
+			break;
+		case 1:
+			target = s->size;
+			snprintf(s->lastop, sizeof(s->lastop), "seek end " INT64_FORMAT, target);
+			r = BufFileSeek(s->f, 0, 0, SEEK_END);
 			break;
 		case 2:
 			target = (target / BLCKSZ) * BLCKSZ;
@@ -296,10 +318,11 @@ op_seek(Stress *s)
 			r = BufFileSeekBlock(s->f, target / BLCKSZ);
 			break;
 		case 4:
-			/* past the end, where a write leaves a hole */
+			/* past the end, where a write leaves a hole, at times a block */
 			target = s->size + rnd(s, 1, 3 * BLCKSZ);
-			/* a write at the end of a short segment would leave it short */
-			target = Min(target, Min(s->base + WINDOW, seek_limit(s) - 1));
+			if (rnd(s, 0, 1))
+				target = (target + BLCKSZ - 1) / BLCKSZ * BLCKSZ;
+			target = Min(target, s->base + WINDOW);
 			if (target <= s->size)
 				return;
 			snprintf(s->lastop, sizeof(s->lastop), "seek past end to " INT64_FORMAT,
@@ -307,14 +330,18 @@ op_seek(Stress *s)
 			do_seek(s, target);
 			return;
 		case 5:
-			/* beyond the segment after the last one, which must fail */
+			/* into the segment after the last one, where reads get nothing */
+			save = s->pos;
 			target = seek_limit(s) + rnd(s, 1, BLCKSZ);
-			snprintf(s->lastop, sizeof(s->lastop), "seek beyond limit to " INT64_FORMAT,
+			snprintf(s->lastop, sizeof(s->lastop), "seek far to " INT64_FORMAT,
 					 target);
-			if (BufFileSeek(s->f, (int) (target / SEGSIZE),
-							(pgoff_t) (target % SEGSIZE), SEEK_SET) != EOF)
-				FAIL(s, "seek beyond the last segment succeeded");
+			do_seek(s, target);
 			op_tell(s);
+			snprintf(s->lastop, sizeof(s->lastop), "read far at " INT64_FORMAT,
+					 target);
+			if (BufFileRead(s->f, s->rbuf, 1) != 0)
+				FAIL(s, "read past the end returned data");
+			do_seek(s, save);
 			return;
 		default:
 			snprintf(s->lastop, sizeof(s->lastop), "seek to " INT64_FORMAT, target);
@@ -448,6 +475,8 @@ stress_one(Stress *s, int nops)
 			op_export(s);
 		else if (c < 983)
 			op_wide_run(s);
+		else
+			op_buffers(s);
 	}
 	op_verify(s);
 }
@@ -518,6 +547,36 @@ test_spill_buffile_stress(PG_FUNCTION_ARGS)
  * assertion in it.
  */
 
+/* Whether writing one byte raises an error, run in a subtransaction */
+static bool
+write_errors(BufFile *f)
+{
+	MemoryContext oldcxt = CurrentMemoryContext;
+	ResourceOwner oldowner = CurrentResourceOwner;
+	bool		errored = false;
+	char		c = 'x';
+
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(oldcxt);
+	PG_TRY();
+	{
+		BufFileWrite(f, &c, 1);
+		BufFileSeek(f, 0, 0, SEEK_SET);
+		ReleaseCurrentSubTransaction();
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(oldcxt);
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		errored = true;
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(oldcxt);
+	CurrentResourceOwner = oldowner;
+	return errored;
+}
+
 static bool
 all_zero(const char *buf, size_t n)
 {
@@ -542,6 +601,71 @@ check_hole_in_segment(void)
 	ok = BufFileRead(f, buf, 90) == 90 && all_zero(buf, 90);
 	BufFileClose(f);
 	return ok;
+}
+
+/* A write starting in the next segment leaves a hole that reads as zeros */
+static bool
+check_hole_across_segments(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	char		buf[100];
+	bool		ok;
+
+	BufFileWrite(f, "0123456789", 10);
+	BufFileSeek(f, 1, 0, SEEK_SET);
+	BufFileWrite(f, "x", 1);
+	BufFileSeek(f, 0, 10, SEEK_SET);
+	ok = BufFileRead(f, buf, 100) == 100 && all_zero(buf, 100);
+	BufFileClose(f);
+	return ok;
+}
+
+/* The end of a full segment is reported as the start of the next */
+static bool
+check_tell_at_segment_end(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	int			fileno;
+	pgoff_t		offset;
+
+	BufFileSeek(f, 0, (pgoff_t) (SEGSIZE - 1), SEEK_SET);
+	BufFileWrite(f, "x", 1);
+	BufFileTell(f, &fileno, &offset);
+	BufFileClose(f);
+	return fileno == 1 && offset == 0;
+}
+
+/* The size of a fileset file counts what is not written out yet */
+static bool
+check_size_counts_buffer(void)
+{
+	FileSet		fs;
+	BufFile    *f;
+	bool		ok;
+
+	FileSetInit(&fs);
+	f = BufFileCreateFileSet(&fs, "size");
+	BufFileWrite(f, "0123456789", 10);
+	ok = BufFileSize(f) == 10;
+	BufFileClose(f);
+	FileSetDeleteAll(&fs);
+	return ok;
+}
+
+/* Seeking to the end counts what is not written out yet */
+static bool
+check_seek_end_counts_buffer(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	int			fileno;
+	pgoff_t		offset;
+
+	BufFileWrite(f, "0123456789", 10);
+	BufFileSeek(f, 0, 0, SEEK_SET);
+	BufFileSeek(f, 0, 0, SEEK_END);
+	BufFileTell(f, &fileno, &offset);
+	BufFileClose(f);
+	return fileno == 0 && offset == 10;
 }
 
 /* Bytes in use in a memory context and its children */
@@ -589,6 +713,121 @@ check_wide_memory(bool *write_kept, bool *read_kept)
 	MemoryContextDelete(cxt);
 }
 
+/*
+ * A seek to a negative position or past the farthest one fails, moving
+ * nothing.
+ */
+static bool
+check_seek_rejects(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	int			fileno;
+	pgoff_t		offset;
+	bool		ok;
+
+	BufFileWrite(f, "0123456789", 10);
+	BufFileSeek(f, 0, 5, SEEK_SET);
+	ok = BufFileSeek(f, 0, -6, SEEK_CUR) == EOF &&
+		BufFileSeek(f, -1, 0, SEEK_SET) == EOF &&
+		BufFileSeek(f, INT_MAX, 1, SEEK_SET) == EOF;
+	BufFileTell(f, &fileno, &offset);
+	BufFileClose(f);
+	return ok && fileno == 0 && offset == 5;
+}
+
+/*
+ * A write two segments past the end fills the segments before it, which read
+ * as zeros, also once the file is opened read-only and its size is not known
+ */
+static bool
+check_far_write(void)
+{
+	FileSet		fs;
+	BufFile    *f;
+	char		buf[100];
+	bool		ok;
+
+	FileSetInit(&fs);
+	f = BufFileCreateFileSet(&fs, "far");
+	BufFileWrite(f, "0123456789", 10);
+	ok = BufFileSeek(f, 2, BLCKSZ, SEEK_SET) == 0;
+	BufFileWrite(f, "y", 1);
+	BufFileClose(f);
+	f = BufFileOpenFileSet(&fs, "far", O_RDONLY, false);
+	BufFileSeek(f, 0, 10, SEEK_SET);
+	ok = ok && BufFileRead(f, buf, 100) == 100 && all_zero(buf, 100);
+	BufFileSeek(f, 1, SEGSIZE - 50, SEEK_SET);
+	ok = ok && BufFileRead(f, buf, 100) == 100 && all_zero(buf, 100);
+	BufFileSeek(f, 2, BLCKSZ - 1, SEEK_SET);
+	ok = ok && BufFileRead(f, buf, 100) == 2 && buf[0] == 0 && buf[1] == 'y';
+	ok = ok && BufFileSize(f) == 2 * SEGSIZE + BLCKSZ + 1;
+	BufFileClose(f);
+	FileSetDeleteAll(&fs);
+	return ok;
+}
+
+/*
+ * After appending, the hole before the appended part reads as zeros and
+ * the target is read-only.
+ */
+static void
+check_append(bool *hole_zero, bool *read_only)
+{
+	FileSet		fs;
+	BufFile    *t;
+	BufFile    *src;
+	char		buf[10];
+
+	FileSetInit(&fs);
+	t = BufFileCreateFileSet(&fs, "target");
+	BufFileWrite(t, "0123456789", 10);
+	src = BufFileCreateFileSet(&fs, "source");
+	BufFileWrite(src, "abcdefghij", 10);
+	BufFileClose(src);
+	src = BufFileOpenFileSet(&fs, "source", O_RDONLY, false);
+	BufFileAppend(t, src);
+	BufFileSeek(t, 0, 10, SEEK_SET);
+	*hole_zero = BufFileRead(t, buf, 10) == 10 && all_zero(buf, 10);
+	*read_only = write_errors(t);
+	BufFileClose(t);
+	FileSetDeleteAll(&fs);
+}
+
+/*
+ * Appending to a target opened read-only, as a sort's leader does, gives the
+ * size and data of both, with the target's short segment reading as zeros
+ */
+static bool
+check_append_read_only(void)
+{
+	FileSet		fs;
+	BufFile    *t;
+	BufFile    *src;
+	char		buf[10];
+	bool		ok;
+
+	FileSetInit(&fs);
+	t = BufFileCreateFileSet(&fs, "target");
+	BufFileWrite(t, "0123456789", 10);
+	BufFileClose(t);
+	src = BufFileCreateFileSet(&fs, "source");
+	BufFileWrite(src, "abcdefghij", 10);
+	BufFileClose(src);
+	t = BufFileOpenFileSet(&fs, "target", O_RDONLY, false);
+	src = BufFileOpenFileSet(&fs, "source", O_RDONLY, false);
+	ok = BufFileAppend(t, src) == SEGSIZE / BLCKSZ;
+	ok = ok && BufFileSize(t) == SEGSIZE + 10;
+	BufFileSeek(t, 1, 0, SEEK_SET);
+	ok = ok && BufFileRead(t, buf, 10) == 10 && memcmp(buf, "abcdefghij", 10) == 0;
+	BufFileSeek(t, 0, 10, SEEK_SET);
+	ok = ok && BufFileRead(t, buf, 10) == 10 && all_zero(buf, 10);
+	BufFileSeek(t, 0, 0, SEEK_SET);
+	ok = ok && BufFileRead(t, buf, 10) == 10 && memcmp(buf, "0123456789", 10) == 0;
+	BufFileClose(t);
+	FileSetDeleteAll(&fs);
+	return ok;
+}
+
 /* Write at a position, then read elsewhere, so that it is written out */
 static void
 write_out(BufFile *f, int fileno, pgoff_t offset, const char *data, size_t n)
@@ -627,6 +866,83 @@ check_truncate_temp_across_segments(void)
 	ok = ok && BufFileRead(f, buf, 10) == 9 && memcmp(buf, "012abz", 6) == 0 &&
 		all_zero(buf + 6, 2) && buf[8] == 'y';
 	BufFileClose(f);
+	return ok;
+}
+
+/*
+ * Reading back and forth across a block boundary, after a pass through the
+ * file has filled the pool, reads neither block again
+ */
+static bool
+check_round_trip_keeps_blocks(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	char		buf[1000];
+	int64		boundary = 11 * BLCKSZ;
+	int64		before = 0;
+	bool		ok = true;
+
+	memset(buf, 'x', sizeof(buf));
+	BufFileSetBuffers(f, 4);
+	for (int64 n = 0; n < 20 * BLCKSZ; n += sizeof(buf))
+		BufFileWrite(f, buf, sizeof(buf));
+	BufFileSeek(f, 0, 0, SEEK_SET);
+	for (int64 n = sizeof(buf); n < boundary; n += sizeof(buf))
+		BufFileReadExact(f, buf, sizeof(buf));
+
+	for (int i = 0; i < 51 && ok; i++)
+	{
+		/* Count from the second trip, once both blocks are in */
+		if (i == 1)
+			before = pgBufferUsage.temp_blks_read;
+		BufFileSeek(f, 0, (pgoff_t) (boundary - 4), SEEK_SET);
+		ok = BufFileRead(f, buf, 8) == 8 &&
+			BufFilePeekBackward(f, buf, 8, 0) == 8;
+	}
+	BufFileClose(f);
+	return ok && pgBufferUsage.temp_blks_read == before;
+}
+
+/*
+ * Lowering the number of buffers writes out and frees the ones over the new
+ * limit, and the file reads back as written
+ */
+static bool
+check_limit_buffers(void)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+											  "test_spill limit",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
+	BufFile    *f = BufFileCreateTemp(false);
+	char		buf[BLCKSZ];
+	int64		used;
+	bool		ok = true;
+
+	BufFileSetBuffers(f, 8);
+	for (int b = 0; b < 8; b++)
+	{
+		memset(buf, 'a' + b, BLCKSZ);
+		BufFileWrite(f, buf, BLCKSZ);
+	}
+	/* Leave a part of each block dirty in a buffer of its own */
+	for (int b = 7; b >= 0; b--)
+	{
+		BufFileSeek(f, 0, (pgoff_t) b * BLCKSZ + 100, SEEK_SET);
+		BufFileWrite(f, "0123456789", 10);
+	}
+	used = context_used(cxt);
+	BufFileLimitBuffers(f, 2);
+	ok = used - context_used(cxt) >= 6 * BLCKSZ;
+
+	BufFileSeek(f, 0, 0, SEEK_SET);
+	for (int b = 0; b < 8 && ok; b++)
+		ok = BufFileRead(f, buf, BLCKSZ) == BLCKSZ && buf[0] == 'a' + b &&
+			memcmp(buf + 100, "0123456789", 10) == 0 &&
+			buf[110] == 'a' + b && buf[BLCKSZ - 1] == 'a' + b;
+	BufFileClose(f);
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
 	return ok;
 }
 
@@ -830,12 +1146,21 @@ Datum
 test_spill_buffile_semantics(PG_FUNCTION_ARGS)
 {
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
-	bool		write_kept,
+	bool		hole_zero,
+				read_only,
+				write_kept,
 				read_kept;
 
 	InitMaterializedSRF(fcinfo, 0);
 
 	put_check(rsinfo, "hole_in_segment_reads_zero", check_hole_in_segment());
+	put_check(rsinfo, "hole_across_segments_reads_zero", check_hole_across_segments());
+	put_check(rsinfo, "tell_at_segment_end_is_next_segment", check_tell_at_segment_end());
+	put_check(rsinfo, "size_counts_buffered_data", check_size_counts_buffer());
+	put_check(rsinfo, "seek_end_counts_buffered_data", check_seek_end_counts_buffer());
+	put_check(rsinfo, "seek_rejects_negative_and_too_far", check_seek_rejects());
+	put_check(rsinfo, "far_write_fills_segments_with_zeros", check_far_write());
+	put_check(rsinfo, "append_to_read_only_target", check_append_read_only());
 	put_check(rsinfo, "truncate_temporary_across_segments",
 			  check_truncate_temp_across_segments());
 	put_check(rsinfo, "truncate_temporary_in_hole", check_truncate_temp_in_hole());
@@ -844,6 +1169,13 @@ test_spill_buffile_semantics(PG_FUNCTION_ARGS)
 	put_check(rsinfo, "truncate_temporary_on_disk", check_truncate_temp_on_disk());
 	put_check(rsinfo, "truncate_temporary_segment_end",
 			  check_truncate_temp_segment_end());
+	put_check(rsinfo, "round_trip_at_boundary_keeps_blocks",
+			  check_round_trip_keeps_blocks());
+	put_check(rsinfo, "limit_buffers_writes_out_and_frees",
+			  check_limit_buffers());
+	check_append(&hole_zero, &read_only);
+	put_check(rsinfo, "append_hole_reads_zero", hole_zero);
+	put_check(rsinfo, "append_leaves_target_read_only", read_only);
 	check_wide_memory(&write_kept, &read_kept);
 	put_check(rsinfo, "wide_sequential_write_keeps_memory", write_kept);
 	put_check(rsinfo, "wide_sequential_read_keeps_memory", read_kept);
