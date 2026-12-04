@@ -1970,6 +1970,37 @@ include_dir 'conf.d'
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-temp-file-buffers" xreflabel="temp_file_buffers">
+      <term><varname>temp_file_buffers</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>temp_file_buffers</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Sets the number of buffers, each of <symbol>BLCKSZ</symbol>
+        bytes (typically 8kB), that each temporary file may hold.  A query
+        step that reads or writes a temporary file at several places at once
+        keeps each place in its own buffer instead of reading it again.  A
+        tuplestore, which holds the rows of window functions, materialized
+        common table expressions and cursors among others, uses one buffer
+        for each of its read positions plus two, up to 256, if this setting
+        is lower.  The default is one buffer; the allowed range is 1 to 256.
+        The value is taken when a temporary file is created or opened.  A
+        temporary file longer than this many blocks holds this many buffers
+        if it is read or written in pieces smaller than a block, so a hash
+        join with many batches uses this much memory for each batch file; one
+        read and written only in whole blocks, as by sorts, holds none.  This
+        memory is not counted
+        against <xref linkend="guc-work-mem"/>, and data that is still in
+        a buffer when a temporary file is deleted is never written, so it is
+        not counted in <xref linkend="guc-temp-file-limit"/>,
+        <xref linkend="guc-log-temp-files"/> or the temporary block
+        statistics.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-max-prepared-transactions" xreflabel="max_prepared_transactions">
       <term><varname>max_prepared_transactions</varname> (<type>integer</type>)
       <indexterm>
