@@ -17,6 +17,9 @@
  * test_spill_tuplestore_failed_put() checks that a tuplestore stays usable
  * after puts that fail on temp_file_limit.
  *
+ * test_spill_tuplestore_buffers() checks fixed cases of the buffers a
+ * spilled tuplestore's file keeps and writes, and reports whether each holds.
+ *
  * Copyright (c) 2026, PostgreSQL Global Development Group
  *
  * IDENTIFICATION
@@ -33,6 +36,7 @@
 #include "catalog/pg_type.h"
 #include "common/pg_prng.h"
 #include "executor/executor.h"
+#include "executor/instrument.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
 #include "funcapi.h"
@@ -69,6 +73,7 @@ typedef struct Stress
 	int64		size;
 	int64		pos;
 	bool		readonly;
+	bool		fixedbufs;		/* keep the number of buffers it starts with */
 
 	pg_prng_state rng;
 	int			opno;
@@ -235,6 +240,25 @@ op_wide_run(Stress *s)
 	}
 }
 
+/* Lower the extra buffers of a file, or hold or give up the current block */
+static void
+op_buffers(Stress *s)
+{
+	int			n = (int) rnd(s, 1, 16);
+	bool		lower = rnd(s, 0, 1) == 0;
+	int64		blk = BufFileTellBlock(s->f);
+
+	snprintf(s->lastop, sizeof(s->lastop), "%s %d",
+			 lower ? "limit buffers" : n <= 12 ? "hold block" : "unhold block",
+			 lower ? n : (int) blk);
+	if (lower)
+		BufFileLimitBuffers(s->f, n);
+	else if (n <= 12)
+		(void) BufFileHoldBlock(s->f, blk);
+	else
+		BufFileUnholdBlock(s->f, blk);
+}
+
 static void
 op_peek(Stress *s)
 {
@@ -284,7 +308,7 @@ op_tell(Stress *s)
 		FAIL(s, "tell gave (%d, " INT64_FORMAT ")", fileno, (int64) offset);
 }
 
-/* The end of the segment the file ends in, as far as a seek may go */
+/* The end of the segment the file ends in */
 static int64
 seek_limit(Stress *s)
 {
@@ -295,6 +319,7 @@ static void
 op_seek(Stress *s)
 {
 	int64		target = rnd_pos(s);
+	int64		save;
 	int			r;
 
 	switch (rnd(s, 0, 5))
@@ -302,6 +327,11 @@ op_seek(Stress *s)
 		case 0:
 			snprintf(s->lastop, sizeof(s->lastop), "seek cur to " INT64_FORMAT, target);
 			r = BufFileSeek(s->f, 0, (pgoff_t) (target - s->pos), SEEK_CUR);
+			break;
+		case 1:
+			target = s->size;
+			snprintf(s->lastop, sizeof(s->lastop), "seek end " INT64_FORMAT, target);
+			r = BufFileSeek(s->f, 0, 0, SEEK_END);
 			break;
 		case 2:
 			target = (target / BLCKSZ) * BLCKSZ;
@@ -311,10 +341,11 @@ op_seek(Stress *s)
 			r = BufFileSeekBlock(s->f, target / BLCKSZ);
 			break;
 		case 4:
-			/* past the end, where a write leaves a hole */
+			/* past the end so a write leaves a hole, at times block-aligned */
 			target = s->size + rnd(s, 1, 3 * BLCKSZ);
-			/* a write at the end of a short segment would leave it short */
-			target = Min(target, Min(s->base + WINDOW, seek_limit(s) - 1));
+			if (rnd(s, 0, 1))
+				target = (target + BLCKSZ - 1) / BLCKSZ * BLCKSZ;
+			target = Min(target, s->base + WINDOW);
 			if (target <= s->size)
 				return;
 			snprintf(s->lastop, sizeof(s->lastop), "seek past end to " INT64_FORMAT,
@@ -322,14 +353,18 @@ op_seek(Stress *s)
 			do_seek(s, target);
 			return;
 		case 5:
-			/* beyond the end of the last segment, which must fail */
+			/* into the segment after the last one, where reads get nothing */
+			save = s->pos;
 			target = seek_limit(s) + rnd(s, 1, BLCKSZ);
-			snprintf(s->lastop, sizeof(s->lastop), "seek beyond limit to " INT64_FORMAT,
+			snprintf(s->lastop, sizeof(s->lastop), "seek far to " INT64_FORMAT,
 					 target);
-			if (BufFileSeek(s->f, (int) (target / SEGSIZE),
-							(pgoff_t) (target % SEGSIZE), SEEK_SET) != EOF)
-				FAIL(s, "seek beyond the last segment succeeded");
+			do_seek(s, target);
 			op_tell(s);
+			snprintf(s->lastop, sizeof(s->lastop), "read far at " INT64_FORMAT,
+					 target);
+			if (BufFileRead(s->f, s->rbuf, 1) != 0)
+				FAIL(s, "read past the end returned data");
+			do_seek(s, save);
 			return;
 		default:
 			snprintf(s->lastop, sizeof(s->lastop), "seek to " INT64_FORMAT, target);
@@ -463,6 +498,8 @@ stress_one(Stress *s, int nops)
 			op_export(s);
 		else if (c < 983)
 			op_wide_run(s);
+		else if (!s->fixedbufs)
+			op_buffers(s);
 	}
 	op_verify(s);
 }
@@ -473,7 +510,8 @@ stress_one(Stress *s, int nops)
  * Runs nops random operations on a temporary file (kind 0) or a fileset file
  * (kind 1).  Without boundary they stay in the first WINDOW bytes; with it
  * the file first gets nearly a full segment and they stay around the end of
- * that segment.  Returns 'ok', or raises an error naming the failing step.
+ * that segment.  Odd seeds keep the number of buffers the file starts with.
+ * Returns 'ok', or raises an error naming the failing step.
  */
 PG_FUNCTION_INFO_V1(test_spill_buffile_stress);
 Datum
@@ -488,6 +526,7 @@ test_spill_buffile_stress(PG_FUNCTION_ARGS)
 	memset(&s, 0, sizeof(s));
 	s.kind = kind;
 	pg_prng_seed(&s.rng, (uint64) seed);
+	s.fixedbufs = (seed % 2) != 0;
 	/* Start just before the first segment ends, so the file crosses it */
 	s.base = boundary ? SEGSIZE - 16 * BLCKSZ : 0;
 	s.data = palloc0(WINDOW);
@@ -540,6 +579,36 @@ test_spill_buffile_stress(PG_FUNCTION_ARGS)
  * Semantic checks.  Each one sets up its own file and reports true or false.
  */
 
+/* Whether writing one byte raises an error, run in a subtransaction */
+static bool
+write_errors(BufFile *f)
+{
+	MemoryContext oldcxt = CurrentMemoryContext;
+	ResourceOwner oldowner = CurrentResourceOwner;
+	bool		errored = false;
+	char		c = 'x';
+
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(oldcxt);
+	PG_TRY();
+	{
+		BufFileWrite(f, &c, 1);
+		BufFileSeek(f, 0, 0, SEEK_SET);
+		ReleaseCurrentSubTransaction();
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(oldcxt);
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		errored = true;
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(oldcxt);
+	CurrentResourceOwner = oldowner;
+	return errored;
+}
+
 static bool
 all_zero(const char *buf, size_t n)
 {
@@ -566,6 +635,71 @@ check_hole_in_segment(void)
 	return ok;
 }
 
+/* A write starting in the next segment leaves a hole that reads as zeros */
+static bool
+check_hole_across_segments(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	char		buf[100];
+	bool		ok;
+
+	BufFileWrite(f, "0123456789", 10);
+	BufFileSeek(f, 1, 0, SEEK_SET);
+	BufFileWrite(f, "x", 1);
+	BufFileSeek(f, 0, 10, SEEK_SET);
+	ok = BufFileRead(f, buf, 100) == 100 && all_zero(buf, 100);
+	BufFileClose(f);
+	return ok;
+}
+
+/* The end of a full segment is reported as the start of the next */
+static bool
+check_tell_at_segment_end(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	int			fileno;
+	pgoff_t		offset;
+
+	BufFileSeek(f, 0, (pgoff_t) (SEGSIZE - 1), SEEK_SET);
+	BufFileWrite(f, "x", 1);
+	BufFileTell(f, &fileno, &offset);
+	BufFileClose(f);
+	return fileno == 1 && offset == 0;
+}
+
+/* The size of a fileset file counts what is not written out yet */
+static bool
+check_size_counts_buffer(void)
+{
+	FileSet		fs;
+	BufFile    *f;
+	bool		ok;
+
+	FileSetInit(&fs);
+	f = BufFileCreateFileSet(&fs, "size");
+	BufFileWrite(f, "0123456789", 10);
+	ok = BufFileSize(f) == 10;
+	BufFileClose(f);
+	FileSetDeleteAll(&fs);
+	return ok;
+}
+
+/* Seeking to the end counts what is not written out yet */
+static bool
+check_seek_end_counts_buffer(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	int			fileno;
+	pgoff_t		offset;
+
+	BufFileWrite(f, "0123456789", 10);
+	BufFileSeek(f, 0, 0, SEEK_SET);
+	BufFileSeek(f, 0, 0, SEEK_END);
+	BufFileTell(f, &fileno, &offset);
+	BufFileClose(f);
+	return fileno == 0 && offset == 10;
+}
+
 /* Bytes in use in a memory context and its children */
 static int64
 context_used(MemoryContext cxt)
@@ -574,6 +708,41 @@ context_used(MemoryContext cxt)
 
 	MemoryContextMemConsumed(cxt, &c);
 	return (int64) (c.totalspace - c.freespace);
+}
+
+/* A temporary file made with temp_file_extra_buffers set to 'extra' */
+static BufFile *
+temp_file_with_extra(int extra)
+{
+	int			nestlevel = NewGUCNestLevel();
+	char		val[12];
+	BufFile    *f;
+
+	snprintf(val, sizeof(val), "%d", extra);
+	(void) set_config_option("temp_file_extra_buffers", val, PGC_USERSET,
+							 PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+	f = BufFileCreateTemp(false);
+	AtEOXact_GUC(true, nestlevel);
+	return f;
+}
+
+/* Buffers allocated in 'cxt' since it used 'base' bytes */
+static int
+pool_buffers(MemoryContext cxt, int64 base)
+{
+	return (int) ((context_used(cxt) - base) / BLCKSZ);
+}
+
+/* Read 100 bytes at the start of block 'blk'; returns the blocks read */
+static int64
+read_in_block(BufFile *f, int blk)
+{
+	char		buf[100];
+	int64		before = pgBufferUsage.temp_blks_read;
+
+	BufFileSeekBlock(f, blk);
+	BufFileReadExact(f, buf, sizeof(buf));
+	return pgBufferUsage.temp_blks_read - before;
 }
 
 /*
@@ -609,6 +778,122 @@ check_wide_memory(bool *write_kept, bool *read_kept)
 	BufFileClose(f);
 	MemoryContextSwitchTo(oldcxt);
 	MemoryContextDelete(cxt);
+}
+
+/*
+ * A seek to a negative position or past the farthest one fails, moving
+ * nothing.
+ */
+static bool
+check_seek_rejects(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	int			fileno;
+	pgoff_t		offset;
+	bool		ok;
+
+	BufFileWrite(f, "0123456789", 10);
+	BufFileSeek(f, 0, 5, SEEK_SET);
+	ok = BufFileSeek(f, 0, -6, SEEK_CUR) == EOF &&
+		BufFileSeek(f, -1, 0, SEEK_SET) == EOF &&
+		BufFileSeek(f, INT_MAX, 1, SEEK_SET) == EOF;
+	BufFileTell(f, &fileno, &offset);
+	BufFileClose(f);
+	return ok && fileno == 0 && offset == 5;
+}
+
+/*
+ * A write two segments past the end creates the segments before it.  Opened
+ * again read-only, the file reads as zeros between its first ten bytes and
+ * the write, and has its full size.
+ */
+static bool
+check_far_write(void)
+{
+	FileSet		fs;
+	BufFile    *f;
+	char		buf[100];
+	bool		ok;
+
+	FileSetInit(&fs);
+	f = BufFileCreateFileSet(&fs, "far");
+	BufFileWrite(f, "0123456789", 10);
+	ok = BufFileSeek(f, 2, BLCKSZ, SEEK_SET) == 0;
+	BufFileWrite(f, "y", 1);
+	BufFileClose(f);
+	f = BufFileOpenFileSet(&fs, "far", O_RDONLY, false);
+	BufFileSeek(f, 0, 10, SEEK_SET);
+	ok = ok && BufFileRead(f, buf, 100) == 100 && all_zero(buf, 100);
+	BufFileSeek(f, 1, SEGSIZE - 50, SEEK_SET);
+	ok = ok && BufFileRead(f, buf, 100) == 100 && all_zero(buf, 100);
+	BufFileSeek(f, 2, BLCKSZ - 1, SEEK_SET);
+	ok = ok && BufFileRead(f, buf, 100) == 2 && buf[0] == 0 && buf[1] == 'y';
+	ok = ok && BufFileSize(f) == 2 * SEGSIZE + BLCKSZ + 1;
+	BufFileClose(f);
+	FileSetDeleteAll(&fs);
+	return ok;
+}
+
+/*
+ * After appending, the hole before the appended part reads as zeros and
+ * the target is read-only.
+ */
+static void
+check_append(bool *hole_zero, bool *read_only)
+{
+	FileSet		fs;
+	BufFile    *t;
+	BufFile    *src;
+	char		buf[10];
+
+	FileSetInit(&fs);
+	t = BufFileCreateFileSet(&fs, "target");
+	BufFileWrite(t, "0123456789", 10);
+	src = BufFileCreateFileSet(&fs, "source");
+	BufFileWrite(src, "abcdefghij", 10);
+	BufFileClose(src);
+	src = BufFileOpenFileSet(&fs, "source", O_RDONLY, false);
+	BufFileAppend(t, src);
+	BufFileSeek(t, 0, 10, SEEK_SET);
+	*hole_zero = BufFileRead(t, buf, 10) == 10 && all_zero(buf, 10);
+	*read_only = write_errors(t);
+	BufFileClose(t);
+	FileSetDeleteAll(&fs);
+}
+
+/*
+ * Appending to a target opened read-only, as a sort's leader does, gives the
+ * size and data of both, with the target's short segment reading as zeros
+ */
+static bool
+check_append_read_only(void)
+{
+	FileSet		fs;
+	BufFile    *t;
+	BufFile    *src;
+	char		buf[10];
+	bool		ok;
+
+	FileSetInit(&fs);
+	t = BufFileCreateFileSet(&fs, "target");
+	BufFileWrite(t, "0123456789", 10);
+	BufFileClose(t);
+	src = BufFileCreateFileSet(&fs, "source");
+	BufFileWrite(src, "abcdefghij", 10);
+	BufFileClose(src);
+	t = BufFileOpenFileSet(&fs, "target", O_RDONLY, false);
+	src = BufFileOpenFileSet(&fs, "source", O_RDONLY, false);
+	ok = BufFileAppend(t, src) == SEGSIZE / BLCKSZ;
+	ok = ok && BufFileSize(t) == SEGSIZE + 10;
+	BufFileSeek(t, 1, 0, SEEK_SET);
+	ok = ok && BufFileRead(t, buf, 10) == 10 && memcmp(buf, "abcdefghij", 10) == 0;
+	BufFileSeek(t, 0, 10, SEEK_SET);
+	ok = ok && BufFileRead(t, buf, 10) == 10 && all_zero(buf, 10);
+	BufFileSeek(t, 0, 0, SEEK_SET);
+	ok = ok && BufFileRead(t, buf, 10) == 10 && memcmp(buf, "0123456789", 10) == 0;
+	BufFileClose(t);
+	FileSetDeleteAll(&fs);
+	return ok;
 }
 
 /* Write at a position, then read elsewhere, so that it is written out */
@@ -649,6 +934,81 @@ check_truncate_temp_across_segments(void)
 	ok = ok && BufFileRead(f, buf, 10) == 9 && memcmp(buf, "012abz", 6) == 0 &&
 		all_zero(buf + 6, 2) && buf[8] == 'y';
 	BufFileClose(f);
+	return ok;
+}
+
+/*
+ * Reading back and forth across a block boundary, after a pass through the
+ * file has filled the pool, reads neither block again
+ */
+static bool
+check_round_trip_keeps_blocks(void)
+{
+	BufFile    *f = temp_file_with_extra(4);
+	char		buf[1000];
+	int64		boundary = 11 * BLCKSZ;
+	int64		before = 0;
+	bool		ok = true;
+
+	memset(buf, 'x', sizeof(buf));
+	for (int64 n = 0; n < 20 * BLCKSZ; n += sizeof(buf))
+		BufFileWrite(f, buf, sizeof(buf));
+	BufFileSeek(f, 0, 0, SEEK_SET);
+	for (int64 n = sizeof(buf); n < boundary; n += sizeof(buf))
+		BufFileReadExact(f, buf, sizeof(buf));
+
+	for (int i = 0; i < 51 && ok; i++)
+	{
+		/* Count from the second trip, once both blocks are in */
+		if (i == 1)
+			before = pgBufferUsage.temp_blks_read;
+		BufFileSeek(f, 0, (pgoff_t) (boundary - 4), SEEK_SET);
+		ok = BufFileRead(f, buf, 8) == 8 &&
+			BufFilePeekBackward(f, buf, 8, 0) == 8;
+	}
+	BufFileClose(f);
+	return ok && pgBufferUsage.temp_blks_read == before;
+}
+
+/*
+ * Lowering the number of buffers writes out and frees the ones over the new
+ * limit, and the file reads back as written
+ */
+static bool
+check_limit_buffers(void)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+											  "test_spill limit",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
+	BufFile    *f = temp_file_with_extra(8);
+	char		buf[BLCKSZ];
+	int64		used;
+	bool		ok = true;
+
+	for (int b = 0; b < 8; b++)
+	{
+		memset(buf, 'a' + b, BLCKSZ);
+		BufFileWrite(f, buf, BLCKSZ);
+	}
+	/* Leave a part of each block dirty in a buffer of its own */
+	for (int b = 7; b >= 0; b--)
+	{
+		BufFileSeek(f, 0, (pgoff_t) b * BLCKSZ + 100, SEEK_SET);
+		BufFileWrite(f, "0123456789", 10);
+	}
+	used = context_used(cxt);
+	BufFileLimitBuffers(f, 2);
+	ok = used - context_used(cxt) >= 6 * BLCKSZ;
+
+	BufFileSeek(f, 0, 0, SEEK_SET);
+	for (int b = 0; b < 8 && ok; b++)
+		ok = BufFileRead(f, buf, BLCKSZ) == BLCKSZ && buf[0] == 'a' + b &&
+			memcmp(buf + 100, "0123456789", 10) == 0 &&
+			buf[110] == 'a' + b && buf[BLCKSZ - 1] == 'a' + b;
+	BufFileClose(f);
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
 	return ok;
 }
 
@@ -1010,12 +1370,28 @@ test_spill_buffile_semantics(PG_FUNCTION_ARGS)
 {
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	bool		segments = PG_GETARG_BOOL(0);
-	bool		write_kept,
+	bool		hole_zero,
+				read_only,
+				write_kept,
 				read_kept;
 
 	InitMaterializedSRF(fcinfo, 0);
 
 	put_check(rsinfo, "hole_in_segment_reads_zero", check_hole_in_segment());
+	if (segments)
+	{
+		put_check(rsinfo, "hole_across_segments_reads_zero",
+				  check_hole_across_segments());
+		put_check(rsinfo, "tell_at_segment_end_is_next_segment",
+				  check_tell_at_segment_end());
+	}
+	put_check(rsinfo, "size_counts_buffered_data", check_size_counts_buffer());
+	put_check(rsinfo, "seek_end_counts_buffered_data", check_seek_end_counts_buffer());
+	put_check(rsinfo, "seek_rejects_negative_and_too_far", check_seek_rejects());
+	if (segments)
+		put_check(rsinfo, "far_write_fills_segments_with_zeros",
+				  check_far_write());
+	put_check(rsinfo, "append_to_read_only_target", check_append_read_only());
 	if (segments)
 		put_check(rsinfo, "truncate_temporary_across_segments",
 				  check_truncate_temp_across_segments());
@@ -1032,6 +1408,13 @@ test_spill_buffile_semantics(PG_FUNCTION_ARGS)
 	}
 	put_check(rsinfo, "peek_at_start_returns_zero", check_peek_at_start());
 	put_check(rsinfo, "peek_outside_file_fails", check_peek_outside_fails());
+	put_check(rsinfo, "round_trip_at_boundary_keeps_blocks",
+			  check_round_trip_keeps_blocks());
+	put_check(rsinfo, "limit_buffers_writes_out_and_frees",
+			  check_limit_buffers());
+	check_append(&hole_zero, &read_only);
+	put_check(rsinfo, "append_hole_reads_zero", hole_zero);
+	put_check(rsinfo, "append_leaves_target_read_only", read_only);
 	check_wide_memory(&write_kept, &read_kept);
 	put_check(rsinfo, "wide_sequential_write_keeps_memory", write_kept);
 	put_check(rsinfo, "wide_sequential_read_keeps_memory", read_kept);
@@ -1582,4 +1965,1131 @@ test_spill_tuplestore_failed_put(PG_FUNCTION_ARGS)
 	ExecDropSingleTupleTableSlot(slot);
 	tuplestore_end(ts);
 	PG_RETURN_BOOL(true);
+}
+
+/*
+ * Buffer checks on a spilled tuplestore with 64kB of work_mem and the pool
+ * it gets by default (see tuplestore.c).  Row k has key k, and every row
+ * read is checked against the key its pointer expects.
+ */
+typedef struct TsBuf
+{
+	Tuplestorestate *ts;
+	TupleDesc	desc;
+	TupleTableSlot *slot;
+	Datum		values[2];
+	bool		nulls[2];
+	int64		nextkey;
+	int64	   *pos;			/* row a forward fetch of each pointer gives */
+	bool	   *eof;			/* pointer ran past the end */
+	int			nptrs;
+	int			active;			/* active read pointer */
+	bool		bad;
+} TsBuf;
+
+static void
+tsb_begin(TsBuf *b, int eflags, int nptrs, int width)
+{
+	char	   *payload = palloc(width);
+
+	memset(payload, 'x', width);
+	b->desc = CreateTemplateTupleDesc(2);
+	TupleDescInitEntry(b->desc, 1, "k", INT8OID, -1, 0);
+	TupleDescInitEntry(b->desc, 2, "p", TEXTOID, -1, 0);
+	TupleDescFinalize(b->desc);
+	b->values[1] = PointerGetDatum(cstring_to_text_with_len(payload, width));
+	pfree(payload);
+	b->nulls[0] = b->nulls[1] = false;
+	b->nextkey = 0;
+	b->nptrs = nptrs;
+	b->active = 0;
+	b->pos = palloc0_array(int64, nptrs);
+	b->eof = palloc0_array(bool, nptrs);
+	b->bad = false;
+	b->ts = tuplestore_begin_heap((eflags & EXEC_FLAG_BACKWARD) != 0, false, 64);
+	tuplestore_set_eflags(b->ts, eflags);
+	for (int i = 1; i < nptrs; i++)
+		(void) tuplestore_alloc_read_pointer(b->ts, eflags);
+	b->slot = MakeSingleTupleTableSlot(b->desc, &TTSOpsMinimalTuple);
+}
+
+static void
+tsb_put(TsBuf *b, int64 n)
+{
+	for (int64 i = 0; i < n; i++)
+	{
+		/* A pointer past the end, unless active, now has the new row next */
+		for (int p = 0; p < b->nptrs; p++)
+		{
+			if (p != b->active && b->eof[p])
+			{
+				b->eof[p] = false;
+				b->pos[p] = b->nextkey;
+			}
+		}
+		b->values[0] = Int64GetDatum(b->nextkey++);
+		tuplestore_putvalues(b->ts, b->desc, b->values, b->nulls);
+	}
+}
+
+/* Move pointer p by up to n rows; returns the rows fetched */
+static int64
+tsb_read(TsBuf *b, int p, bool forward, int64 n)
+{
+	int64		got = 0;
+	bool		isnull;
+
+	tuplestore_select_read_pointer(b->ts, p);
+	b->active = p;
+
+	/*
+	 * As a cursor: a backward fetch gives the row before the one fetched
+	 * last, and the last row once forward fetches ran past the end
+	 */
+	while (got < n)
+	{
+		int64		key;
+		int64		want;
+
+		if (b->eof[p] && !forward)
+		{
+			b->eof[p] = false;
+			b->pos[p] = b->nextkey + 1;
+		}
+		want = forward ? b->pos[p] : b->pos[p] - 2;
+		if (!tuplestore_gettupleslot(b->ts, forward, false, b->slot))
+		{
+			if (forward)
+				b->eof[p] = true;
+			b->pos[p] = forward ? b->nextkey + 1 : 0;
+			break;
+		}
+		key = DatumGetInt64(slot_getattr(b->slot, 1, &isnull));
+		if (isnull || key != want)
+			b->bad = true;
+		b->pos[p] = forward ? b->pos[p] + 1 : b->pos[p] - 1;
+		got++;
+	}
+	return got;
+}
+
+/* Blocks read by one tsb_read() */
+static int64
+tsb_read_cost(TsBuf *b, int p, bool forward, int64 n)
+{
+	int64		before = pgBufferUsage.temp_blks_read;
+
+	(void) tsb_read(b, p, forward, n);
+	return pgBufferUsage.temp_blks_read - before;
+}
+
+static void
+tsb_seek(TsBuf *b, int p, int64 row)
+{
+	tuplestore_select_read_pointer(b->ts, p);
+	b->active = p;
+	if (!tuplestore_seek(b->ts, row))
+		b->bad = true;
+	b->pos[p] = row;
+	b->eof[p] = false;
+}
+
+static void
+tsb_copy(TsBuf *b, int from, int to)
+{
+	tuplestore_copy_read_pointer(b->ts, from, to);
+	b->pos[to] = b->pos[from];
+	b->eof[to] = b->eof[from];
+}
+
+/* Blocks the file would hold, written once each */
+static int64
+tsb_blocks(TsBuf *b)
+{
+	bool		used_disk;
+	int64		size;
+
+	tuplestore_get_stats(b->ts, &used_disk, &size);
+	return (size + BLCKSZ - 1) / BLCKSZ;
+}
+
+/* End the store; false if any row read was not the one expected */
+static bool
+tsb_end(TsBuf *b)
+{
+	bool		ok = !b->bad;
+
+	ExecDropSingleTupleTableSlot(b->slot);
+	tuplestore_end(b->ts);
+	pfree(b->pos);
+	pfree(b->eof);
+	return ok;
+}
+
+/*
+ * Pointer 1 rests at row 'rest', and with 'pass' pointer 0 reads all 4000
+ * rows.  Returns the blocks pointer 1 then reads for one more row, or -1 on a
+ * wrong row.
+ */
+static int64
+idle_pointer_reads(int64 rest, bool pass)
+{
+	TsBuf		b;
+	int64		n;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 2, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 1, true, rest);
+	if (pass)
+		(void) tsb_read(&b, 0, true, 4000);
+	n = tsb_read_cost(&b, 1, true, 1);
+	return tsb_end(&b) ? n : -1;
+}
+
+/* A pointer at rest keeps its block while another one passes through */
+static bool
+check_idle_pointer_keeps_block(void)
+{
+	bool		ok = true;
+
+	/* Two places, half a block apart, so as not to rely on one alignment */
+	for (int i = 0; i < 2; i++)
+	{
+		int64		rest = i == 0 ? 2000 : 2035;
+
+		ok = ok && idle_pointer_reads(rest, false) == 0 &&
+			idle_pointer_reads(rest, true) == 0;
+	}
+	return ok;
+}
+
+/*
+ * Four pointers at rest keep their blocks, one in the last block still being
+ * written, while pointer 0 passes through the file and back
+ */
+static bool
+check_idle_pointers_keep_blocks(void)
+{
+	TsBuf		b;
+	int64		reads = 0;
+
+	tsb_begin(&b, EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND, 5, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 1, true, 500);
+	(void) tsb_read(&b, 2, true, 1500);
+	(void) tsb_read(&b, 3, true, 2500);
+	(void) tsb_read(&b, 4, true, 4000);
+	(void) tsb_read(&b, 0, true, 4000);
+	(void) tsb_read(&b, 0, false, 4000);
+	for (int p = 1; p <= 3; p++)
+		reads += tsb_read_cost(&b, p, true, 1);
+	reads += tsb_read_cost(&b, 4, false, 1);
+	return tsb_end(&b) && reads == 0;
+}
+
+/*
+ * A pointer marked by copying it, moved ten blocks on and restored, finds
+ * the marked row without reading, as for the inner side of a merge join
+ */
+static bool
+check_mark_restore_keeps_block(void)
+{
+	TsBuf		b;
+	int64		reads;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 2, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 0, true, 2000);
+	tsb_copy(&b, 0, 1);
+	(void) tsb_read(&b, 0, true, 700);
+	tsb_copy(&b, 1, 0);
+	reads = tsb_read_cost(&b, 0, true, 1);
+	return tsb_end(&b) && reads == 0;
+}
+
+/*
+ * A reader 300 rows behind the end reads each block once, while another
+ * reads each row as it is added
+ */
+static bool
+check_lagging_reader_reads_once(void)
+{
+	TsBuf		b;
+	int64		r0 = pgBufferUsage.temp_blks_read;
+	int64		read;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 2, 100);
+	for (int64 i = 0; i < 6000; i++)
+	{
+		tsb_put(&b, 1);
+		(void) tsb_read(&b, 0, true, 1);
+		if (i >= 300)
+			(void) tsb_read(&b, 1, true, 1);
+	}
+	read = pgBufferUsage.temp_blks_read - r0;
+	return read <= tsb_blocks(&b) + 1 && tsb_end(&b);
+}
+
+/*
+ * A merge join's inner side, marked at the end, rereads a group of rows
+ * several blocks long added after the mark.  No block is written twice, and
+ * the last is still in its buffer.
+ */
+static bool
+check_mark_at_end_restore(void)
+{
+	TsBuf		b;
+	int64		w0 = pgBufferUsage.temp_blks_written;
+	int64		blocks;
+	int64		written;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 2, 100);
+	tsb_put(&b, 3000);
+	(void) tsb_read(&b, 0, true, 3000);
+	for (int g = 0; g < 5; g++)
+	{
+		tsb_copy(&b, 0, 1);
+		tsb_put(&b, 300);
+		(void) tsb_read(&b, 0, true, 300);
+		tsb_copy(&b, 1, 0);
+		(void) tsb_read(&b, 0, true, 300);
+	}
+	tsb_put(&b, 300);
+	written = pgBufferUsage.temp_blks_written - w0;
+	blocks = tsb_blocks(&b);
+	return written < blocks && tsb_end(&b);
+}
+
+/*
+ * A scroll cursor turns at the end after each row added.  Rows of 3kB cross
+ * a block boundary every few rows.  No block is written twice, and the last
+ * is still in its buffer.
+ */
+static bool
+check_turn_at_end_written_once(void)
+{
+	TsBuf		b;
+	int64		w0 = pgBufferUsage.temp_blks_written;
+	int64		written;
+
+	tsb_begin(&b, EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND, 1, 3000);
+	while (tuplestore_in_memory(b.ts))
+		tsb_put(&b, 1);
+	(void) tsb_read(&b, 0, true, b.nextkey + 1);
+	for (int i = 0; i < 300; i++)
+	{
+		tsb_put(&b, 1);
+		(void) tsb_read(&b, 0, false, 1);
+		(void) tsb_read(&b, 0, true, 2);
+	}
+	written = pgBufferUsage.temp_blks_written - w0;
+	return written < tsb_blocks(&b) && tsb_end(&b);
+}
+
+/*
+ * A merge join's inner side, marked at the end, rereads the few rows added
+ * since the mark without reading the file
+ */
+static bool
+check_mark_at_frontier(void)
+{
+	TsBuf		b;
+	int64		reads = 0;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 2, 100);
+	while (tuplestore_in_memory(b.ts))
+		tsb_put(&b, 1);
+	(void) tsb_read(&b, 0, true, b.nextkey + 1);
+	for (int g = 0; g < 300; g++)
+	{
+		tsb_copy(&b, 0, 1);
+		tsb_put(&b, 3);
+		tsb_copy(&b, 1, 0);
+		reads += tsb_read_cost(&b, 0, true, 4);
+	}
+	return tsb_end(&b) && reads == 0;
+}
+
+/* A pointer at rest keeps its block while another one rescans the file */
+static bool
+check_rescan_keeps_block(void)
+{
+	TsBuf		b;
+	int64		reads;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 2, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 1, true, 2000);
+	(void) tsb_read(&b, 0, true, 3000);
+	tuplestore_select_read_pointer(b.ts, 0);
+	b.active = 0;
+	tuplestore_rescan(b.ts);
+	b.pos[0] = 0;
+	b.eof[0] = false;
+	(void) tsb_read(&b, 0, true, 4000);
+	reads = tsb_read_cost(&b, 1, true, 1);
+	return tsb_end(&b) && reads == 0;
+}
+
+/*
+ * Pointers at rest keep their blocks while another seeks all over the file,
+ * also into those blocks
+ */
+static bool
+check_seek_keeps_idle_blocks(void)
+{
+	TsBuf		b;
+	int64		reads = 0;
+	uint32		r = 1;
+
+	tsb_begin(&b, EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND, 3, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 1, true, 1000);
+	(void) tsb_read(&b, 2, true, 3000);
+	for (int i = 0; i < 200; i++)
+	{
+		int64		row;
+
+		r = r * 1103515245 + 12345;
+		row = i % 10 == 0 ? 1000 + (i / 10) % 3 :
+			i % 10 == 5 ? 3000 - (i / 10) % 3 : (r >> 8) % 3999;
+		tsb_seek(&b, 0, row);
+		(void) tsb_read(&b, 0, true, 1);
+	}
+	reads += tsb_read_cost(&b, 1, true, 1);
+	reads += tsb_read_cost(&b, 2, true, 1);
+	return tsb_end(&b) && reads == 0;
+}
+
+/*
+ * Rows are added while pointer p reads lag[p] rows behind the end, as
+ * WindowAgg does
+ */
+static bool
+interleaved_writes_ok(int nptrs, const int *lag, int width, int64 rows)
+{
+	TsBuf		b;
+	int64		w0 = pgBufferUsage.temp_blks_written;
+	int64		r0 = pgBufferUsage.temp_blks_read;
+	int64		written;
+	int64		read;
+	int64		idle;
+	int64		blocks;
+
+	/* Pointer nptrs reads nothing and rests halfway into the file */
+	tsb_begin(&b, EXEC_FLAG_REWIND, nptrs + 1, width);
+	while (tuplestore_in_memory(b.ts))
+		tsb_put(&b, 1);
+	(void) tsb_read(&b, nptrs, true, b.nextkey / 2);
+	for (int p = 0; p < nptrs; p++)
+		tsb_seek(&b, p, Max(b.nextkey - lag[p], 0));
+	for (int64 i = 0; i < rows; i++)
+	{
+		tsb_put(&b, 1);
+		for (int p = 0; p < nptrs; p++)
+			(void) tsb_read(&b, p, true, 1);
+	}
+	written = pgBufferUsage.temp_blks_written - w0;
+	read = pgBufferUsage.temp_blks_read - r0;
+	idle = tsb_read_cost(&b, nptrs, true, 1);
+	blocks = tsb_blocks(&b);
+
+	/*
+	 * No block is written twice, and the last is still in its buffer.  Each
+	 * reader reads each block at most once.  The resting pointer keeps its
+	 * block unless its next row is wider than a block and read from the file.
+	 */
+	return written < blocks && read <= nptrs * blocks &&
+		(width >= BLCKSZ || idle == 0) && tsb_end(&b);
+}
+
+static bool
+check_write_end_written_once(void)
+{
+	static const int far[] = {300, 900};
+	static const int near[] = {0, 300};
+	static const int close[] = {10, 0};
+	static const int same[] = {300, 300};
+
+	return interleaved_writes_ok(2, far, 100, 6000) &&
+		interleaved_writes_ok(2, near, 100, 6000) &&
+		interleaved_writes_ok(2, close, 100, 6000) &&
+		interleaved_writes_ok(2, same, 100, 6000) &&
+		interleaved_writes_ok(2, near, 20000, 300);
+}
+
+/*
+ * Blocks read in 'steps' steps back from the end of 4000 rows, after pointer
+ * 1 moves 'skip1' rows back.  Pointers 0 and 1 step in turn, or pointer 1
+ * alone if nptrs is 1.  Pointer 0 first reads back to the start and forward
+ * again, so that no block is left in a buffer from the reads before.
+ * *blocks is the file's size in blocks.  -1 on a wrong row.
+ */
+static int64
+backward_reads(int nptrs, int64 skip1, int64 steps, int64 *blocks)
+{
+	TsBuf		b;
+	int64		before;
+
+	tsb_begin(&b, EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND, 2, 100);
+	tsb_put(&b, 4000);
+	for (int p = 0; p < 2; p++)
+		(void) tsb_read(&b, p, true, 4000);
+	(void) tsb_read(&b, 0, false, 4000);
+	(void) tsb_read(&b, 0, true, 4000);
+	(void) tsb_read(&b, 1, false, skip1);
+	before = pgBufferUsage.temp_blks_read;
+	for (int64 i = 0; i < steps; i++)
+	{
+		(void) tsb_read(&b, nptrs > 1 ? 0 : 1, false, 1);
+		if (nptrs > 1)
+			(void) tsb_read(&b, 1, false, 1);
+	}
+	before = pgBufferUsage.temp_blks_read - before;
+	*blocks = tsb_blocks(&b);
+	return tsb_end(&b) ? before : -1;
+}
+
+/*
+ * A pointer walking back alone reads each block it passes once.  Two
+ * pointers walking back in turn read hardly more than both alone.  A row
+ * that spans two blocks leaves the hold on the later one, so the other
+ * pointer may take the buffer of the earlier one, which is then read again.
+ */
+static bool
+check_backward_pointers_in_turn(void)
+{
+	int64		blocks;
+	int64		alone = backward_reads(1, 1500, 1500, &blocks);
+	int64		alone0 = backward_reads(1, 0, 1500, &blocks);
+	int64		span = (1500 * blocks + 3999) / 4000 + 1;
+
+	return alone >= 0 && alone0 >= 0 && alone <= span && alone0 <= span &&
+		backward_reads(2, 1500, 1500, &blocks) <= alone + alone0 + 3 &&
+		backward_reads(2, 30, 1500, &blocks) <= 2 * span + 2 &&
+		backward_reads(2, 0, 1500, &blocks) <= alone0 + 2;
+}
+
+/*
+ * Rows wider than two blocks, read forward by two pointers in turn, read no
+ * more blocks than each alone
+ */
+static bool
+check_wide_rows_in_turn(void)
+{
+	int64		alone[2] = {0, 0};
+	int64		both;
+
+	for (int p = 0; p < 3; p++)
+	{
+		TsBuf		b;
+		int64		before;
+		int64		n;
+
+		tsb_begin(&b, EXEC_FLAG_REWIND, 2, 20000);
+		tsb_put(&b, 300);
+		(void) tsb_read(&b, 1, true, 100);
+		before = pgBufferUsage.temp_blks_read;
+		for (int i = 0; i < 100; i++)
+		{
+			if (p != 1)
+				(void) tsb_read(&b, 0, true, 1);
+			if (p != 0)
+				(void) tsb_read(&b, 1, true, 1);
+		}
+		n = pgBufferUsage.temp_blks_read - before;
+		if (!tsb_end(&b))
+			return false;
+		if (p < 2)
+			alone[p] = n;
+		else
+			both = n;
+	}
+	return both <= alone[0] + alone[1] + 2;
+}
+
+/*
+ * Turning back and forth at each row over a stretch that holds block
+ * boundaries reads nothing: the block left is still in its buffer
+ */
+static bool
+check_lone_reader_turns_read_nothing(void)
+{
+	TsBuf		b;
+	int64		reads = 0;
+
+	tsb_begin(&b, EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND, 1, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 0, true, 4000);
+	(void) tsb_read(&b, 0, false, 3000);
+
+	/* Rows 1000 to 1199 span several block boundaries */
+	for (int64 r = 0; r < 200; r++)
+	{
+		(void) tsb_read(&b, 0, true, 1);
+		for (int i = 0; i < 25; i++)
+		{
+			reads += tsb_read_cost(&b, 0, false, 1);
+			reads += tsb_read_cost(&b, 0, true, 1);
+		}
+	}
+	return tsb_end(&b) && reads == 0;
+}
+
+/*
+ * 300 pointers read in turn as rows are added.  Then, with one resting in
+ * each block, visiting them out of block order reads only three blocks, for
+ * the next rows that fall in a block no pointer rests in.
+ */
+static bool
+check_many_pointers_keep_blocks(void)
+{
+	TsBuf		b;
+	int64		reads;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 300, 100);
+	for (int64 i = 0; i < 3000; i++)
+	{
+		tsb_put(&b, 1);
+		(void) tsb_read(&b, i % 300, true, 1 + i % 7);
+	}
+	for (int p = 0; p < 300; p++)
+		(void) tsb_read(&b, p, true, 3000);
+	if (!tsb_end(&b))
+		return false;
+
+	/* Rows of 100 bytes, about 70 a block: pointer p rests in block p */
+	tsb_begin(&b, EXEC_FLAG_REWIND, 300, 100);
+	tsb_put(&b, 300 * 70);
+	for (int p = 0; p < 300; p++)
+		(void) tsb_read(&b, p, true, (int64) p * 70 + 1);
+	reads = 0;
+	for (int p = 0; p < 300; p++)
+		reads += tsb_read_cost(&b, p * 97 % 300, true, 1);
+	return tsb_end(&b) && reads == 3;
+}
+
+/*
+ * Without holds a file's pool stays at temp_file_extra_buffers buffers, or at
+ * the limit BufFileLimitBuffers() set.  Each held block adds a buffer that is
+ * not reused.  A block held twice stays held after one BufFileUnholdBlock().
+ */
+static bool
+check_pool_follows_holds(void)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+											  "test_spill pool",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
+	bool		ok = true;
+
+	for (int c = 0; c < 3 && ok; c++)
+	{
+		int			extra = c == 0 ? 1 : 3;
+		int			spare = c == 2 ? 1 : extra;
+		BufFile    *f = temp_file_with_extra(extra);
+		char		blk[BLCKSZ];
+		int64		base;
+		int64		reads = 0;
+
+		/* Whole blocks take no buffer */
+		memset(blk, 'a', BLCKSZ);
+		for (int i = 0; i < 40; i++)
+			BufFileWrite(f, blk, BLCKSZ);
+		base = context_used(cxt);
+		if (c == 2)
+			BufFileLimitBuffers(f, 1);
+
+		for (int i = 0; i < 40; i++)
+			(void) read_in_block(f, i);
+		ok = pool_buffers(cxt, base) == spare;
+
+		/* Hold five blocks, block 0 twice, and pass over the rest */
+		for (int i = 0; i < 20; i += 4)
+		{
+			(void) read_in_block(f, i);
+			ok = ok && BufFileHoldBlock(f, i);
+		}
+		ok = ok && BufFileHoldBlock(f, 0);
+		for (int i = 20; i < 40; i++)
+			(void) read_in_block(f, i);
+		for (int i = 0; i < 20; i += 4)
+			reads += read_in_block(f, i);
+		ok = ok && reads == 0 && pool_buffers(cxt, base) == 5 + spare;
+
+		/* One hold less each: only block 0 is still held */
+		for (int i = 0; i < 20; i += 4)
+			BufFileUnholdBlock(f, i);
+		for (int i = 20; i < 40; i++)
+			(void) read_in_block(f, i);
+		ok = ok && read_in_block(f, 0) == 0 && read_in_block(f, 4) == 1 &&
+			pool_buffers(cxt, base) == 5 + spare;
+		BufFileClose(f);
+	}
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
+	return ok;
+}
+
+/*
+ * BufFileLimitBuffers() on five held and three extra buffers frees unheld
+ * ones from the end of the pool until one extra is left, stopping at a held
+ * buffer.  The held blocks keep their buffers.
+ */
+static bool
+check_limit_keeps_held(void)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+											  "test_spill limit held",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
+	bool		ok = true;
+
+	for (int c = 0; c < 2 && ok; c++)
+	{
+		BufFile    *f = temp_file_with_extra(3);
+		char		blk[BLCKSZ];
+		int64		base;
+		int64		reads = 0;
+
+		memset(blk, 'a', BLCKSZ);
+		for (int i = 0; i < 40; i++)
+			BufFileWrite(f, blk, BLCKSZ);
+		base = context_used(cxt);
+
+		/*
+		 * With c = 1 the pool has three buffers before the holds, so two
+		 * unheld ones end up in front of held ones, out of the limit's reach.
+		 */
+		for (int i = 20; i < 40 && c == 1; i++)
+			(void) read_in_block(f, i);
+		for (int i = 0; i < 20; i += 4)
+		{
+			(void) read_in_block(f, i);
+			ok = ok && BufFileHoldBlock(f, i);
+		}
+		for (int i = 20; i < 40; i++)
+			(void) read_in_block(f, i);
+		ok = ok && pool_buffers(cxt, base) == 8;
+
+		BufFileLimitBuffers(f, 1);
+		ok = ok && pool_buffers(cxt, base) == 6 + c;
+		for (int i = 20; i < 40; i++)
+			(void) read_in_block(f, i);
+		for (int i = 0; i < 20; i += 4)
+			reads += read_in_block(f, i);
+		ok = ok && reads == 0 && pool_buffers(cxt, base) == 6 + c;
+		BufFileClose(f);
+	}
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
+	return ok;
+}
+
+/*
+ * Truncation drops every hold on the blocks it removes, also a double hold.
+ * Holding as many other blocks then adds no buffer, and one more adds one.
+ */
+static bool
+check_truncate_drops_holds(void)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+											  "test_spill cut held",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
+	BufFile    *f = temp_file_with_extra(1);
+	char		blk[BLCKSZ];
+	int64		base;
+	int64		reads = 0;
+	bool		ok = true;
+
+	memset(blk, 'a', BLCKSZ);
+	for (int i = 0; i < 40; i++)
+		BufFileWrite(f, blk, BLCKSZ);
+	base = context_used(cxt);
+
+	/* Hold blocks 0, 4, 8, 12 and 16, the last twice: six buffers */
+	for (int i = 0; i < 20; i += 4)
+	{
+		(void) read_in_block(f, i);
+		ok = ok && BufFileHoldBlock(f, i);
+	}
+	ok = ok && BufFileHoldBlock(f, 16);
+	for (int i = 20; i < 40; i++)
+		(void) read_in_block(f, i);
+	ok = ok && pool_buffers(cxt, base) == 6;
+
+	/* The cut drops blocks 12 and 16; two others take their place */
+	truncate_temp(f, 0, 10 * BLCKSZ);
+	for (int i = 1; i < 3; i++)
+	{
+		(void) read_in_block(f, i);
+		ok = ok && BufFileHoldBlock(f, i);
+	}
+	for (int i = 5; i < 8; i++)
+		(void) read_in_block(f, i);
+	ok = ok && pool_buffers(cxt, base) == 6;
+
+	/* A sixth held block adds a buffer, and all six are still in theirs */
+	(void) read_in_block(f, 3);
+	ok = ok && BufFileHoldBlock(f, 3);
+	(void) read_in_block(f, 5);
+	for (int i = 0; i < 5; i++)
+		reads += read_in_block(f, i);
+	reads += read_in_block(f, 8);
+	ok = ok && reads == 0 && pool_buffers(cxt, base) == 7;
+	BufFileClose(f);
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
+	return ok;
+}
+
+/*
+ * A pointer reading alone holds only the block it is in: the block it left
+ * last is still in its buffer, and the one it started in is not
+ */
+static bool
+check_lone_reader_leaves_blocks(void)
+{
+	TsBuf		b;
+	int64		back;
+	int64		first;
+
+	tsb_begin(&b, EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND, 1, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 0, true, 2000);
+	back = tsb_read_cost(&b, 0, false, 60);
+	tuplestore_rescan(b.ts);
+	b.pos[0] = 0;
+	b.eof[0] = false;
+	first = tsb_read_cost(&b, 0, true, 1);
+	return tsb_end(&b) && back == 0 && first == 1;
+}
+
+/*
+ * Memory a store of 'nptrs' pointers uses beyond an empty one.  Pointers 1
+ * and up rest 400 rows apart.  Pointer 0 reads the whole file, and with
+ * 'back' it also reads it backward and seeks around.  *grown is what pointer
+ * 0 added after its first 200 rows.  -1 on a wrong row.
+ */
+static int64
+store_memory(int nptrs, bool back, int64 *grown)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+											  "test_spill store",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
+	int			eflags = EXEC_FLAG_REWIND | (back ? EXEC_FLAG_BACKWARD : 0);
+	TsBuf		b;
+	int64		before;
+	int64		empty;
+	int64		used;
+
+	tsb_begin(&b, eflags, nptrs, 100);
+	empty = context_used(cxt);
+	(void) tsb_end(&b);
+	MemoryContextReset(cxt);
+
+	tsb_begin(&b, eflags, nptrs, 100);
+	tsb_put(&b, 2000);
+	for (int p = 1; p < nptrs; p++)
+		(void) tsb_read(&b, p, true, 400 * p);
+	(void) tsb_read(&b, 0, true, 200);
+	before = context_used(cxt);
+	(void) tsb_read(&b, 0, true, 1800);
+	if (back)
+	{
+		(void) tsb_read(&b, 0, false, 1900);
+		for (int i = 0; i < 40; i++)
+		{
+			tsb_seek(&b, 0, (int64) (i * 13 % 40) * 50);
+			(void) tsb_read(&b, 0, true, 1);
+		}
+	}
+	used = context_used(cxt);
+	*grown = used - before;
+	if (!tsb_end(&b))
+		used = -1;
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
+	return used < 0 ? -1 : used - empty;
+}
+
+/*
+ * A store's pool has a buffer for the write end, one for each pointer
+ * resting in a block of its own and one more, and does not grow as a pointer
+ * passes over the file, nor as it then reads backward and seeks
+ */
+static bool
+check_store_pool_follows_pointers(void)
+{
+	for (int back = 0; back < 2; back++)
+	{
+		int64		grown1;
+		int64		grown5;
+		int64		one = store_memory(1, back != 0, &grown1);
+		int64		five = store_memory(5, back != 0, &grown5);
+
+		if (one < 0 || five < 0 || grown1 >= BLCKSZ || grown5 >= BLCKSZ)
+			return false;
+
+		/* 32-bit builds keep an index of their own too, see tuplestore.c */
+#if SIZEOF_VOID_P >= 8
+		if (one / BLCKSZ != 3 || five / BLCKSZ != 7)
+			return false;
+#else
+		if ((five - one) / BLCKSZ != 4)
+			return false;
+#endif
+	}
+	return true;
+}
+
+/*
+ * A file of 'nblocks' blocks and 'tail' more bytes of 'a'.  The blocks in
+ * 'held' are read in part so that a buffer has them; none is held with
+ * BufFileHoldBlock().  If 'dirtyblk' is not -1, 100 bytes of 'c' are written
+ * at offset 10 of that block and stay in its buffer.
+ */
+static BufFile *
+file_with_buffers(int nblocks, int tail, const int *held, int nheld,
+				  int dirtyblk)
+{
+	BufFile    *f = temp_file_with_extra(8);
+	char		blk[BLCKSZ];
+
+	memset(blk, 'a', BLCKSZ);
+	for (int i = 0; i < nblocks; i++)
+		BufFileWrite(f, blk, BLCKSZ);
+	if (tail > 0)
+		BufFileWrite(f, blk, tail);
+	for (int i = 0; i < nheld; i++)
+	{
+		BufFileSeekBlock(f, held[i]);
+		BufFileReadExact(f, blk, 100);
+	}
+	if (dirtyblk >= 0)
+	{
+		memset(blk, 'c', 100);
+		seek_to(f, (int64) dirtyblk * BLCKSZ + 10);
+		BufFileWrite(f, blk, 100);
+	}
+	return f;
+}
+
+/* Whether bytes [from, from + n) of the file are all 'c' */
+static bool
+file_bytes_are(BufFile *f, int64 from, int64 n, char c)
+{
+	char		buf[BLCKSZ];
+
+	seek_to(f, from);
+	while (n > 0)
+	{
+		int			k = (int) Min(n, (int64) BLCKSZ);
+
+		if (BufFileRead(f, buf, k) != k)
+			return false;
+		for (int i = 0; i < k; i++)
+		{
+			if (buf[i] != c)
+				return false;
+		}
+		from += k;
+		n -= k;
+	}
+	return true;
+}
+
+/*
+ * Write 'n' blocks of 'b' from block 'at' over file_with_buffers().  Its
+ * 'dirtyblk', if any, must lie in the run.  The write writes each block of
+ * the run once, writing out the buffers afterwards writes nothing more, and
+ * the file reads 'b' in the run and 'a' around it.
+ */
+static bool
+write_over_buffers_ok(int nblocks, int tail, const int *held, int nheld,
+					  int dirtyblk, int at, int n)
+{
+	BufFile    *f = file_with_buffers(nblocks, tail, held, nheld, dirtyblk);
+	char	   *data = palloc(n * BLCKSZ);
+	int64		size = Max(BufFileSize(f), (int64) (at + n) * BLCKSZ);
+	int64		runend = (int64) (at + n) * BLCKSZ;
+	int64		w0,
+				w1,
+				w2;
+	bool		ok;
+
+	memset(data, 'b', n * BLCKSZ);
+	BufFileSeekBlock(f, at);
+	w0 = pgBufferUsage.temp_blks_written;
+	BufFileWrite(f, data, n * BLCKSZ);
+	w1 = pgBufferUsage.temp_blks_written;
+
+	/* Keep one buffer and use it elsewhere, so every other one goes out */
+	BufFileLimitBuffers(f, 1);
+	seek_to(f, 0);
+	BufFileReadExact(f, data, 100);
+	w2 = pgBufferUsage.temp_blks_written;
+
+	ok = w1 - w0 == n && w2 == w1 && BufFileSize(f) == size &&
+		file_bytes_are(f, (int64) at * BLCKSZ, (int64) n * BLCKSZ, 'b') &&
+		(at == 0 || file_bytes_are(f, 0, (int64) at * BLCKSZ, 'a')) &&
+		(size == runend || file_bytes_are(f, runend, size - runend, 'a'));
+	BufFileClose(f);
+	pfree(data);
+	return ok;
+}
+
+/*
+ * Runs of whole blocks over buffered blocks: one in the middle, one partly
+ * dirty, both ends, two side by side, and a dirty partial last block that
+ * the run extends
+ */
+static bool
+check_write_over_buffered_block(void)
+{
+	static const int mid[] = {5};
+	static const int ends[] = {3, 6};
+	static const int pair[] = {4, 5};
+	static const int last[] = {10};
+
+	return write_over_buffers_ok(10, 0, mid, 1, -1, 3, 4) &&
+		write_over_buffers_ok(10, 0, NULL, 0, 5, 3, 4) &&
+		write_over_buffers_ok(10, 0, ends, 2, -1, 3, 4) &&
+		write_over_buffers_ok(10, 0, pair, 2, -1, 3, 4) &&
+		write_over_buffers_ok(10, 100, last, 1, -1, 9, 4);
+}
+
+/*
+ * A run that starts within a block, over a buffered block, reads back as
+ * written
+ */
+static bool
+check_unaligned_write_over_buffer(void)
+{
+	static const int mid[] = {5};
+	BufFile    *f = file_with_buffers(10, 0, mid, 1, -1);
+	char	   *data = palloc(3 * BLCKSZ);
+	bool		ok;
+
+	memset(data, 'b', 3 * BLCKSZ);
+	seek_to(f, 3 * BLCKSZ + 100);
+	BufFileWrite(f, data, 3 * BLCKSZ);
+	BufFileLimitBuffers(f, 1);
+	seek_to(f, 0);
+	BufFileReadExact(f, data, 100);
+	ok = file_bytes_are(f, 3 * BLCKSZ + 100, 3 * BLCKSZ, 'b') &&
+		file_bytes_are(f, 0, 3 * BLCKSZ + 100, 'a') &&
+		file_bytes_are(f, 6 * BLCKSZ + 100, 4 * BLCKSZ - 100, 'a');
+	BufFileClose(f);
+	pfree(data);
+	return ok;
+}
+
+/*
+ * A run over a buffered block that temp_file_limit refuses leaves the buffer
+ * agreeing with the file, as fd.c checks the limit before writing anything
+ */
+static bool
+check_failed_write_over_buffer(void)
+{
+	static const int held[] = {3};
+	MemoryContext oldcxt = CurrentMemoryContext;
+	ResourceOwner oldowner = CurrentResourceOwner;
+	BufFile    *f = file_with_buffers(4, 0, held, 1, -1);
+	char	   *data = palloc(6 * BLCKSZ);
+	char		inbuf[BLCKSZ];
+	int64		size;
+	volatile bool failed = false;
+	bool		ok;
+
+	memset(data, 'b', 6 * BLCKSZ);
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(oldcxt);
+	PG_TRY();
+	{
+		/* The 32kB file may not grow to 64kB */
+		(void) set_config_option("temp_file_limit", "40", PGC_SUSET,
+								 PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0,
+								 false);
+		BufFileSeekBlock(f, 2);
+		BufFileWrite(f, data, 6 * BLCKSZ);
+		ReleaseCurrentSubTransaction();
+	}
+	PG_CATCH();
+	{
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		failed = true;
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(oldcxt);
+	CurrentResourceOwner = oldowner;
+
+	/* Block 3 from its buffer, then from the file once written out */
+	size = BufFileSize(f);
+	BufFileSeekBlock(f, 3);
+	BufFileReadExact(f, inbuf, BLCKSZ);
+	BufFileLimitBuffers(f, 1);
+	seek_to(f, 0);
+	BufFileReadExact(f, data, 100);
+	BufFileSeekBlock(f, 3);
+	BufFileReadExact(f, data, BLCKSZ);
+	ok = failed && memcmp(inbuf, data, BLCKSZ) == 0 && BufFileSize(f) == size;
+	BufFileClose(f);
+	pfree(data);
+	return ok;
+}
+
+PG_FUNCTION_INFO_V1(test_spill_tuplestore_buffers);
+Datum
+test_spill_tuplestore_buffers(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	int			save_nestlevel = NewGUCNestLevel();
+
+	/* The checks count reads under the default pool, whatever the config */
+	(void) set_config_option("temp_file_extra_buffers", "1", PGC_USERSET,
+							 PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+	InitMaterializedSRF(fcinfo, 0);
+	put_check(rsinfo, "idle_pointer_keeps_block",
+			  check_idle_pointer_keeps_block());
+	put_check(rsinfo, "idle_pointers_keep_blocks",
+			  check_idle_pointers_keep_blocks());
+	put_check(rsinfo, "mark_restore_keeps_block",
+			  check_mark_restore_keeps_block());
+	put_check(rsinfo, "rescan_keeps_block", check_rescan_keeps_block());
+	put_check(rsinfo, "lagging_reader_reads_once",
+			  check_lagging_reader_reads_once());
+	put_check(rsinfo, "mark_at_end_restore", check_mark_at_end_restore());
+	put_check(rsinfo, "mark_at_frontier", check_mark_at_frontier());
+	put_check(rsinfo, "turn_at_end_written_once",
+			  check_turn_at_end_written_once());
+	put_check(rsinfo, "seek_keeps_idle_blocks",
+			  check_seek_keeps_idle_blocks());
+	put_check(rsinfo, "write_end_written_once",
+			  check_write_end_written_once());
+	put_check(rsinfo, "backward_pointers_in_turn",
+			  check_backward_pointers_in_turn());
+	put_check(rsinfo, "wide_rows_in_turn", check_wide_rows_in_turn());
+	put_check(rsinfo, "lone_reader_turns_read_nothing",
+			  check_lone_reader_turns_read_nothing());
+	put_check(rsinfo, "many_pointers_keep_blocks",
+			  check_many_pointers_keep_blocks());
+	put_check(rsinfo, "pool_follows_holds", check_pool_follows_holds());
+	put_check(rsinfo, "limit_keeps_held", check_limit_keeps_held());
+	put_check(rsinfo, "truncate_drops_holds", check_truncate_drops_holds());
+	put_check(rsinfo, "lone_reader_leaves_blocks",
+			  check_lone_reader_leaves_blocks());
+	put_check(rsinfo, "store_pool_follows_pointers",
+			  check_store_pool_follows_pointers());
+	put_check(rsinfo, "write_over_buffered_block",
+			  check_write_over_buffered_block());
+	put_check(rsinfo, "unaligned_write_over_buffer",
+			  check_unaligned_write_over_buffer());
+	put_check(rsinfo, "failed_write_over_buffer",
+			  check_failed_write_over_buffer());
+	AtEOXact_GUC(true, save_nestlevel);
+	return (Datum) 0;
 }
