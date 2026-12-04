@@ -3,8 +3,7 @@
 # 모델과 대조해 검사하는 무작위 BufFile 연산을 임시 파일과 fileset 파일에
 # 대해, 파일 시작 근처와 첫 1GB 세그먼트의 끝 주변에서 수행한다(시드마다
 # 약 1GB를 쓴다); 그리고 메모리에 머무는 저장소와 넘치는 저장소에 대한
-# 무작위 tuplestore 호출을 서로 대조해 검사하며, 넘친 저장소의 위치 색인을
-# 솎아낼 만큼 많은 몇 바이트짜리 행으로도 검사한다.
+# 무작위 tuplestore 호출을 서로 대조해 검사한다.
 # 요약은 stress-<label>.txt로 간다.
 #
 # SPILL_STRESS_SEEDS(기본값 200)와 SPILL_STRESS_BOUNDARY_SEEDS(기본값 4)가
@@ -34,15 +33,21 @@ $node->safe_psql('postgres', 'CREATE EXTENSION test_spill');
 
 my @rows;
 
-# 시드마다 호출을 하나씩 실행하고, 실패 횟수와 첫 번째 실패를 기록한다
+# 시드 $from(기본값 1)부터 $n개 시드마다, 시드의 함수일 수 있는 $setup
+# 다음에 $call을 실행한다.  실패 횟수, 첫 번째 실패, $ops(기본값 $nops)로
+# 된 행을 추가한다.  $ops는 보고에만 쓰인다.
 sub run_seeds
 {
-	my ($what, $n, $call, $ops) = @_;
+	my ($what, $n, $call, $setup, $from, $ops) = @_;
 	my ($fail, $first) = (0, '');
 
-	for my $seed (1 .. $n)
+	$from //= 1;
+	for my $seed ($from .. $from + $n - 1)
 	{
-		my $sql = "SELECT " . $call->($seed);
+		my $sql =
+			(ref $setup ? $setup->($seed) : $setup // '')
+		  . "SELECT "
+		  . $call->($seed);
 		my ($ret, $out, $err) = $node->psql('postgres', $sql);
 		next if $ret == 0 && $out =~ /^ok/;
 		$fail++;
@@ -55,23 +60,49 @@ sub run_seeds
 	is($fail, 0, "$what, $n seeds") or diag($first);
 }
 
+# 파일 시작 근처에서 시도할 버퍼 수
+my @nbufs = (1, 3, 16);
+
+# 세그먼트의 끝 주변: 1과 16, 각각 홀수 시드 하나와 짝수 시드 하나에
+my $boundary_setup = sub {
+	"SET temp_file_extra_buffers = "
+	  . (1, 16, 16, 1)[ ($_[0] - 1) % 4 ] . ";\n";
+};
+
 foreach my $kind (0, 1)
 {
 	foreach my $boundary (0, 1)
 	{
-		run_seeds(
-			'buffile '
-			  . ($kind     ? 'fileset'            : 'temporary')
-			  . ($boundary ? ', segment boundary' : ', file start'),
-			$boundary ? $bseeds : $seeds,
-			sub {
-				"test_spill_buffile_stress($_[0], $nops, $kind, "
-				  . ($boundary ? 'true' : 'false') . ")";
-			});
+		foreach my $i ($boundary ? (undef) : (0 .. $#nbufs))
+		{
+			my $nb = defined $i ? $nbufs[$i] : undef;
+			# 버퍼 수들에 나누어 배분한 시드 수, 올림
+			my $n = $boundary ? $bseeds : int(($seeds + $#nbufs) / @nbufs);
+
+			run_seeds(
+				'buffile '
+				  . ($kind       ? 'fileset'            : 'temporary')
+				  . ($boundary   ? ', segment boundary' : ', file start')
+				  . (defined $nb ? ", $nb buffers"      : ''),
+				$n,
+				sub {
+					"test_spill_buffile_stress($_[0], $nops, $kind, "
+					  . ($boundary ? 'true' : 'false') . ")";
+				},
+				defined $nb
+				? "SET temp_file_extra_buffers = $nb;\n"
+				: $boundary_setup,
+				defined $i ? 1 + $i * $n : 1);
+		}
 	}
 }
+# 네 번째 시드마다, 기본값보다 많은 여분 버퍼
+my $store_setup =
+  sub { $_[0] % 4 ? '' : "SET temp_file_extra_buffers = 256;\n" };
+
 run_seeds('tuplestore, memory against spilled',
-	$seeds, sub { "test_spill_tuplestore_stress($_[0], $nops, 70000)" });
+	$seeds, sub { "test_spill_tuplestore_stress($_[0], $nops, 70000)" },
+	$store_setup);
 
 # 좁은 행은 색인을 채우려면 더 많은 연산이 필요하다: 시드는 더 적게, 각각은 더 길게
 my $narrow_ops = 8 * $nops;
@@ -79,7 +110,7 @@ run_seeds(
 	'tuplestore, narrow rows',
 	int(($seeds + 7) / 8),
 	sub { "test_spill_tuplestore_stress($_[0], $narrow_ops, 0)" },
-	$narrow_ops);
+	$store_setup, 1, $narrow_ops);
 
 my $file = SpillResult::write_table('stress', $node,
 	[ 'test', 'seeds', 'ops', 'failures', 'first failure' ], \@rows);

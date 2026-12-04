@@ -23,7 +23,10 @@ $node->safe_psql('postgres', 'CREATE EXTENSION test_spill');
 my $res = $node->safe_psql(
 	'postgres',
 	qq{SELECT property || '|' || CASE WHEN holds THEN 'T' ELSE 'F' END
-	  FROM test_spill_buffile_semantics($segments)});
+	  FROM test_spill_buffile_semantics($segments)
+	  UNION ALL
+	  SELECT property || '|' || CASE WHEN holds THEN 'T' ELSE 'F' END
+	  FROM test_spill_tuplestore_buffers()});
 my @rows = map { [ split /\|/ ] } split /\n/, $res;
 
 # temp_file_limit를 넘는 put은 어디서 실패하든 저장소를 사용할 수 있는
@@ -67,6 +70,49 @@ COMMIT;
 	diag("holdable_cursor_failed_put: $err") unless $holds;
 	push @rows,
 	  [ 'holdable_cursor_failed_put_cleans_up', $holds ? 'T' : 'F' ];
+}
+
+# 커밋 시 저장소가 temp_file_limit에 들어맞는 것이 마지막 블록들이 아직
+# 버퍼에 있기 때문일 뿐인 holdable 커서는, 그 블록들을 내려쓰는 FETCH에서
+# 한 번 실패하고 그 뒤로는 실행할 수 없다.  실패하는 한도는 빌드에 따라
+# 다르므로, 한 블록씩 차이 나는 한도들을 시도한다.
+{
+	my ($seen, $holds) = (0, 1);
+
+	for (my $limit = 880; $limit <= 1120; $limit += 8)
+	{
+		my ($ret, $out, $err) = $node->psql(
+			'postgres',
+			"SET temp_file_limit = '${limit}kB';\nSET work_mem = '64kB';\n"
+			  . "BEGIN;\nDECLARE c CURSOR WITH HOLD FOR\n"
+			  . "  SELECT p FROM hold_src LIMIT 1000;\nCOMMIT;\n"
+			  . "FETCH 20 FROM c;\n" x 50
+			  . "CLOSE c;\n",
+			on_error_stop => 0);
+		my $nerr = () =
+		  $err =~ /temporary file size exceeds "temp_file_limit"/g;
+		my $norun = () = $err =~ /portal "c" cannot be run/g;
+		my $nrows = () = $out =~ /^x+$/mg;
+
+		# 커밋이 실패하는 동안은 한도가 너무 낮고, 모든 행이 돌아오면
+		# 충분히 높다
+		next if $err =~ /cursor "c" does not exist/ && $nerr == 1;
+		last if $err eq '' && $nrows == 1000;
+		$seen++;
+		next
+		  if $nerr == 1
+		  && $norun >= 1
+		  && $norun + $nrows / 20 == 49
+		  && $err !~ /WARNING|FATAL|PANIC|does not exist/;
+		diag("holdable_cursor_failed_fetch at ${limit}kB: $err");
+		$holds = 0;
+	}
+	diag("holdable_cursor_failed_fetch: no limit fails a FETCH") unless $seen;
+	push @rows,
+	  [
+		'holdable_cursor_failed_fetch_ends_cursor',
+		$seen && $holds ? 'T' : 'F'
+	  ];
 }
 
 my $file = SpillResult::write_table('semantics', $node,

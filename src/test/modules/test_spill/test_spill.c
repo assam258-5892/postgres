@@ -17,6 +17,9 @@
  * test_spill_tuplestore_failed_put()은 temp_file_limit에 걸려 put이 실패한
  * 뒤에도 tuplestore를 계속 사용할 수 있는지 검사한다.
  *
+ * test_spill_tuplestore_buffers()는 넘친 tuplestore의 파일이 유지하고 쓰는
+ * 버퍼에 대한 고정된 케이스를 검사하고, 각 케이스가 성립하는지 보고한다.
+ *
  * Copyright (c) 2026, PostgreSQL Global Development Group
  *
  * IDENTIFICATION
@@ -33,6 +36,7 @@
 #include "catalog/pg_type.h"
 #include "common/pg_prng.h"
 #include "executor/executor.h"
+#include "executor/instrument.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
 #include "funcapi.h"
@@ -69,6 +73,7 @@ typedef struct Stress
 	int64		size;
 	int64		pos;
 	bool		readonly;
+	bool		fixedbufs;		/* 시작할 때의 버퍼 수를 유지한다 */
 
 	pg_prng_state rng;
 	int			opno;
@@ -235,6 +240,25 @@ op_wide_run(Stress *s)
 	}
 }
 
+/* 파일의 여분 버퍼 수를 줄이거나, 현재 블록을 점유하거나 점유를 내려놓는다 */
+static void
+op_buffers(Stress *s)
+{
+	int			n = (int) rnd(s, 1, 16);
+	bool		lower = rnd(s, 0, 1) == 0;
+	int64		blk = BufFileTellBlock(s->f);
+
+	snprintf(s->lastop, sizeof(s->lastop), "%s %d",
+			 lower ? "limit buffers" : n <= 12 ? "hold block" : "unhold block",
+			 lower ? n : (int) blk);
+	if (lower)
+		BufFileLimitBuffers(s->f, n);
+	else if (n <= 12)
+		(void) BufFileHoldBlock(s->f, blk);
+	else
+		BufFileUnholdBlock(s->f, blk);
+}
+
 static void
 op_peek(Stress *s)
 {
@@ -284,7 +308,7 @@ op_tell(Stress *s)
 		FAIL(s, "tell gave (%d, " INT64_FORMAT ")", fileno, (int64) offset);
 }
 
-/* 파일이 끝나는 세그먼트의 끝, seek이 갈 수 있는 한계 */
+/* 파일이 끝나는 세그먼트의 끝 */
 static int64
 seek_limit(Stress *s)
 {
@@ -295,6 +319,7 @@ static void
 op_seek(Stress *s)
 {
 	int64		target = rnd_pos(s);
+	int64		save;
 	int			r;
 
 	switch (rnd(s, 0, 5))
@@ -302,6 +327,11 @@ op_seek(Stress *s)
 		case 0:
 			snprintf(s->lastop, sizeof(s->lastop), "seek cur to " INT64_FORMAT, target);
 			r = BufFileSeek(s->f, 0, (pgoff_t) (target - s->pos), SEEK_CUR);
+			break;
+		case 1:
+			target = s->size;
+			snprintf(s->lastop, sizeof(s->lastop), "seek end " INT64_FORMAT, target);
+			r = BufFileSeek(s->f, 0, 0, SEEK_END);
 			break;
 		case 2:
 			target = (target / BLCKSZ) * BLCKSZ;
@@ -311,10 +341,11 @@ op_seek(Stress *s)
 			r = BufFileSeekBlock(s->f, target / BLCKSZ);
 			break;
 		case 4:
-			/* 끝을 넘은 곳, 쓰기가 구멍을 남기는 곳 */
+			/* 끝 너머라 쓰기가 구멍을 남기며, 때로는 블록 경계에 맞춘다 */
 			target = s->size + rnd(s, 1, 3 * BLCKSZ);
-			/* 짧은 세그먼트 끝에서의 쓰기는 그 세그먼트를 짧게 남긴다 */
-			target = Min(target, Min(s->base + WINDOW, seek_limit(s) - 1));
+			if (rnd(s, 0, 1))
+				target = (target + BLCKSZ - 1) / BLCKSZ * BLCKSZ;
+			target = Min(target, s->base + WINDOW);
 			if (target <= s->size)
 				return;
 			snprintf(s->lastop, sizeof(s->lastop), "seek past end to " INT64_FORMAT,
@@ -322,14 +353,18 @@ op_seek(Stress *s)
 			do_seek(s, target);
 			return;
 		case 5:
-			/* 마지막 세그먼트의 끝 너머, 실패해야 하는 곳 */
+			/* 마지막 다음 세그먼트로, 읽기가 아무것도 얻지 못하는 곳 */
+			save = s->pos;
 			target = seek_limit(s) + rnd(s, 1, BLCKSZ);
-			snprintf(s->lastop, sizeof(s->lastop), "seek beyond limit to " INT64_FORMAT,
+			snprintf(s->lastop, sizeof(s->lastop), "seek far to " INT64_FORMAT,
 					 target);
-			if (BufFileSeek(s->f, (int) (target / SEGSIZE),
-							(pgoff_t) (target % SEGSIZE), SEEK_SET) != EOF)
-				FAIL(s, "seek beyond the last segment succeeded");
+			do_seek(s, target);
 			op_tell(s);
+			snprintf(s->lastop, sizeof(s->lastop), "read far at " INT64_FORMAT,
+					 target);
+			if (BufFileRead(s->f, s->rbuf, 1) != 0)
+				FAIL(s, "read past the end returned data");
+			do_seek(s, save);
 			return;
 		default:
 			snprintf(s->lastop, sizeof(s->lastop), "seek to " INT64_FORMAT, target);
@@ -463,6 +498,8 @@ stress_one(Stress *s, int nops)
 			op_export(s);
 		else if (c < 983)
 			op_wide_run(s);
+		else if (!s->fixedbufs)
+			op_buffers(s);
 	}
 	op_verify(s);
 }
@@ -473,8 +510,8 @@ stress_one(Stress *s, int nops)
  * 임시 파일(kind 0)이나 fileset 파일(kind 1)에 무작위 동작 nops개를
  * 실행한다.  boundary가 없으면 동작은 처음 WINDOW 바이트 안에 머물고,
  * boundary가 있으면 파일이 먼저 거의 꽉 찬 세그먼트를 얻고 동작은 그
- * 세그먼트의 끝 근처에 머문다.  'ok'를 반환하거나, 실패한 스텝을 지목하는
- * 에러를 일으킨다.
+ * 세그먼트의 끝 근처에 머문다.  홀수 시드는 파일이 시작할 때의 버퍼 수를
+ * 유지한다.  'ok'를 반환하거나, 실패한 스텝을 지목하는 에러를 일으킨다.
  */
 PG_FUNCTION_INFO_V1(test_spill_buffile_stress);
 Datum
@@ -489,6 +526,7 @@ test_spill_buffile_stress(PG_FUNCTION_ARGS)
 	memset(&s, 0, sizeof(s));
 	s.kind = kind;
 	pg_prng_seed(&s.rng, (uint64) seed);
+	s.fixedbufs = (seed % 2) != 0;
 	/* 첫 세그먼트가 끝나기 직전에서 시작하므로, 파일은 그 경계를 넘는다 */
 	s.base = boundary ? SEGSIZE - 16 * BLCKSZ : 0;
 	s.data = palloc0(WINDOW);
@@ -541,6 +579,36 @@ test_spill_buffile_stress(PG_FUNCTION_ARGS)
  * 의미 검사.  각 검사는 자신의 파일을 준비하고 true 또는 false를 보고한다.
  */
 
+/* 서브트랜잭션 안에서 실행해, 한 바이트 쓰기가 에러를 일으키는지 여부 */
+static bool
+write_errors(BufFile *f)
+{
+	MemoryContext oldcxt = CurrentMemoryContext;
+	ResourceOwner oldowner = CurrentResourceOwner;
+	bool		errored = false;
+	char		c = 'x';
+
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(oldcxt);
+	PG_TRY();
+	{
+		BufFileWrite(f, &c, 1);
+		BufFileSeek(f, 0, 0, SEEK_SET);
+		ReleaseCurrentSubTransaction();
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(oldcxt);
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		errored = true;
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(oldcxt);
+	CurrentResourceOwner = oldowner;
+	return errored;
+}
+
 static bool
 all_zero(const char *buf, size_t n)
 {
@@ -567,6 +635,71 @@ check_hole_in_segment(void)
 	return ok;
 }
 
+/* 다음 세그먼트에서 시작하는 쓰기는 0으로 읽히는 구멍을 남긴다 */
+static bool
+check_hole_across_segments(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	char		buf[100];
+	bool		ok;
+
+	BufFileWrite(f, "0123456789", 10);
+	BufFileSeek(f, 1, 0, SEEK_SET);
+	BufFileWrite(f, "x", 1);
+	BufFileSeek(f, 0, 10, SEEK_SET);
+	ok = BufFileRead(f, buf, 100) == 100 && all_zero(buf, 100);
+	BufFileClose(f);
+	return ok;
+}
+
+/* 꽉 찬 세그먼트의 끝은 다음 세그먼트의 시작으로 보고된다 */
+static bool
+check_tell_at_segment_end(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	int			fileno;
+	pgoff_t		offset;
+
+	BufFileSeek(f, 0, (pgoff_t) (SEGSIZE - 1), SEEK_SET);
+	BufFileWrite(f, "x", 1);
+	BufFileTell(f, &fileno, &offset);
+	BufFileClose(f);
+	return fileno == 1 && offset == 0;
+}
+
+/* fileset 파일의 크기는 아직 내려쓰지 않은 것도 계산에 넣는다 */
+static bool
+check_size_counts_buffer(void)
+{
+	FileSet		fs;
+	BufFile    *f;
+	bool		ok;
+
+	FileSetInit(&fs);
+	f = BufFileCreateFileSet(&fs, "size");
+	BufFileWrite(f, "0123456789", 10);
+	ok = BufFileSize(f) == 10;
+	BufFileClose(f);
+	FileSetDeleteAll(&fs);
+	return ok;
+}
+
+/* 끝으로 seek하는 것은 아직 내려쓰지 않은 것도 계산에 넣는다 */
+static bool
+check_seek_end_counts_buffer(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	int			fileno;
+	pgoff_t		offset;
+
+	BufFileWrite(f, "0123456789", 10);
+	BufFileSeek(f, 0, 0, SEEK_SET);
+	BufFileSeek(f, 0, 0, SEEK_END);
+	BufFileTell(f, &fileno, &offset);
+	BufFileClose(f);
+	return fileno == 0 && offset == 10;
+}
+
 /* 메모리 컨텍스트와 그 자식들에서 사용 중인 바이트 */
 static int64
 context_used(MemoryContext cxt)
@@ -575,6 +708,41 @@ context_used(MemoryContext cxt)
 
 	MemoryContextMemConsumed(cxt, &c);
 	return (int64) (c.totalspace - c.freespace);
+}
+
+/* temp_file_extra_buffers를 'extra'로 설정해 만든 임시 파일 */
+static BufFile *
+temp_file_with_extra(int extra)
+{
+	int			nestlevel = NewGUCNestLevel();
+	char		val[12];
+	BufFile    *f;
+
+	snprintf(val, sizeof(val), "%d", extra);
+	(void) set_config_option("temp_file_extra_buffers", val, PGC_USERSET,
+							 PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+	f = BufFileCreateTemp(false);
+	AtEOXact_GUC(true, nestlevel);
+	return f;
+}
+
+/* 'cxt'가 'base' 바이트를 쓰던 때 이후로 그 안에 할당된 버퍼 수 */
+static int
+pool_buffers(MemoryContext cxt, int64 base)
+{
+	return (int) ((context_used(cxt) - base) / BLCKSZ);
+}
+
+/* 블록 'blk'의 시작에서 100바이트를 읽는다; 읽은 블록 수를 반환한다 */
+static int64
+read_in_block(BufFile *f, int blk)
+{
+	char		buf[100];
+	int64		before = pgBufferUsage.temp_blks_read;
+
+	BufFileSeekBlock(f, blk);
+	BufFileReadExact(f, buf, sizeof(buf));
+	return pgBufferUsage.temp_blks_read - before;
 }
 
 /*
@@ -610,6 +778,122 @@ check_wide_memory(bool *write_kept, bool *read_kept)
 	BufFileClose(f);
 	MemoryContextSwitchTo(oldcxt);
 	MemoryContextDelete(cxt);
+}
+
+/*
+ * 음수 위치나 가장 먼 위치를 넘는 곳으로의 seek은 실패하고, 아무것도
+ * 옮기지 않는다.
+ */
+static bool
+check_seek_rejects(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	int			fileno;
+	pgoff_t		offset;
+	bool		ok;
+
+	BufFileWrite(f, "0123456789", 10);
+	BufFileSeek(f, 0, 5, SEEK_SET);
+	ok = BufFileSeek(f, 0, -6, SEEK_CUR) == EOF &&
+		BufFileSeek(f, -1, 0, SEEK_SET) == EOF &&
+		BufFileSeek(f, INT_MAX, 1, SEEK_SET) == EOF;
+	BufFileTell(f, &fileno, &offset);
+	BufFileClose(f);
+	return ok && fileno == 0 && offset == 5;
+}
+
+/*
+ * 끝에서 두 세그먼트 너머의 쓰기는 그 앞의 세그먼트들을 만든다.  파일을
+ * 읽기 전용으로 다시 열면 처음 열 바이트와 그 쓰기 사이는 0으로 읽히고,
+ * 파일은 온전한 크기를 가진다.
+ */
+static bool
+check_far_write(void)
+{
+	FileSet		fs;
+	BufFile    *f;
+	char		buf[100];
+	bool		ok;
+
+	FileSetInit(&fs);
+	f = BufFileCreateFileSet(&fs, "far");
+	BufFileWrite(f, "0123456789", 10);
+	ok = BufFileSeek(f, 2, BLCKSZ, SEEK_SET) == 0;
+	BufFileWrite(f, "y", 1);
+	BufFileClose(f);
+	f = BufFileOpenFileSet(&fs, "far", O_RDONLY, false);
+	BufFileSeek(f, 0, 10, SEEK_SET);
+	ok = ok && BufFileRead(f, buf, 100) == 100 && all_zero(buf, 100);
+	BufFileSeek(f, 1, SEGSIZE - 50, SEEK_SET);
+	ok = ok && BufFileRead(f, buf, 100) == 100 && all_zero(buf, 100);
+	BufFileSeek(f, 2, BLCKSZ - 1, SEEK_SET);
+	ok = ok && BufFileRead(f, buf, 100) == 2 && buf[0] == 0 && buf[1] == 'y';
+	ok = ok && BufFileSize(f) == 2 * SEGSIZE + BLCKSZ + 1;
+	BufFileClose(f);
+	FileSetDeleteAll(&fs);
+	return ok;
+}
+
+/*
+ * 덧붙인 뒤에는 덧붙인 부분 앞의 구멍이 0으로 읽히고 대상은 읽기
+ * 전용이다.
+ */
+static void
+check_append(bool *hole_zero, bool *read_only)
+{
+	FileSet		fs;
+	BufFile    *t;
+	BufFile    *src;
+	char		buf[10];
+
+	FileSetInit(&fs);
+	t = BufFileCreateFileSet(&fs, "target");
+	BufFileWrite(t, "0123456789", 10);
+	src = BufFileCreateFileSet(&fs, "source");
+	BufFileWrite(src, "abcdefghij", 10);
+	BufFileClose(src);
+	src = BufFileOpenFileSet(&fs, "source", O_RDONLY, false);
+	BufFileAppend(t, src);
+	BufFileSeek(t, 0, 10, SEEK_SET);
+	*hole_zero = BufFileRead(t, buf, 10) == 10 && all_zero(buf, 10);
+	*read_only = write_errors(t);
+	BufFileClose(t);
+	FileSetDeleteAll(&fs);
+}
+
+/*
+ * 정렬의 리더가 그렇듯이 읽기 전용으로 연 대상에 덧붙이면 둘 모두의 크기와
+ * 데이터를 얻고, 대상의 짧은 세그먼트는 0으로 읽힌다
+ */
+static bool
+check_append_read_only(void)
+{
+	FileSet		fs;
+	BufFile    *t;
+	BufFile    *src;
+	char		buf[10];
+	bool		ok;
+
+	FileSetInit(&fs);
+	t = BufFileCreateFileSet(&fs, "target");
+	BufFileWrite(t, "0123456789", 10);
+	BufFileClose(t);
+	src = BufFileCreateFileSet(&fs, "source");
+	BufFileWrite(src, "abcdefghij", 10);
+	BufFileClose(src);
+	t = BufFileOpenFileSet(&fs, "target", O_RDONLY, false);
+	src = BufFileOpenFileSet(&fs, "source", O_RDONLY, false);
+	ok = BufFileAppend(t, src) == SEGSIZE / BLCKSZ;
+	ok = ok && BufFileSize(t) == SEGSIZE + 10;
+	BufFileSeek(t, 1, 0, SEEK_SET);
+	ok = ok && BufFileRead(t, buf, 10) == 10 && memcmp(buf, "abcdefghij", 10) == 0;
+	BufFileSeek(t, 0, 10, SEEK_SET);
+	ok = ok && BufFileRead(t, buf, 10) == 10 && all_zero(buf, 10);
+	BufFileSeek(t, 0, 0, SEEK_SET);
+	ok = ok && BufFileRead(t, buf, 10) == 10 && memcmp(buf, "0123456789", 10) == 0;
+	BufFileClose(t);
+	FileSetDeleteAll(&fs);
+	return ok;
 }
 
 /* 한 위치에 쓴 다음 다른 곳을 읽어, 쓴 것이 내려쓰이게 한다 */
@@ -650,6 +934,81 @@ check_truncate_temp_across_segments(void)
 	ok = ok && BufFileRead(f, buf, 10) == 9 && memcmp(buf, "012abz", 6) == 0 &&
 		all_zero(buf + 6, 2) && buf[8] == 'y';
 	BufFileClose(f);
+	return ok;
+}
+
+/*
+ * 파일을 훑고 지나가며 풀을 채운 뒤에 블록 경계를 넘나들며 앞뒤로 읽어도
+ * 어느 블록도 다시 읽지 않는다
+ */
+static bool
+check_round_trip_keeps_blocks(void)
+{
+	BufFile    *f = temp_file_with_extra(4);
+	char		buf[1000];
+	int64		boundary = 11 * BLCKSZ;
+	int64		before = 0;
+	bool		ok = true;
+
+	memset(buf, 'x', sizeof(buf));
+	for (int64 n = 0; n < 20 * BLCKSZ; n += sizeof(buf))
+		BufFileWrite(f, buf, sizeof(buf));
+	BufFileSeek(f, 0, 0, SEEK_SET);
+	for (int64 n = sizeof(buf); n < boundary; n += sizeof(buf))
+		BufFileReadExact(f, buf, sizeof(buf));
+
+	for (int i = 0; i < 51 && ok; i++)
+	{
+		/* 두 블록이 모두 들어온 두 번째 왕복부터 센다 */
+		if (i == 1)
+			before = pgBufferUsage.temp_blks_read;
+		BufFileSeek(f, 0, (pgoff_t) (boundary - 4), SEEK_SET);
+		ok = BufFileRead(f, buf, 8) == 8 &&
+			BufFilePeekBackward(f, buf, 8, 0) == 8;
+	}
+	BufFileClose(f);
+	return ok && pgBufferUsage.temp_blks_read == before;
+}
+
+/*
+ * 버퍼 수를 줄이면 새 한도를 넘는 버퍼를 내려쓰고 해제하며, 파일은 쓴
+ * 그대로 다시 읽힌다
+ */
+static bool
+check_limit_buffers(void)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+											  "test_spill limit",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
+	BufFile    *f = temp_file_with_extra(8);
+	char		buf[BLCKSZ];
+	int64		used;
+	bool		ok = true;
+
+	for (int b = 0; b < 8; b++)
+	{
+		memset(buf, 'a' + b, BLCKSZ);
+		BufFileWrite(f, buf, BLCKSZ);
+	}
+	/* 각 블록의 일부를 그 블록만의 버퍼에 더티로 남긴다 */
+	for (int b = 7; b >= 0; b--)
+	{
+		BufFileSeek(f, 0, (pgoff_t) b * BLCKSZ + 100, SEEK_SET);
+		BufFileWrite(f, "0123456789", 10);
+	}
+	used = context_used(cxt);
+	BufFileLimitBuffers(f, 2);
+	ok = used - context_used(cxt) >= 6 * BLCKSZ;
+
+	BufFileSeek(f, 0, 0, SEEK_SET);
+	for (int b = 0; b < 8 && ok; b++)
+		ok = BufFileRead(f, buf, BLCKSZ) == BLCKSZ && buf[0] == 'a' + b &&
+			memcmp(buf + 100, "0123456789", 10) == 0 &&
+			buf[110] == 'a' + b && buf[BLCKSZ - 1] == 'a' + b;
+	BufFileClose(f);
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
 	return ok;
 }
 
@@ -1011,12 +1370,28 @@ test_spill_buffile_semantics(PG_FUNCTION_ARGS)
 {
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	bool		segments = PG_GETARG_BOOL(0);
-	bool		write_kept,
+	bool		hole_zero,
+				read_only,
+				write_kept,
 				read_kept;
 
 	InitMaterializedSRF(fcinfo, 0);
 
 	put_check(rsinfo, "hole_in_segment_reads_zero", check_hole_in_segment());
+	if (segments)
+	{
+		put_check(rsinfo, "hole_across_segments_reads_zero",
+				  check_hole_across_segments());
+		put_check(rsinfo, "tell_at_segment_end_is_next_segment",
+				  check_tell_at_segment_end());
+	}
+	put_check(rsinfo, "size_counts_buffered_data", check_size_counts_buffer());
+	put_check(rsinfo, "seek_end_counts_buffered_data", check_seek_end_counts_buffer());
+	put_check(rsinfo, "seek_rejects_negative_and_too_far", check_seek_rejects());
+	if (segments)
+		put_check(rsinfo, "far_write_fills_segments_with_zeros",
+				  check_far_write());
+	put_check(rsinfo, "append_to_read_only_target", check_append_read_only());
 	if (segments)
 		put_check(rsinfo, "truncate_temporary_across_segments",
 				  check_truncate_temp_across_segments());
@@ -1033,6 +1408,13 @@ test_spill_buffile_semantics(PG_FUNCTION_ARGS)
 	}
 	put_check(rsinfo, "peek_at_start_returns_zero", check_peek_at_start());
 	put_check(rsinfo, "peek_outside_file_fails", check_peek_outside_fails());
+	put_check(rsinfo, "round_trip_at_boundary_keeps_blocks",
+			  check_round_trip_keeps_blocks());
+	put_check(rsinfo, "limit_buffers_writes_out_and_frees",
+			  check_limit_buffers());
+	check_append(&hole_zero, &read_only);
+	put_check(rsinfo, "append_hole_reads_zero", hole_zero);
+	put_check(rsinfo, "append_leaves_target_read_only", read_only);
 	check_wide_memory(&write_kept, &read_kept);
 	put_check(rsinfo, "wide_sequential_write_keeps_memory", write_kept);
 	put_check(rsinfo, "wide_sequential_read_keeps_memory", read_kept);
@@ -1583,4 +1965,1139 @@ test_spill_tuplestore_failed_put(PG_FUNCTION_ARGS)
 	ExecDropSingleTupleTableSlot(slot);
 	tuplestore_end(ts);
 	PG_RETURN_BOOL(true);
+}
+
+/*
+ * work_mem 64kB와 기본으로 받는 풀(tuplestore.c 참고)을 쓰는 넘친
+ * tuplestore에 대한 버퍼 검사.  행 k는 키 k를 가지며, 읽은 모든 행은 그
+ * 포인터가 기대하는 키와 대조해 검사한다.
+ */
+typedef struct TsBuf
+{
+	Tuplestorestate *ts;
+	TupleDesc	desc;
+	TupleTableSlot *slot;
+	Datum		values[2];
+	bool		nulls[2];
+	int64		nextkey;
+	int64	   *pos;			/* 각 포인터의 정방향 가져오기가 주는 행 */
+	bool	   *eof;			/* 포인터가 끝을 넘어 나아갔다 */
+	int			nptrs;
+	int			active;			/* 활성 읽기 포인터 */
+	bool		bad;
+} TsBuf;
+
+static void
+tsb_begin(TsBuf *b, int eflags, int nptrs, int width)
+{
+	char	   *payload = palloc(width);
+
+	memset(payload, 'x', width);
+	b->desc = CreateTemplateTupleDesc(2);
+	TupleDescInitEntry(b->desc, 1, "k", INT8OID, -1, 0);
+	TupleDescInitEntry(b->desc, 2, "p", TEXTOID, -1, 0);
+	TupleDescFinalize(b->desc);
+	b->values[1] = PointerGetDatum(cstring_to_text_with_len(payload, width));
+	pfree(payload);
+	b->nulls[0] = b->nulls[1] = false;
+	b->nextkey = 0;
+	b->nptrs = nptrs;
+	b->active = 0;
+	b->pos = palloc0_array(int64, nptrs);
+	b->eof = palloc0_array(bool, nptrs);
+	b->bad = false;
+	b->ts = tuplestore_begin_heap((eflags & EXEC_FLAG_BACKWARD) != 0, false, 64);
+	tuplestore_set_eflags(b->ts, eflags);
+	for (int i = 1; i < nptrs; i++)
+		(void) tuplestore_alloc_read_pointer(b->ts, eflags);
+	b->slot = MakeSingleTupleTableSlot(b->desc, &TTSOpsMinimalTuple);
+}
+
+static void
+tsb_put(TsBuf *b, int64 n)
+{
+	for (int64 i = 0; i < n; i++)
+	{
+		/* 끝을 넘은 포인터는, 활성이 아니면, 이제 새 행을 다음으로 가진다 */
+		for (int p = 0; p < b->nptrs; p++)
+		{
+			if (p != b->active && b->eof[p])
+			{
+				b->eof[p] = false;
+				b->pos[p] = b->nextkey;
+			}
+		}
+		b->values[0] = Int64GetDatum(b->nextkey++);
+		tuplestore_putvalues(b->ts, b->desc, b->values, b->nulls);
+	}
+}
+
+/* 포인터 p를 최대 n행 이동한다. 가져온 행 수를 반환한다 */
+static int64
+tsb_read(TsBuf *b, int p, bool forward, int64 n)
+{
+	int64		got = 0;
+	bool		isnull;
+
+	tuplestore_select_read_pointer(b->ts, p);
+	b->active = p;
+
+	/*
+	 * 커서처럼: 역방향 가져오기는 마지막으로 가져온 행의 앞 행을 주고,
+	 * 정방향 가져오기가 끝을 넘어 나아간 뒤에는 마지막 행을 준다
+	 */
+	while (got < n)
+	{
+		int64		key;
+		int64		want;
+
+		if (b->eof[p] && !forward)
+		{
+			b->eof[p] = false;
+			b->pos[p] = b->nextkey + 1;
+		}
+		want = forward ? b->pos[p] : b->pos[p] - 2;
+		if (!tuplestore_gettupleslot(b->ts, forward, false, b->slot))
+		{
+			if (forward)
+				b->eof[p] = true;
+			b->pos[p] = forward ? b->nextkey + 1 : 0;
+			break;
+		}
+		key = DatumGetInt64(slot_getattr(b->slot, 1, &isnull));
+		if (isnull || key != want)
+			b->bad = true;
+		b->pos[p] = forward ? b->pos[p] + 1 : b->pos[p] - 1;
+		got++;
+	}
+	return got;
+}
+
+/* tsb_read() 한 번이 읽은 블록 수 */
+static int64
+tsb_read_cost(TsBuf *b, int p, bool forward, int64 n)
+{
+	int64		before = pgBufferUsage.temp_blks_read;
+
+	(void) tsb_read(b, p, forward, n);
+	return pgBufferUsage.temp_blks_read - before;
+}
+
+static void
+tsb_seek(TsBuf *b, int p, int64 row)
+{
+	tuplestore_select_read_pointer(b->ts, p);
+	b->active = p;
+	if (!tuplestore_seek(b->ts, row))
+		b->bad = true;
+	b->pos[p] = row;
+	b->eof[p] = false;
+}
+
+static void
+tsb_copy(TsBuf *b, int from, int to)
+{
+	tuplestore_copy_read_pointer(b->ts, from, to);
+	b->pos[to] = b->pos[from];
+	b->eof[to] = b->eof[from];
+}
+
+/* 파일이 담을 블록 수, 각각 한 번씩 쓴 경우 */
+static int64
+tsb_blocks(TsBuf *b)
+{
+	bool		used_disk;
+	int64		size;
+
+	tuplestore_get_stats(b->ts, &used_disk, &size);
+	return (size + BLCKSZ - 1) / BLCKSZ;
+}
+
+/* 저장소를 끝낸다. 읽은 행이 하나라도 기대한 것이 아니면 false */
+static bool
+tsb_end(TsBuf *b)
+{
+	bool		ok = !b->bad;
+
+	ExecDropSingleTupleTableSlot(b->slot);
+	tuplestore_end(b->ts);
+	pfree(b->pos);
+	pfree(b->eof);
+	return ok;
+}
+
+/*
+ * 포인터 1은 행 'rest'에 머물고, 'pass'이면 포인터 0이 4000행을 모두
+ * 읽는다.  그 뒤 포인터 1이 한 행을 더 읽는 데 드는 블록 수를 반환하며,
+ * 잘못된 행이면 -1을 반환한다.
+ */
+static int64
+idle_pointer_reads(int64 rest, bool pass)
+{
+	TsBuf		b;
+	int64		n;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 2, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 1, true, rest);
+	if (pass)
+		(void) tsb_read(&b, 0, true, 4000);
+	n = tsb_read_cost(&b, 1, true, 1);
+	return tsb_end(&b) ? n : -1;
+}
+
+/* 다른 포인터가 훑고 지나가는 동안 머물러 있는 포인터는 자기 블록을 유지한다 */
+static bool
+check_idle_pointer_keeps_block(void)
+{
+	bool		ok = true;
+
+	/* 한 가지 정렬에 의존하지 않도록, 반 블록 떨어진 두 곳 */
+	for (int i = 0; i < 2; i++)
+	{
+		int64		rest = i == 0 ? 2000 : 2035;
+
+		ok = ok && idle_pointer_reads(rest, false) == 0 &&
+			idle_pointer_reads(rest, true) == 0;
+	}
+	return ok;
+}
+
+/*
+ * 머물러 있는 포인터 네 개는 자기 블록을 유지하며, 그중 하나는 아직 쓰이고
+ * 있는 마지막 블록에 있다.  그 동안 포인터 0은 파일을 훑고 지나갔다가
+ * 되돌아온다.
+ */
+static bool
+check_idle_pointers_keep_blocks(void)
+{
+	TsBuf		b;
+	int64		reads = 0;
+
+	tsb_begin(&b, EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND, 5, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 1, true, 500);
+	(void) tsb_read(&b, 2, true, 1500);
+	(void) tsb_read(&b, 3, true, 2500);
+	(void) tsb_read(&b, 4, true, 4000);
+	(void) tsb_read(&b, 0, true, 4000);
+	(void) tsb_read(&b, 0, false, 4000);
+	for (int p = 1; p <= 3; p++)
+		reads += tsb_read_cost(&b, p, true, 1);
+	reads += tsb_read_cost(&b, 4, false, 1);
+	return tsb_end(&b) && reads == 0;
+}
+
+/*
+ * 복사로 마크하고 열 블록 앞으로 이동한 뒤 복원한 포인터는, 머지 조인의
+ * 내부 쪽에서처럼, 읽지 않고 마크된 행을 찾는다
+ */
+static bool
+check_mark_restore_keeps_block(void)
+{
+	TsBuf		b;
+	int64		reads;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 2, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 0, true, 2000);
+	tsb_copy(&b, 0, 1);
+	(void) tsb_read(&b, 0, true, 700);
+	tsb_copy(&b, 1, 0);
+	reads = tsb_read_cost(&b, 0, true, 1);
+	return tsb_end(&b) && reads == 0;
+}
+
+/*
+ * 끝보다 300행 뒤에 있는 읽는 쪽은 각 블록을 한 번 읽으며, 그 동안 다른
+ * 포인터는 각 행을 추가되는 대로 읽는다
+ */
+static bool
+check_lagging_reader_reads_once(void)
+{
+	TsBuf		b;
+	int64		r0 = pgBufferUsage.temp_blks_read;
+	int64		read;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 2, 100);
+	for (int64 i = 0; i < 6000; i++)
+	{
+		tsb_put(&b, 1);
+		(void) tsb_read(&b, 0, true, 1);
+		if (i >= 300)
+			(void) tsb_read(&b, 1, true, 1);
+	}
+	read = pgBufferUsage.temp_blks_read - r0;
+	return read <= tsb_blocks(&b) + 1 && tsb_end(&b);
+}
+
+/*
+ * 끝에 마크된 머지 조인의 내부 쪽은 마크 뒤에 추가된 여러 블록 길이의 행
+ * 그룹을 다시 읽는다.  어떤 블록도 두 번 쓰이지 않으며, 마지막 블록은 아직
+ * 버퍼에 있다.
+ */
+static bool
+check_mark_at_end_restore(void)
+{
+	TsBuf		b;
+	int64		w0 = pgBufferUsage.temp_blks_written;
+	int64		blocks;
+	int64		written;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 2, 100);
+	tsb_put(&b, 3000);
+	(void) tsb_read(&b, 0, true, 3000);
+	for (int g = 0; g < 5; g++)
+	{
+		tsb_copy(&b, 0, 1);
+		tsb_put(&b, 300);
+		(void) tsb_read(&b, 0, true, 300);
+		tsb_copy(&b, 1, 0);
+		(void) tsb_read(&b, 0, true, 300);
+	}
+	tsb_put(&b, 300);
+	written = pgBufferUsage.temp_blks_written - w0;
+	blocks = tsb_blocks(&b);
+	return written < blocks && tsb_end(&b);
+}
+
+/*
+ * 스크롤 커서는 행이 하나 추가될 때마다 끝에서 방향을 바꾼다.  3kB 행은
+ * 몇 행마다 블록 경계를 넘는다.  어떤 블록도 두 번 쓰이지 않으며, 마지막
+ * 블록은 아직 버퍼에 있다.
+ */
+static bool
+check_turn_at_end_written_once(void)
+{
+	TsBuf		b;
+	int64		w0 = pgBufferUsage.temp_blks_written;
+	int64		written;
+
+	tsb_begin(&b, EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND, 1, 3000);
+	while (tuplestore_in_memory(b.ts))
+		tsb_put(&b, 1);
+	(void) tsb_read(&b, 0, true, b.nextkey + 1);
+	for (int i = 0; i < 300; i++)
+	{
+		tsb_put(&b, 1);
+		(void) tsb_read(&b, 0, false, 1);
+		(void) tsb_read(&b, 0, true, 2);
+	}
+	written = pgBufferUsage.temp_blks_written - w0;
+	return written < tsb_blocks(&b) && tsb_end(&b);
+}
+
+/*
+ * 끝에 마크된 머지 조인의 내부 쪽은 마크 뒤에 추가된 몇 행을 파일을 읽지
+ * 않고 다시 읽는다
+ */
+static bool
+check_mark_at_frontier(void)
+{
+	TsBuf		b;
+	int64		reads = 0;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 2, 100);
+	while (tuplestore_in_memory(b.ts))
+		tsb_put(&b, 1);
+	(void) tsb_read(&b, 0, true, b.nextkey + 1);
+	for (int g = 0; g < 300; g++)
+	{
+		tsb_copy(&b, 0, 1);
+		tsb_put(&b, 3);
+		tsb_copy(&b, 1, 0);
+		reads += tsb_read_cost(&b, 0, true, 4);
+	}
+	return tsb_end(&b) && reads == 0;
+}
+
+/*
+ * 다른 포인터가 파일을 재스캔하는 동안 머물러 있는 포인터는 자기 블록을
+ * 유지한다
+ */
+static bool
+check_rescan_keeps_block(void)
+{
+	TsBuf		b;
+	int64		reads;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 2, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 1, true, 2000);
+	(void) tsb_read(&b, 0, true, 3000);
+	tuplestore_select_read_pointer(b.ts, 0);
+	b.active = 0;
+	tuplestore_rescan(b.ts);
+	b.pos[0] = 0;
+	b.eof[0] = false;
+	(void) tsb_read(&b, 0, true, 4000);
+	reads = tsb_read_cost(&b, 1, true, 1);
+	return tsb_end(&b) && reads == 0;
+}
+
+/*
+ * 머물러 있는 포인터들은 다른 포인터가 파일 곳곳으로, 그들의 블록 안으로도
+ * seek하는 동안 자기 블록을 유지한다
+ */
+static bool
+check_seek_keeps_idle_blocks(void)
+{
+	TsBuf		b;
+	int64		reads = 0;
+	uint32		r = 1;
+
+	tsb_begin(&b, EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND, 3, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 1, true, 1000);
+	(void) tsb_read(&b, 2, true, 3000);
+	for (int i = 0; i < 200; i++)
+	{
+		int64		row;
+
+		r = r * 1103515245 + 12345;
+		row = i % 10 == 0 ? 1000 + (i / 10) % 3 :
+			i % 10 == 5 ? 3000 - (i / 10) % 3 : (r >> 8) % 3999;
+		tsb_seek(&b, 0, row);
+		(void) tsb_read(&b, 0, true, 1);
+	}
+	reads += tsb_read_cost(&b, 1, true, 1);
+	reads += tsb_read_cost(&b, 2, true, 1);
+	return tsb_end(&b) && reads == 0;
+}
+
+/*
+ * WindowAgg처럼, 포인터 p가 끝에서 lag[p]행 뒤에서 읽는 동안 행이
+ * 추가된다
+ */
+static bool
+interleaved_writes_ok(int nptrs, const int *lag, int width, int64 rows)
+{
+	TsBuf		b;
+	int64		w0 = pgBufferUsage.temp_blks_written;
+	int64		r0 = pgBufferUsage.temp_blks_read;
+	int64		written;
+	int64		read;
+	int64		idle;
+	int64		blocks;
+
+	/* 포인터 nptrs는 아무것도 읽지 않고 파일 중간쯤에 머문다 */
+	tsb_begin(&b, EXEC_FLAG_REWIND, nptrs + 1, width);
+	while (tuplestore_in_memory(b.ts))
+		tsb_put(&b, 1);
+	(void) tsb_read(&b, nptrs, true, b.nextkey / 2);
+	for (int p = 0; p < nptrs; p++)
+		tsb_seek(&b, p, Max(b.nextkey - lag[p], 0));
+	for (int64 i = 0; i < rows; i++)
+	{
+		tsb_put(&b, 1);
+		for (int p = 0; p < nptrs; p++)
+			(void) tsb_read(&b, p, true, 1);
+	}
+	written = pgBufferUsage.temp_blks_written - w0;
+	read = pgBufferUsage.temp_blks_read - r0;
+	idle = tsb_read_cost(&b, nptrs, true, 1);
+	blocks = tsb_blocks(&b);
+
+	/*
+	 * 어떤 블록도 두 번 쓰이지 않으며, 마지막 블록은 아직 버퍼에 있다.  각
+	 * 읽는 쪽은 각 블록을 최대 한 번 읽는다.  머물러 있는 포인터는 자기
+	 * 블록을 유지하며, 그 다음 행이 블록보다 넓어 파일에서 읽히는 경우만
+	 * 예외다.
+	 */
+	return written < blocks && read <= nptrs * blocks &&
+		(width >= BLCKSZ || idle == 0) && tsb_end(&b);
+}
+
+static bool
+check_write_end_written_once(void)
+{
+	static const int far[] = {300, 900};
+	static const int near[] = {0, 300};
+	static const int close[] = {10, 0};
+	static const int same[] = {300, 300};
+
+	return interleaved_writes_ok(2, far, 100, 6000) &&
+		interleaved_writes_ok(2, near, 100, 6000) &&
+		interleaved_writes_ok(2, close, 100, 6000) &&
+		interleaved_writes_ok(2, same, 100, 6000) &&
+		interleaved_writes_ok(2, near, 20000, 300);
+}
+
+/*
+ * 포인터 1이 'skip1'행 뒤로 이동한 뒤, 4000행의 끝에서 'steps'번 뒤로
+ * 이동하며 읽은 블록 수.  포인터 0과 1이 번갈아 이동하며, nptrs가 1이면
+ * 포인터 1 혼자 이동한다.  포인터 0은 이전 읽기에서 버퍼에 남은 블록이
+ * 없도록 먼저 처음까지 거꾸로 읽고 다시 정방향으로 읽는다.  *blocks는
+ * 블록 단위의 파일 크기이다.  잘못된 행이면 -1.
+ */
+static int64
+backward_reads(int nptrs, int64 skip1, int64 steps, int64 *blocks)
+{
+	TsBuf		b;
+	int64		before;
+
+	tsb_begin(&b, EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND, 2, 100);
+	tsb_put(&b, 4000);
+	for (int p = 0; p < 2; p++)
+		(void) tsb_read(&b, p, true, 4000);
+	(void) tsb_read(&b, 0, false, 4000);
+	(void) tsb_read(&b, 0, true, 4000);
+	(void) tsb_read(&b, 1, false, skip1);
+	before = pgBufferUsage.temp_blks_read;
+	for (int64 i = 0; i < steps; i++)
+	{
+		(void) tsb_read(&b, nptrs > 1 ? 0 : 1, false, 1);
+		if (nptrs > 1)
+			(void) tsb_read(&b, 1, false, 1);
+	}
+	before = pgBufferUsage.temp_blks_read - before;
+	*blocks = tsb_blocks(&b);
+	return tsb_end(&b) ? before : -1;
+}
+
+/*
+ * 혼자 뒤로 이동하는 포인터는 지나가는 각 블록을 한 번 읽는다.  번갈아
+ * 뒤로 이동하는 두 포인터는 각자 혼자일 때를 합친 것보다 거의 더 읽지
+ * 않는다.  두 블록에 걸친 행은 뒤쪽 블록에 점유를 남기므로, 다른 포인터가
+ * 앞쪽 블록의 버퍼를 가져갈 수 있고, 그러면 그 블록을 다시 읽는다.
+ */
+static bool
+check_backward_pointers_in_turn(void)
+{
+	int64		blocks;
+	int64		alone = backward_reads(1, 1500, 1500, &blocks);
+	int64		alone0 = backward_reads(1, 0, 1500, &blocks);
+	int64		span = (1500 * blocks + 3999) / 4000 + 1;
+
+	return alone >= 0 && alone0 >= 0 && alone <= span && alone0 <= span &&
+		backward_reads(2, 1500, 1500, &blocks) <= alone + alone0 + 3 &&
+		backward_reads(2, 30, 1500, &blocks) <= 2 * span + 2 &&
+		backward_reads(2, 0, 1500, &blocks) <= alone0 + 2;
+}
+
+/*
+ * 두 블록보다 넓은 행을 두 포인터가 번갈아 정방향으로 읽으면, 각자
+ * 혼자일 때보다 더 많은 블록을 읽지 않는다
+ */
+static bool
+check_wide_rows_in_turn(void)
+{
+	int64		alone[2] = {0, 0};
+	int64		both;
+
+	for (int p = 0; p < 3; p++)
+	{
+		TsBuf		b;
+		int64		before;
+		int64		n;
+
+		tsb_begin(&b, EXEC_FLAG_REWIND, 2, 20000);
+		tsb_put(&b, 300);
+		(void) tsb_read(&b, 1, true, 100);
+		before = pgBufferUsage.temp_blks_read;
+		for (int i = 0; i < 100; i++)
+		{
+			if (p != 1)
+				(void) tsb_read(&b, 0, true, 1);
+			if (p != 0)
+				(void) tsb_read(&b, 1, true, 1);
+		}
+		n = pgBufferUsage.temp_blks_read - before;
+		if (!tsb_end(&b))
+			return false;
+		if (p < 2)
+			alone[p] = n;
+		else
+			both = n;
+	}
+	return both <= alone[0] + alone[1] + 2;
+}
+
+/*
+ * 블록 경계를 포함한 구간에서 행마다 앞뒤로 방향을 바꾸어도 아무것도 읽지
+ * 않는다: 떠난 블록이 아직 자기 버퍼에 있다
+ */
+static bool
+check_lone_reader_turns_read_nothing(void)
+{
+	TsBuf		b;
+	int64		reads = 0;
+
+	tsb_begin(&b, EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND, 1, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 0, true, 4000);
+	(void) tsb_read(&b, 0, false, 3000);
+
+	/* 행 1000부터 1199까지는 여러 블록 경계에 걸친다 */
+	for (int64 r = 0; r < 200; r++)
+	{
+		(void) tsb_read(&b, 0, true, 1);
+		for (int i = 0; i < 25; i++)
+		{
+			reads += tsb_read_cost(&b, 0, false, 1);
+			reads += tsb_read_cost(&b, 0, true, 1);
+		}
+	}
+	return tsb_end(&b) && reads == 0;
+}
+
+/*
+ * 300개의 포인터가 행이 추가되는 동안 번갈아 읽는다.  그 다음 블록마다
+ * 포인터 하나가 머물 때, 블록 순서와 다르게 포인터들을 방문하면 세 블록만
+ * 읽는다.  이 세 블록은 어느 포인터도 머물지 않는 블록에 놓인 다음 행들을
+ * 위한 것이다.
+ */
+static bool
+check_many_pointers_keep_blocks(void)
+{
+	TsBuf		b;
+	int64		reads;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 300, 100);
+	for (int64 i = 0; i < 3000; i++)
+	{
+		tsb_put(&b, 1);
+		(void) tsb_read(&b, i % 300, true, 1 + i % 7);
+	}
+	for (int p = 0; p < 300; p++)
+		(void) tsb_read(&b, p, true, 3000);
+	if (!tsb_end(&b))
+		return false;
+
+	/* 100바이트 행, 블록당 약 70개: 포인터 p는 블록 p에 머문다 */
+	tsb_begin(&b, EXEC_FLAG_REWIND, 300, 100);
+	tsb_put(&b, 300 * 70);
+	for (int p = 0; p < 300; p++)
+		(void) tsb_read(&b, p, true, (int64) p * 70 + 1);
+	reads = 0;
+	for (int p = 0; p < 300; p++)
+		reads += tsb_read_cost(&b, p * 97 % 300, true, 1);
+	return tsb_end(&b) && reads == 3;
+}
+
+/*
+ * 점유가 없으면 파일의 풀은 temp_file_extra_buffers개의 버퍼에, 또는
+ * BufFileLimitBuffers()가 정한 한도에 머문다.  점유된 블록은 각각
+ * 재사용되지 않는 버퍼 하나를 더한다.  두 번 점유된 블록은
+ * BufFileUnholdBlock()을 한 번 해도 점유된 채로 남는다.
+ */
+static bool
+check_pool_follows_holds(void)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+											  "test_spill pool",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
+	bool		ok = true;
+
+	for (int c = 0; c < 3 && ok; c++)
+	{
+		int			extra = c == 0 ? 1 : 3;
+		int			spare = c == 2 ? 1 : extra;
+		BufFile    *f = temp_file_with_extra(extra);
+		char		blk[BLCKSZ];
+		int64		base;
+		int64		reads = 0;
+
+		/* 온전한 블록은 버퍼를 차지하지 않는다 */
+		memset(blk, 'a', BLCKSZ);
+		for (int i = 0; i < 40; i++)
+			BufFileWrite(f, blk, BLCKSZ);
+		base = context_used(cxt);
+		if (c == 2)
+			BufFileLimitBuffers(f, 1);
+
+		for (int i = 0; i < 40; i++)
+			(void) read_in_block(f, i);
+		ok = pool_buffers(cxt, base) == spare;
+
+		/* 다섯 블록을 점유하되 블록 0은 두 번, 나머지는 훑고 지나간다 */
+		for (int i = 0; i < 20; i += 4)
+		{
+			(void) read_in_block(f, i);
+			ok = ok && BufFileHoldBlock(f, i);
+		}
+		ok = ok && BufFileHoldBlock(f, 0);
+		for (int i = 20; i < 40; i++)
+			(void) read_in_block(f, i);
+		for (int i = 0; i < 20; i += 4)
+			reads += read_in_block(f, i);
+		ok = ok && reads == 0 && pool_buffers(cxt, base) == 5 + spare;
+
+		/* 각각 점유를 하나씩 내려놓는다: 블록 0만 아직 점유되어 있다 */
+		for (int i = 0; i < 20; i += 4)
+			BufFileUnholdBlock(f, i);
+		for (int i = 20; i < 40; i++)
+			(void) read_in_block(f, i);
+		ok = ok && read_in_block(f, 0) == 0 && read_in_block(f, 4) == 1 &&
+			pool_buffers(cxt, base) == 5 + spare;
+		BufFileClose(f);
+	}
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
+	return ok;
+}
+
+/*
+ * 점유된 버퍼 다섯 개와 여분 버퍼 세 개에 대한 BufFileLimitBuffers()는
+ * 여분이 하나 남을 때까지 풀의 끝에서부터 점유되지 않은 버퍼를 해제하며,
+ * 점유된 버퍼에서 멈춘다.  점유된 블록은 자기 버퍼를 유지한다.
+ */
+static bool
+check_limit_keeps_held(void)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+											  "test_spill limit held",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
+	bool		ok = true;
+
+	for (int c = 0; c < 2 && ok; c++)
+	{
+		BufFile    *f = temp_file_with_extra(3);
+		char		blk[BLCKSZ];
+		int64		base;
+		int64		reads = 0;
+
+		memset(blk, 'a', BLCKSZ);
+		for (int i = 0; i < 40; i++)
+			BufFileWrite(f, blk, BLCKSZ);
+		base = context_used(cxt);
+
+		/*
+		 * c = 1이면 점유 전에 풀이 버퍼 세 개를 가지므로, 점유되지 않은 두
+		 * 버퍼가 점유된 버퍼 앞에 놓여 한도가 미치지 못한다.
+		 */
+		for (int i = 20; i < 40 && c == 1; i++)
+			(void) read_in_block(f, i);
+		for (int i = 0; i < 20; i += 4)
+		{
+			(void) read_in_block(f, i);
+			ok = ok && BufFileHoldBlock(f, i);
+		}
+		for (int i = 20; i < 40; i++)
+			(void) read_in_block(f, i);
+		ok = ok && pool_buffers(cxt, base) == 8;
+
+		BufFileLimitBuffers(f, 1);
+		ok = ok && pool_buffers(cxt, base) == 6 + c;
+		for (int i = 20; i < 40; i++)
+			(void) read_in_block(f, i);
+		for (int i = 0; i < 20; i += 4)
+			reads += read_in_block(f, i);
+		ok = ok && reads == 0 && pool_buffers(cxt, base) == 6 + c;
+		BufFileClose(f);
+	}
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
+	return ok;
+}
+
+/*
+ * 자르기는 없애는 블록의 점유를, 두 번 점유된 것까지 모두 없앤다.  그 뒤
+ * 그만큼의 다른 블록을 점유해도 버퍼가 늘지 않고, 하나 더 점유하면 하나
+ * 는다.
+ */
+static bool
+check_truncate_drops_holds(void)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+											  "test_spill cut held",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
+	BufFile    *f = temp_file_with_extra(1);
+	char		blk[BLCKSZ];
+	int64		base;
+	int64		reads = 0;
+	bool		ok = true;
+
+	memset(blk, 'a', BLCKSZ);
+	for (int i = 0; i < 40; i++)
+		BufFileWrite(f, blk, BLCKSZ);
+	base = context_used(cxt);
+
+	/* 블록 0, 4, 8, 12, 16을 점유하고 마지막은 두 번 점유한다: 버퍼 여섯 개 */
+	for (int i = 0; i < 20; i += 4)
+	{
+		(void) read_in_block(f, i);
+		ok = ok && BufFileHoldBlock(f, i);
+	}
+	ok = ok && BufFileHoldBlock(f, 16);
+	for (int i = 20; i < 40; i++)
+		(void) read_in_block(f, i);
+	ok = ok && pool_buffers(cxt, base) == 6;
+
+	/* 잘라내면 블록 12와 16이 없어진다; 다른 두 블록이 그 자리를 채운다 */
+	truncate_temp(f, 0, 10 * BLCKSZ);
+	for (int i = 1; i < 3; i++)
+	{
+		(void) read_in_block(f, i);
+		ok = ok && BufFileHoldBlock(f, i);
+	}
+	for (int i = 5; i < 8; i++)
+		(void) read_in_block(f, i);
+	ok = ok && pool_buffers(cxt, base) == 6;
+
+	/* 여섯 번째 점유 블록은 버퍼를 더하고, 여섯 모두 아직 자기 버퍼에 있다 */
+	(void) read_in_block(f, 3);
+	ok = ok && BufFileHoldBlock(f, 3);
+	(void) read_in_block(f, 5);
+	for (int i = 0; i < 5; i++)
+		reads += read_in_block(f, i);
+	reads += read_in_block(f, 8);
+	ok = ok && reads == 0 && pool_buffers(cxt, base) == 7;
+	BufFileClose(f);
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
+	return ok;
+}
+
+/*
+ * 혼자 읽는 포인터는 자신이 있는 블록만 점유한다: 마지막으로 떠난 블록은 아직
+ * 자기 버퍼에 있고, 처음 시작한 블록은 그렇지 않다
+ */
+static bool
+check_lone_reader_leaves_blocks(void)
+{
+	TsBuf		b;
+	int64		back;
+	int64		first;
+
+	tsb_begin(&b, EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND, 1, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 0, true, 2000);
+	back = tsb_read_cost(&b, 0, false, 60);
+	tuplestore_rescan(b.ts);
+	b.pos[0] = 0;
+	b.eof[0] = false;
+	first = tsb_read_cost(&b, 0, true, 1);
+	return tsb_end(&b) && back == 0 && first == 1;
+}
+
+/*
+ * 포인터 'nptrs'개를 가진 저장소가 빈 저장소보다 더 쓰는 메모리.  포인터
+ * 1 이상은 400행씩 떨어져 머문다.  포인터 0은 파일 전체를 읽고, 'back'이면
+ * 거꾸로도 읽고 여기저기 seek한다.  *grown은 포인터 0이 처음 200행 뒤에
+ * 더한 양이다.  잘못된 행이면 -1.
+ */
+static int64
+store_memory(int nptrs, bool back, int64 *grown)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+											  "test_spill store",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
+	int			eflags = EXEC_FLAG_REWIND | (back ? EXEC_FLAG_BACKWARD : 0);
+	TsBuf		b;
+	int64		before;
+	int64		empty;
+	int64		used;
+
+	tsb_begin(&b, eflags, nptrs, 100);
+	empty = context_used(cxt);
+	(void) tsb_end(&b);
+	MemoryContextReset(cxt);
+
+	tsb_begin(&b, eflags, nptrs, 100);
+	tsb_put(&b, 2000);
+	for (int p = 1; p < nptrs; p++)
+		(void) tsb_read(&b, p, true, 400 * p);
+	(void) tsb_read(&b, 0, true, 200);
+	before = context_used(cxt);
+	(void) tsb_read(&b, 0, true, 1800);
+	if (back)
+	{
+		(void) tsb_read(&b, 0, false, 1900);
+		for (int i = 0; i < 40; i++)
+		{
+			tsb_seek(&b, 0, (int64) (i * 13 % 40) * 50);
+			(void) tsb_read(&b, 0, true, 1);
+		}
+	}
+	used = context_used(cxt);
+	*grown = used - before;
+	if (!tsb_end(&b))
+		used = -1;
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
+	return used < 0 ? -1 : used - empty;
+}
+
+/*
+ * 저장소의 풀은 쓰기 쪽을 위한 버퍼 하나, 자기만의 블록에 머무는 포인터마다
+ * 버퍼 하나, 그리고 하나 더를 가지며, 포인터가 파일을 훑고 지나가도, 그 뒤에
+ * 거꾸로 읽고 seek을 해도 커지지 않는다
+ */
+static bool
+check_store_pool_follows_pointers(void)
+{
+	for (int back = 0; back < 2; back++)
+	{
+		int64		grown1;
+		int64		grown5;
+		int64		one = store_memory(1, back != 0, &grown1);
+		int64		five = store_memory(5, back != 0, &grown5);
+
+		if (one < 0 || five < 0 || grown1 >= BLCKSZ || grown5 >= BLCKSZ)
+			return false;
+
+		/* 32비트 빌드는 그 밖에 자체 색인을 따로 가진다, tuplestore.c 참고 */
+#if SIZEOF_VOID_P >= 8
+		if (one / BLCKSZ != 3 || five / BLCKSZ != 7)
+			return false;
+#else
+		if ((five - one) / BLCKSZ != 4)
+			return false;
+#endif
+	}
+	return true;
+}
+
+/*
+ * 'a'로 된 'nblocks'개 블록과 'tail' 바이트를 더한 파일.  'held'의
+ * 블록들은 일부만 읽혀 버퍼가 그것들을 담으며, BufFileHoldBlock()으로
+ * 점유된 것은 없다.  'dirtyblk'가 -1이 아니면 그 블록의 오프셋 10에 'c'
+ * 100바이트를 쓰고, 그 바이트는 버퍼에 남는다.
+ */
+static BufFile *
+file_with_buffers(int nblocks, int tail, const int *held, int nheld,
+				  int dirtyblk)
+{
+	BufFile    *f = temp_file_with_extra(8);
+	char		blk[BLCKSZ];
+
+	memset(blk, 'a', BLCKSZ);
+	for (int i = 0; i < nblocks; i++)
+		BufFileWrite(f, blk, BLCKSZ);
+	if (tail > 0)
+		BufFileWrite(f, blk, tail);
+	for (int i = 0; i < nheld; i++)
+	{
+		BufFileSeekBlock(f, held[i]);
+		BufFileReadExact(f, blk, 100);
+	}
+	if (dirtyblk >= 0)
+	{
+		memset(blk, 'c', 100);
+		seek_to(f, (int64) dirtyblk * BLCKSZ + 10);
+		BufFileWrite(f, blk, 100);
+	}
+	return f;
+}
+
+/* 파일의 바이트 [from, from + n)이 모두 'c'인지 여부 */
+static bool
+file_bytes_are(BufFile *f, int64 from, int64 n, char c)
+{
+	char		buf[BLCKSZ];
+
+	seek_to(f, from);
+	while (n > 0)
+	{
+		int			k = (int) Min(n, (int64) BLCKSZ);
+
+		if (BufFileRead(f, buf, k) != k)
+			return false;
+		for (int i = 0; i < k; i++)
+		{
+			if (buf[i] != c)
+				return false;
+		}
+		from += k;
+		n -= k;
+	}
+	return true;
+}
+
+/*
+ * file_with_buffers()로 만든 파일 위에 블록 'at'부터 'b'로 된 블록 'n'개를
+ * 쓴다.  그 파일의 'dirtyblk'가 있다면 연속 블록 안에 있어야 한다.  쓰기는
+ * 연속 블록의 각 블록을 한 번 쓰고, 이후 버퍼를 내려써도 더 쓰는 것이
+ * 없으며, 파일은 연속 블록에서 'b', 그 주변에서 'a'로 읽힌다.
+ */
+static bool
+write_over_buffers_ok(int nblocks, int tail, const int *held, int nheld,
+					  int dirtyblk, int at, int n)
+{
+	BufFile    *f = file_with_buffers(nblocks, tail, held, nheld, dirtyblk);
+	char	   *data = palloc(n * BLCKSZ);
+	int64		size = Max(BufFileSize(f), (int64) (at + n) * BLCKSZ);
+	int64		runend = (int64) (at + n) * BLCKSZ;
+	int64		w0,
+				w1,
+				w2;
+	bool		ok;
+
+	memset(data, 'b', n * BLCKSZ);
+	BufFileSeekBlock(f, at);
+	w0 = pgBufferUsage.temp_blks_written;
+	BufFileWrite(f, data, n * BLCKSZ);
+	w1 = pgBufferUsage.temp_blks_written;
+
+	/* 버퍼 하나를 남겨 다른 곳에 사용해서, 나머지는 모두 밀려나게 한다 */
+	BufFileLimitBuffers(f, 1);
+	seek_to(f, 0);
+	BufFileReadExact(f, data, 100);
+	w2 = pgBufferUsage.temp_blks_written;
+
+	ok = w1 - w0 == n && w2 == w1 && BufFileSize(f) == size &&
+		file_bytes_are(f, (int64) at * BLCKSZ, (int64) n * BLCKSZ, 'b') &&
+		(at == 0 || file_bytes_are(f, 0, (int64) at * BLCKSZ, 'a')) &&
+		(size == runend || file_bytes_are(f, runend, size - runend, 'a'));
+	BufFileClose(f);
+	pfree(data);
+	return ok;
+}
+
+/*
+ * 버퍼에 있는 블록 위로 온전한 블록을 연속으로 쓴다: 버퍼에 있는 블록이
+ * 가운데에 있는 경우, 일부가 더티인 블록, 양 끝, 나란히 놓인 두 블록,
+ * 그리고 연속 블록이 늘리는 더티인 부분 마지막 블록
+ */
+static bool
+check_write_over_buffered_block(void)
+{
+	static const int mid[] = {5};
+	static const int ends[] = {3, 6};
+	static const int pair[] = {4, 5};
+	static const int last[] = {10};
+
+	return write_over_buffers_ok(10, 0, mid, 1, -1, 3, 4) &&
+		write_over_buffers_ok(10, 0, NULL, 0, 5, 3, 4) &&
+		write_over_buffers_ok(10, 0, ends, 2, -1, 3, 4) &&
+		write_over_buffers_ok(10, 0, pair, 2, -1, 3, 4) &&
+		write_over_buffers_ok(10, 100, last, 1, -1, 9, 4);
+}
+
+/*
+ * 블록 안에서 시작해 버퍼에 있는 블록 위로 이어지는 연속 블록은 쓴 대로
+ * 다시 읽힌다
+ */
+static bool
+check_unaligned_write_over_buffer(void)
+{
+	static const int mid[] = {5};
+	BufFile    *f = file_with_buffers(10, 0, mid, 1, -1);
+	char	   *data = palloc(3 * BLCKSZ);
+	bool		ok;
+
+	memset(data, 'b', 3 * BLCKSZ);
+	seek_to(f, 3 * BLCKSZ + 100);
+	BufFileWrite(f, data, 3 * BLCKSZ);
+	BufFileLimitBuffers(f, 1);
+	seek_to(f, 0);
+	BufFileReadExact(f, data, 100);
+	ok = file_bytes_are(f, 3 * BLCKSZ + 100, 3 * BLCKSZ, 'b') &&
+		file_bytes_are(f, 0, 3 * BLCKSZ + 100, 'a') &&
+		file_bytes_are(f, 6 * BLCKSZ + 100, 4 * BLCKSZ - 100, 'a');
+	BufFileClose(f);
+	pfree(data);
+	return ok;
+}
+
+/*
+ * fd.c는 아무것도 쓰기 전에 한도를 검사하므로, 버퍼에 있는 블록 위의 연속
+ * 블록을 temp_file_limit이 거부하면 버퍼는 파일과 일치한 상태로 남는다
+ */
+static bool
+check_failed_write_over_buffer(void)
+{
+	static const int held[] = {3};
+	MemoryContext oldcxt = CurrentMemoryContext;
+	ResourceOwner oldowner = CurrentResourceOwner;
+	BufFile    *f = file_with_buffers(4, 0, held, 1, -1);
+	char	   *data = palloc(6 * BLCKSZ);
+	char		inbuf[BLCKSZ];
+	int64		size;
+	volatile bool failed = false;
+	bool		ok;
+
+	memset(data, 'b', 6 * BLCKSZ);
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(oldcxt);
+	PG_TRY();
+	{
+		/* 32kB 파일은 64kB로 커져서는 안 된다 */
+		(void) set_config_option("temp_file_limit", "40", PGC_SUSET,
+								 PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0,
+								 false);
+		BufFileSeekBlock(f, 2);
+		BufFileWrite(f, data, 6 * BLCKSZ);
+		ReleaseCurrentSubTransaction();
+	}
+	PG_CATCH();
+	{
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		failed = true;
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(oldcxt);
+	CurrentResourceOwner = oldowner;
+
+	/* 블록 3을 버퍼에서, 이어서 내려쓴 뒤 파일에서 읽는다 */
+	size = BufFileSize(f);
+	BufFileSeekBlock(f, 3);
+	BufFileReadExact(f, inbuf, BLCKSZ);
+	BufFileLimitBuffers(f, 1);
+	seek_to(f, 0);
+	BufFileReadExact(f, data, 100);
+	BufFileSeekBlock(f, 3);
+	BufFileReadExact(f, data, BLCKSZ);
+	ok = failed && memcmp(inbuf, data, BLCKSZ) == 0 && BufFileSize(f) == size;
+	BufFileClose(f);
+	pfree(data);
+	return ok;
+}
+
+PG_FUNCTION_INFO_V1(test_spill_tuplestore_buffers);
+Datum
+test_spill_tuplestore_buffers(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	int			save_nestlevel = NewGUCNestLevel();
+
+	/* 검사들은 설정과 상관없이 기본 버퍼 풀 기준으로 읽기 횟수를 센다 */
+	(void) set_config_option("temp_file_extra_buffers", "1", PGC_USERSET,
+							 PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+	InitMaterializedSRF(fcinfo, 0);
+	put_check(rsinfo, "idle_pointer_keeps_block",
+			  check_idle_pointer_keeps_block());
+	put_check(rsinfo, "idle_pointers_keep_blocks",
+			  check_idle_pointers_keep_blocks());
+	put_check(rsinfo, "mark_restore_keeps_block",
+			  check_mark_restore_keeps_block());
+	put_check(rsinfo, "rescan_keeps_block", check_rescan_keeps_block());
+	put_check(rsinfo, "lagging_reader_reads_once",
+			  check_lagging_reader_reads_once());
+	put_check(rsinfo, "mark_at_end_restore", check_mark_at_end_restore());
+	put_check(rsinfo, "mark_at_frontier", check_mark_at_frontier());
+	put_check(rsinfo, "turn_at_end_written_once",
+			  check_turn_at_end_written_once());
+	put_check(rsinfo, "seek_keeps_idle_blocks",
+			  check_seek_keeps_idle_blocks());
+	put_check(rsinfo, "write_end_written_once",
+			  check_write_end_written_once());
+	put_check(rsinfo, "backward_pointers_in_turn",
+			  check_backward_pointers_in_turn());
+	put_check(rsinfo, "wide_rows_in_turn", check_wide_rows_in_turn());
+	put_check(rsinfo, "lone_reader_turns_read_nothing",
+			  check_lone_reader_turns_read_nothing());
+	put_check(rsinfo, "many_pointers_keep_blocks",
+			  check_many_pointers_keep_blocks());
+	put_check(rsinfo, "pool_follows_holds", check_pool_follows_holds());
+	put_check(rsinfo, "limit_keeps_held", check_limit_keeps_held());
+	put_check(rsinfo, "truncate_drops_holds", check_truncate_drops_holds());
+	put_check(rsinfo, "lone_reader_leaves_blocks",
+			  check_lone_reader_leaves_blocks());
+	put_check(rsinfo, "store_pool_follows_pointers",
+			  check_store_pool_follows_pointers());
+	put_check(rsinfo, "write_over_buffered_block",
+			  check_write_over_buffered_block());
+	put_check(rsinfo, "unaligned_write_over_buffer",
+			  check_unaligned_write_over_buffer());
+	put_check(rsinfo, "failed_write_over_buffer",
+			  check_failed_write_over_buffer());
+	AtEOXact_GUC(true, save_nestlevel);
+	return (Datum) 0;
 }

@@ -140,6 +140,8 @@
 #huge_page_size = 0                     # zero for system default
                                         # (change requires restart)
 #temp_buffers = 8MB                     # min 800kB
+#temp_file_extra_buffers = 1            # 임시 파일당 점유된 블록의 버퍼 외
+                                        # 블록 버퍼 수, 1-256
 #max_prepared_transactions = 0          # zero disables the feature
                                         # (change requires restart)
 # Caution: it is not advisable to set max_prepared_transactions nonzero unless

@@ -1970,6 +1970,33 @@ include_dir 'conf.d'
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-temp-file-extra-buffers" xreflabel="temp_file_extra_buffers">
+      <term><varname>temp_file_extra_buffers</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>temp_file_extra_buffers</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        각 임시 파일이 점유된 블록의 버퍼 외에 유지할 수 있는 여분 버퍼의 수를
+        설정한다. 버퍼 하나의 크기는 <symbol>BLCKSZ</symbol> 바이트(보통
+        8kB)이다. 윈도우 함수, 구체화된 공통 테이블 표현식, 커서 등의 행을 담는
+        tuplestore는 각 읽기 위치와 끝이 있는 블록을 점유하므로, 그런 블록마다
+        버퍼 하나씩에 이 수만큼을 더해 사용한다: 기본값에서는 읽기 위치 하나가
+        끝과 다른 블록에 있을 때 세 개이다.
+        기본값은 버퍼 하나이고, 허용 범위는 1에서 256이다. 이 값은 임시
+        파일이 생성되거나 열릴 때 적용된다. 점유된 블록이 없는 임시 파일은
+        블록보다 작은 단위로 읽히거나 쓰이면 이 수만큼의 버퍼를 사용한다.
+        따라서 배치가 많은 해시 조인은 배치 파일마다 이만큼의 메모리를 사용한다.
+        정렬처럼 온전한 블록 단위로만 읽히고 쓰이는 파일은 버퍼를 하나도
+        사용하지 않는다. 이 메모리는 <xref linkend="guc-work-mem"/>에 포함되지
+        않으며, 임시 파일이 삭제될 때 아직 버퍼에 있는 데이터는 결코 쓰이지
+        않으므로 <xref linkend="guc-temp-file-limit"/>,
+        <xref linkend="guc-log-temp-files"/>, 임시 블록 통계에 포함되지 않는다.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-max-prepared-transactions" xreflabel="max_prepared_transactions">
       <term><varname>max_prepared_transactions</varname> (<type>integer</type>)
       <indexterm>

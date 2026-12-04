@@ -351,6 +351,7 @@ BtreeLastVisibleEntry
 BtreeLevel
 Bucket
 BufFile
+BufFileBuffer
 Buffer
 BufferAccessStrategy
 BufferAccessStrategyType
@@ -3254,6 +3255,7 @@ TriggerInfo
 TriggerInstrumentation
 TriggerTransition
 TruncateStmt
+TsBuf
 TsStress
 TscClockSourceInfo
 TsmRoutine
