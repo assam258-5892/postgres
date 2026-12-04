@@ -234,6 +234,30 @@ op_wide_run(Stress *s)
 }
 
 static void
+op_peek(Stress *s)
+{
+	int64		skip = rnd(s, 0, 16);
+	int64		size = rnd_len(s, s->pos - s->base - skip);
+	size_t		got;
+
+	if (s->pos == 0 || size <= 0 || s->pos - skip > s->size)
+		return;
+	snprintf(s->lastop, sizeof(s->lastop), "peek " INT64_FORMAT " skip " INT64_FORMAT
+			 " at " INT64_FORMAT, size, skip, s->pos);
+	got = BufFilePeekBackward(s->f, s->rbuf, size, skip);
+	if ((int64) got != size)
+		FAIL(s, "peek returned %zu, expected " INT64_FORMAT, got, size);
+	for (int64 i = 0; i < size; i++)
+	{
+		int64		p = s->pos - skip - size + i;
+
+		if (s->rbuf[i] != m_byte(s, p))
+			FAIL(s, "peeked byte at " INT64_FORMAT " is %d, expected %d",
+				 p, s->rbuf[i], m_byte(s, p));
+	}
+}
+
+static void
 op_tell(Stress *s)
 {
 	int			fileno;
@@ -410,7 +434,7 @@ stress_one(Stress *s, int nops)
 		else if (c < 780)
 			op_tell(s);
 		else if (c < 880)
-			op_read(s);
+			op_peek(s);
 		else if (c < 900)
 			op_verify(s);
 		else if (c < 960)
