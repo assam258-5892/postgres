@@ -1170,6 +1170,40 @@ RunFromStore(Portal portal, ScanDirection direction, uint64 count,
 	{
 		/* do nothing except start/stop the destination */
 	}
+	else if (dest->mydest == DestNone)
+	{
+		/*
+		 * 보낼 것이 없으므로 행을 가져오지 않고 읽기 위치를 옮기고,
+		 * 가져오기 루프가 반환했을 행 수를 센다.
+		 */
+		bool		forward = ScanDirectionIsForward(direction);
+		MemoryContext oldcontext;
+		int64		before;
+		bool		more;
+
+		oldcontext = MemoryContextSwitchTo(portal->holdContext);
+		before = tuplestore_tell(portal->holdStore);
+		more = tuplestore_skiptuples(portal->holdStore,
+									 count ? (int64) count : PG_INT64_MAX,
+									 forward);
+		MemoryContextSwitchTo(oldcontext);
+
+		if (more)
+			current_tuple_count = count;
+		else if (forward)
+		{
+			/* EOF까지 갔다; 거기서 시작하는 이동이 없어 Max()는 방어일 뿐 */
+			int64		total = tuplestore_tuple_count(portal->holdStore);
+
+			current_tuple_count = Max(total - before, 0);
+		}
+		else
+		{
+			/* 시작까지 뒤로 갔다; 첫 행을 떠나는 스텝은 행을 주지 않는다 */
+			Assert(tuplestore_tell(portal->holdStore) == 0);
+			current_tuple_count = Max(before - 1, 0);
+		}
+	}
 	else
 	{
 		bool		forward = ScanDirectionIsForward(direction);
