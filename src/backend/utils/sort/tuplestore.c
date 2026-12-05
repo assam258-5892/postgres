@@ -62,6 +62,8 @@
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "storage/buffile.h"
+#include "storage/fd.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
 #include "utils/tuplestore.h"
@@ -219,6 +221,15 @@ struct Tuplestorestate
 
 	int			writepos_file;	/* file# (valid if READFILE state) */
 	pgoff_t		writepos_offset;	/* offset (valid if READFILE state) */
+
+	/*
+	 * Where the put being written to the file started, and its tuple until
+	 * WRITETUP frees it.  Still set when a write fails part way; the next put
+	 * or read cuts the file back and frees the tuple.  -1 and NULL if none.
+	 */
+	int			putstart_file;
+	pgoff_t		putstart_offset;
+	void	   *puttuple;
 };
 
 #define COPYTUP(state,tup)	((*(state)->copytup) (state, tup))
@@ -281,6 +292,7 @@ static void tuplestore_puttuple_common(Tuplestorestate *state, void *tuple);
 static void dumptuples(Tuplestorestate *state);
 static void release_heldtuple(Tuplestorestate *state);
 static void switch_to_readfile(Tuplestorestate *state);
+static void undo_failed_put(Tuplestorestate *state);
 static bool step_record_forward(Tuplestorestate *state);
 static bool step_record_backward(Tuplestorestate *state);
 #ifdef USE_ASSERT_CHECKING
@@ -292,6 +304,8 @@ static void tuplestore_updatemax(Tuplestorestate *state);
 static unsigned int getlen(Tuplestorestate *state, bool eofOK);
 static void *copytup_heap(Tuplestorestate *state, void *tup);
 static void writetup_heap(Tuplestorestate *state, void *tup);
+static int64 tuple_file_size(void *tup, bool backward);
+static int64 dump_file_size(Tuplestorestate *state);
 static void *readtup_heap(Tuplestorestate *state, unsigned int len);
 
 
@@ -310,6 +324,7 @@ tuplestore_begin_common(int eflags, bool interXact, int maxKBytes)
 	state->status = TSS_INMEM;
 	state->eflags = eflags;
 	state->interXact = interXact;
+	state->putstart_file = -1;
 	state->usedDisk = false;
 	state->maxSpace = 0;
 	state->allowedMem = maxKBytes * (int64) 1024;
@@ -499,6 +514,7 @@ tuplestore_clear(Tuplestorestate *state)
 	if (state->myfile)
 		BufFileClose(state->myfile);
 	state->myfile = NULL;
+	state->putstart_file = -1;
 
 #ifdef USE_ASSERT_CHECKING
 	{
@@ -516,6 +532,8 @@ tuplestore_clear(Tuplestorestate *state)
 			availMem += GetMemoryChunkSpace(state->memtuples[i]);
 		if (state->heldtuple)
 			availMem += GetMemoryChunkSpace(state->heldtuple);
+		if (state->puttuple)
+			availMem += GetMemoryChunkSpace(state->puttuple);
 
 		availMem += GetMemoryChunkSpace(state->memtuples);
 
@@ -525,6 +543,7 @@ tuplestore_clear(Tuplestorestate *state)
 
 	/* clear the memory consumed by the memory tuples */
 	MemoryContextReset(state->context);
+	state->puttuple = NULL;
 
 	/*
 	 * Zero the used memory and re-consume the space for the memtuples array.
@@ -810,7 +829,13 @@ tuplestore_puttupleslot(Tuplestorestate *state,
 						TupleTableSlot *slot)
 {
 	MinimalTuple tuple;
-	MemoryContext oldcxt = MemoryContextSwitchTo(state->context);
+	MemoryContext oldcxt;
+
+	/* Before the new tuple exists, in case this fails */
+	if (unlikely(state->putstart_file >= 0))
+		undo_failed_put(state);
+
+	oldcxt = MemoryContextSwitchTo(state->context);
 
 	/*
 	 * Form a MinimalTuple in working memory
@@ -830,7 +855,12 @@ tuplestore_puttupleslot(Tuplestorestate *state,
 void
 tuplestore_puttuple(Tuplestorestate *state, HeapTuple tuple)
 {
-	MemoryContext oldcxt = MemoryContextSwitchTo(state->context);
+	MemoryContext oldcxt;
+
+	if (unlikely(state->putstart_file >= 0))
+		undo_failed_put(state);
+
+	oldcxt = MemoryContextSwitchTo(state->context);
 
 	/*
 	 * Copy the tuple.  (Must do this even in WRITEFILE case.  Note that
@@ -852,7 +882,12 @@ tuplestore_putvalues(Tuplestorestate *state, TupleDesc tdesc,
 					 const Datum *values, const bool *isnull)
 {
 	MinimalTuple tuple;
-	MemoryContext oldcxt = MemoryContextSwitchTo(state->context);
+	MemoryContext oldcxt;
+
+	if (unlikely(state->putstart_file >= 0))
+		undo_failed_put(state);
+
+	oldcxt = MemoryContextSwitchTo(state->context);
 
 	tuple = heap_form_minimal_tuple(tdesc, values, isnull, 0);
 	USEMEM(state, GetMemoryChunkSpace(tuple));
@@ -869,26 +904,15 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 	int			i;
 	ResourceOwner oldowner;
 	MemoryContext oldcxt;
+	bool		dump;
+	int			startfile;
+	pgoff_t		startoffset;
 
 	check_read_pointer_rows(state);
 
 	switch (state->status)
 	{
 		case TSS_INMEM:
-
-			/*
-			 * Update read pointers as needed; see API spec above.
-			 */
-			readptr = state->readptrs;
-			for (i = 0; i < state->readptrcount; readptr++, i++)
-			{
-				if (readptr->eof_reached && i != state->activeptr)
-				{
-					readptr->eof_reached = false;
-					readptr->row = state->tuples;
-					readptr->current = state->memtupcount;
-				}
-			}
 
 			/*
 			 * Grow the array as needed.  Note that we try to grow the array
@@ -906,10 +930,41 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 			state->memtuples[state->memtupcount++] = tuple;
 			state->tuples++;
 
+			/* Dump if we no longer fit in available memory or array slots */
+			dump = state->memtupcount >= state->memtupsize || LACKMEM(state);
+
 			/*
-			 * Done if we still fit in available memory and have array slots.
+			 * Refuse the tuple if the dump would pass temp_file_limit, as a
+			 * dump that fails part way cannot be undone; this counts blocks
+			 * that may stay buffered.  Only the stash needs undoing.
 			 */
-			if (state->memtupcount < state->memtupsize && !LACKMEM(state))
+			if (dump && temp_file_limit >= 0 &&
+				TempFileLimitExceeded(dump_file_size(state)))
+			{
+				state->memtupcount--;
+				state->tuples--;
+				FREEMEM(state, GetMemoryChunkSpace(tuple));
+				heap_free_minimal_tuple(tuple);
+				ReportTempFileLimitExceeded();
+			}
+
+			/*
+			 * Update read pointers as needed; see API spec above.  Those at
+			 * EOF now point at the new tuple.
+			 */
+			readptr = state->readptrs;
+			for (i = 0; i < state->readptrcount; readptr++, i++)
+			{
+				if (readptr->eof_reached && i != state->activeptr)
+				{
+					readptr->eof_reached = false;
+					readptr->row = state->tuples - 1;
+					readptr->current = state->memtupcount - 1;
+				}
+			}
+
+			/* Done if we still fit in available memory and have array slots */
+			if (!dump)
 				return;
 
 			/*
@@ -973,11 +1028,22 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 
 		case TSS_WRITEFILE:
 
+			/* The put functions undid any failed put before this one */
+			Assert(state->putstart_file < 0);
+
 			/*
-			 * Update read pointers as needed; see API spec above. Note:
-			 * BufFileTell is quite cheap, so not worth trying to avoid
-			 * multiple calls.
+			 * Write the tuple first, and change nothing else until it is all
+			 * written, so that a failed write can be undone by cutting the
+			 * file back to where it started.
 			 */
+			BufFileTell(state->myfile, &startfile, &startoffset);
+			state->putstart_file = startfile;
+			state->putstart_offset = startoffset;
+			state->puttuple = tuple;
+			WRITETUP(state, tuple);
+			state->puttuple = NULL;
+
+			/* Update read pointers as needed; see API spec above */
 			readptr = state->readptrs;
 			for (i = 0; i < state->readptrcount; readptr++, i++)
 			{
@@ -985,14 +1051,13 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 				{
 					readptr->eof_reached = false;
 					readptr->row = state->tuples;
-					BufFileTell(state->myfile,
-								&readptr->file,
-								&readptr->offset);
+					readptr->file = startfile;
+					readptr->offset = startoffset;
 				}
 			}
 
-			WRITETUP(state, tuple);
 			state->tuples++;
+			state->putstart_file = -1;
 			break;
 		default:
 			elog(ERROR, "invalid tuplestore state");
@@ -1430,7 +1495,7 @@ dumptuples(Tuplestorestate *state)
 		 * Increase memtupdeleted to track the fact that we just deleted that
 		 * tuple.  Think not to remove this on the grounds that we'll reset
 		 * memtupdeleted to zero below.  We might not reach that if some later
-		 * WRITETUP fails (e.g. due to overrunning temp_file_limit).  If so,
+		 * WRITETUP fails (e.g. due to running out of disk space).  If so,
 		 * we'd error out leaving an effectively-corrupt tuplestore, which
 		 * would be quite bad if it's a persistent data structure such as a
 		 * Portal's holdStore.
@@ -1466,6 +1531,8 @@ switch_to_readfile(Tuplestorestate *state)
 	TSReadPointer *readptr = &state->readptrs[state->activeptr];
 
 	Assert(state->status == TSS_WRITEFILE);
+	if (unlikely(state->putstart_file >= 0))
+		undo_failed_put(state);
 	BufFileTell(state->myfile,
 				&state->writepos_file, &state->writepos_offset);
 	if (!readptr->eof_reached)
@@ -1476,6 +1543,31 @@ switch_to_readfile(Tuplestorestate *state)
 					(errcode_for_file_access(),
 					 errmsg("could not seek in tuplestore temporary file")));
 	state->status = TSS_READFILE;
+}
+
+/*
+ * undo_failed_put - cut the file back to where a failed put started
+ *
+ * The put changed nothing else, so the store is as it was before it.
+ */
+static void
+undo_failed_put(Tuplestorestate *state)
+{
+	Assert(state->status == TSS_WRITEFILE);
+	if (state->puttuple)
+	{
+		FREEMEM(state, GetMemoryChunkSpace(state->puttuple));
+		heap_free_minimal_tuple(state->puttuple);
+		state->puttuple = NULL;
+	}
+	BufFileTruncateTemp(state->myfile, state->putstart_file,
+						state->putstart_offset);
+	if (BufFileSeek(state->myfile, state->putstart_file,
+					state->putstart_offset, SEEK_SET) != 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not seek in tuplestore temporary file")));
+	state->putstart_file = -1;
 }
 
 /*
@@ -1909,6 +2001,33 @@ writetup_heap(Tuplestorestate *state, void *tup)
 
 	FREEMEM(state, GetMemoryChunkSpace(tuple));
 	heap_free_minimal_tuple(tuple);
+}
+
+/*
+ * tuple_file_size - bytes writetup_heap() writes for a tuple
+ */
+static int64
+tuple_file_size(void *tup, bool backward)
+{
+	MinimalTuple tuple = (MinimalTuple) tup;
+	int64		len = tuple->t_len - MINIMAL_TUPLE_DATA_OFFSET + sizeof(int);
+
+	return backward ? len + sizeof(int) : len;
+}
+
+/*
+ * dump_file_size - bytes dumptuples() would write for the rows in memory
+ */
+static int64
+dump_file_size(Tuplestorestate *state)
+{
+	bool		backward = (state->eflags & EXEC_FLAG_BACKWARD) != 0;
+	int64		total = 0;
+
+	Assert(state->writetup == writetup_heap);
+	for (int i = state->memtupdeleted; i < state->memtupcount; i++)
+		total += tuple_file_size(state->memtuples[i], backward);
+	return total;
 }
 
 static void *

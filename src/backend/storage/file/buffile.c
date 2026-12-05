@@ -413,8 +413,9 @@ BufFileClose(BufFile *file)
 {
 	int			i;
 
-	/* flush any unwritten data */
-	BufFileFlush(file);
+	/* A temporary file is deleted on close, so only a fileset's needs writing */
+	if (file->fileset != NULL)
+		BufFileFlush(file);
 	/* close and delete the underlying file(s) */
 	for (i = 0; i < file->numFiles; i++)
 		FileClose(file->files[i]);
@@ -492,12 +493,15 @@ BufFileLoadBuffer(BufFile *file)
  * Dump buffer contents starting at curOffset.
  * At call, should have dirty = true, nbytes > 0.
  * On exit, dirty is cleared if successful write, and curOffset is advanced.
+ * A write that fails leaves the buffer and its position as they were.
  */
 static void
 BufFileDumpBuffer(BufFile *file)
 {
 	int64		wpos = 0;
 	File		thisfile;
+	int			curFile = file->curFile;
+	pgoff_t		curOffset = file->curOffset;
 
 	/*
 	 * Unlike BufFileLoadBuffer, we must dump the whole buffer even if it
@@ -514,24 +518,24 @@ BufFileDumpBuffer(BufFile *file)
 		/*
 		 * Advance to next component file if necessary and possible.
 		 */
-		if (file->curOffset >= MAX_PHYSICAL_FILESIZE)
+		if (curOffset >= MAX_PHYSICAL_FILESIZE)
 		{
-			while (file->curFile + 1 >= file->numFiles)
+			while (curFile + 1 >= file->numFiles)
 				extendBufFile(file);
-			file->curFile++;
-			file->curOffset = 0;
+			curFile++;
+			curOffset = 0;
 		}
 
 		/*
 		 * Determine how much we need to write into this file.
 		 */
 		bytestowrite = file->nbytes - wpos;
-		availbytes = MAX_PHYSICAL_FILESIZE - file->curOffset;
+		availbytes = MAX_PHYSICAL_FILESIZE - curOffset;
 
 		if (bytestowrite > availbytes)
 			bytestowrite = availbytes;
 
-		thisfile = file->files[file->curFile];
+		thisfile = file->files[curFile];
 
 		if (track_io_timing)
 			INSTR_TIME_SET_CURRENT(io_start);
@@ -541,7 +545,7 @@ BufFileDumpBuffer(BufFile *file)
 		rc = FileWrite(thisfile,
 					   file->buffer.data + wpos,
 					   bytestowrite,
-					   file->curOffset,
+					   curOffset,
 					   WAIT_EVENT_BUFFILE_WRITE);
 		if (rc <= 0)
 			ereport(ERROR,
@@ -555,7 +559,7 @@ BufFileDumpBuffer(BufFile *file)
 			INSTR_TIME_ACCUM_DIFF(pgBufferUsage.temp_blk_write_time, io_time, io_start);
 		}
 
-		file->curOffset += rc;
+		curOffset += rc;
 		wpos += rc;
 
 		pgBufferUsage.temp_blks_written++;
@@ -568,13 +572,15 @@ BufFileDumpBuffer(BufFile *file)
 	 * logical file position, ie, original value + pos, in case that is less
 	 * (as could happen due to a small backwards seek in a dirty buffer!)
 	 */
-	file->curOffset -= (file->nbytes - file->pos);
-	if (file->curOffset < 0)	/* handle possible segment crossing */
+	curOffset -= (file->nbytes - file->pos);
+	if (curOffset < 0)			/* handle possible segment crossing */
 	{
-		file->curFile--;
-		Assert(file->curFile >= 0);
-		file->curOffset += MAX_PHYSICAL_FILESIZE;
+		curFile--;
+		Assert(curFile >= 0);
+		curOffset += MAX_PHYSICAL_FILESIZE;
 	}
+	file->curFile = curFile;
+	file->curOffset = curOffset;
 
 	/*
 	 * Now we can set the buffer empty without changing the logical position
@@ -920,6 +926,83 @@ BufFileAppend(BufFile *target, BufFile *source)
 	target->numFiles = newNumFiles;
 
 	return startBlock;
+}
+
+/*
+ * BufFileTruncateTemp
+ *
+ * Cut a file made by BufFileCreateTemp() back to the given fileno and offset,
+ * which a caller uses to undo a write that failed part way.  Writes nothing,
+ * so the cause of that failure does not stop it; dirty data before that
+ * point stays in the buffer.  Everything before that point stays readable,
+ * also a hole that only the buffer's data, cut off, would have made.
+ */
+void
+BufFileTruncateTemp(BufFile *file, int fileno, pgoff_t offset)
+{
+	int64		size = (int64) fileno * MAX_PHYSICAL_FILESIZE + offset;
+	int64		bufstart = (int64) file->curFile * MAX_PHYSICAL_FILESIZE +
+		file->curOffset;
+
+	Assert(file->fileset == NULL && !file->readOnly);
+	Assert(fileno >= 0 && offset >= 0);
+
+	/*
+	 * Name the point by the segment holding the byte before it, as
+	 * BufFileSeek() does; BufFileTell() can give an offset past a segment.
+	 */
+	fileno = size > 0 ? (int) ((size - 1) / MAX_PHYSICAL_FILESIZE) : 0;
+	offset = (pgoff_t) (size - (int64) fileno * MAX_PHYSICAL_FILESIZE);
+
+	if (size > bufstart)
+	{
+		/* Drop what the buffer holds past that point */
+		file->nbytes = Min(file->nbytes, size - bufstart);
+		file->pos = Min(file->pos, file->nbytes);
+		if (file->nbytes == 0)
+			file->dirty = false;
+	}
+	else if (file->dirty && size > BufFileSize(file))
+	{
+		/*
+		 * The buffer lies past a hole that the cut ends in.  Keep the hole's
+		 * last byte as the data to write, so that the file still ends there.
+		 */
+		file->curFile = fileno;
+		file->curOffset = offset - 1;
+		file->buffer.data[0] = 0;
+		file->pos = file->nbytes = 1;
+	}
+	else
+	{
+		file->curFile = fileno;
+		file->curOffset = offset;
+		file->pos = file->nbytes = 0;
+		file->dirty = false;
+	}
+
+	/* Close the component files past that point, which deletes them */
+	while (file->numFiles - 1 > fileno)
+		FileClose(file->files[--file->numFiles]);
+
+	/* Cut the last one */
+	if (fileno < file->numFiles)
+	{
+		pgoff_t		ondisk = FileSize(file->files[fileno]);
+
+		if (ondisk < 0)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not determine size of temporary file \"%s\": %m",
+							FilePathName(file->files[fileno]))));
+		if (ondisk > offset &&
+			FileTruncate(file->files[fileno], offset,
+						 WAIT_EVENT_BUFFILE_TRUNCATE) < 0)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not truncate file \"%s\": %m",
+							FilePathName(file->files[fileno]))));
+	}
 }
 
 /*

@@ -143,6 +143,8 @@ extern int	FileZero(File file, pgoff_t offset, pgoff_t amount, uint32 wait_event
 extern int	FileFallocate(File file, pgoff_t offset, pgoff_t amount, uint32 wait_event_info);
 
 extern pgoff_t FileSize(File file);
+extern bool TempFileLimitExceeded(uint64 growth);
+pg_noreturn extern void ReportTempFileLimitExceeded(void);
 extern int	FileTruncate(File file, pgoff_t offset, uint32 wait_event_info);
 extern void FileWriteback(File file, pgoff_t offset, pgoff_t nbytes, uint32 wait_event_info);
 extern char *FilePathName(File file);
