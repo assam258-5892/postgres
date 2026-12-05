@@ -46,7 +46,8 @@ SPILL_BENCH_RUNS가 케이스당 실행 횟수를 정한다.  케이스 이름�
     F   holdable 커서에 대한 FETCH NEXT(홀수)와 PRIOR(짝수) 루프
     T   큰 튜플(5kB에서 64kB)로 된 CTE
     A   넘치는 해시 집계
-    H   해시 조인; H3부터 H5까지는 temp_file_extra_buffers가 있으면 이를 설정한다
+    H   해시 조인; H3부터 H5까지는 temp_file_extra_buffers를 설정하는데,
+        배치 파일은 버퍼 하나로 유지된 뒤로는 이를 무시한다
     R   머지 조인의 양쪽이 읽는 CTE, 한쪽이 같은 키 그룹 하나만큼 다른
         쪽보다 앞선다
     M   내부 쪽이 파일로 넘친 같은 키 그룹들을 거슬러 가는 머지 조인

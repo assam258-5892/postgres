@@ -1608,6 +1608,12 @@ ExecHashJoinSaveTuple(MinimalTuple tuple, uint32 hashvalue,
 		MemoryContext oldctx = MemoryContextSwitchTo(hashtable->spillCxt);
 
 		file = BufFileCreateTemp(false);
+
+		/*
+		 * 배치마다 자기 파일이 있고, 파일은 순서대로 쓰인 뒤 읽힌다.  그래서
+		 * 파일마다 버퍼 하나면 충분하다.
+		 */
+		BufFileLimitBuffers(file, 1);
 		*fileptr = file;
 
 		MemoryContextSwitchTo(oldctx);
