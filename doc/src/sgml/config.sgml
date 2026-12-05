@@ -1988,15 +1988,15 @@ include_dir 'conf.d'
         than that of the end.  The default is one buffer; the
         allowed range is 1 to 256.  The value is taken when a temporary file
         is created or opened.  A temporary file with no held blocks uses this
-        many buffers if it is read or written in pieces smaller than a block,
-        so a hash join with many batches uses this much memory for each batch
-        file; one read and written only in whole blocks, as by sorts, uses
-        none.  This memory is not counted
-        against <xref linkend="guc-work-mem"/>, and data that is still in
-        a buffer when a temporary file is deleted is never written, so it is
-        not counted in <xref linkend="guc-temp-file-limit"/>,
+        many buffers if it is read or written in pieces smaller than a block;
+        one read and written only in whole blocks, as by sorts, uses none.
+        This memory is not counted against <xref linkend="guc-work-mem"/>,
+        and data that is still in a buffer when a temporary file is deleted
+        is never written, so it is not counted in
+        <xref linkend="guc-temp-file-limit"/>,
         <xref linkend="guc-log-temp-files"/> or the temporary block
-        statistics.
+        statistics.  Hash join and parallel hash join batch files, of which
+        there can be many, use at most one buffer each.
        </para>
       </listitem>
      </varlistentry>
