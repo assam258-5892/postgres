@@ -1608,6 +1608,8 @@ ExecHashJoinSaveTuple(MinimalTuple tuple, uint32 hashvalue,
 		MemoryContext oldctx = MemoryContextSwitchTo(hashtable->spillCxt);
 
 		file = BufFileCreateTemp(false);
+		/* Read and written in order, one file per batch: one buffer each */
+		BufFileLimitBuffers(file, 1);
 		*fileptr = file;
 
 		MemoryContextSwitchTo(oldctx);
