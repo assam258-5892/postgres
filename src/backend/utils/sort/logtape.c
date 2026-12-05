@@ -259,7 +259,7 @@ ltsWriteBlock(LogicalTapeSet *lts, int64 blocknum, const void *buffer)
 		ltsWriteBlock(lts, lts->nBlocksWritten, zerobuf.data);
 	}
 
-	/* Write the requested block */
+	/* 요청된 블록을 쓴다 */
 	if (BufFileSeekBlock(lts->pfile, blocknum) != 0)
 		ereport(ERROR,
 				(errcode_for_file_access(),
