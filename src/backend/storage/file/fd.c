@@ -2271,10 +2271,7 @@ FileWriteV(File file, const struct iovec *iov, int iovcnt, pgoff_t offset,
 
 			newTotal += past_write - vfdP->fileSize;
 			if (newTotal > (uint64) temp_file_limit * (uint64) 1024)
-				ereport(ERROR,
-						(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
-						 errmsg("temporary file size exceeds \"temp_file_limit\" (%dkB)",
-								temp_file_limit)));
+				ReportTempFileLimitExceeded();
 		}
 	}
 
@@ -2462,6 +2459,30 @@ FileSize(File file)
 	}
 
 	return lseek(VfdCache[file].fd, 0, SEEK_END);
+}
+
+/*
+ * Would temporary files growing by 'growth' bytes exceed temp_file_limit?
+ * Lets a caller check before starting a write that it must not leave half
+ * done.
+ */
+bool
+TempFileLimitExceeded(uint64 growth)
+{
+	return temp_file_limit >= 0 &&
+		temporary_files_size + growth > (uint64) temp_file_limit * (uint64) 1024;
+}
+
+/*
+ * Report that temp_file_limit would be exceeded.
+ */
+void
+ReportTempFileLimitExceeded(void)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+			 errmsg("temporary file size exceeds \"temp_file_limit\" (%dkB)",
+					temp_file_limit)));
 }
 
 int
