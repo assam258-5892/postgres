@@ -1987,13 +1987,13 @@ include_dir 'conf.d'
         for each of its readers plus one, whatever this setting.  The default
         is one buffer; the allowed range is 1 to 256.  The value is taken when
         a temporary file is created.  Each temporary file longer than this
-        many blocks holds this many buffers, so a hash join with many batches
-        uses this much memory for each batch file.  This memory is not counted
+        many blocks holds this many buffers.  This memory is not counted
         against <xref linkend="guc-work-mem"/>, and data that is still in
         a buffer when a temporary file is deleted is never written, so it is
         not counted in <xref linkend="guc-temp-file-limit"/>,
         <xref linkend="guc-log-temp-files"/> or the temporary block
-        statistics.
+        statistics.  Hash join and parallel hash join batch files, of which
+        there can be many, always use one buffer.
        </para>
       </listitem>
      </varlistentry>
