@@ -171,3 +171,60 @@ commit;				-- still fails
 
 drop function trap_foreign_key(int);
 drop function trap_foreign_key_2();
+
+-- 예외 블록이 실패한 put을 잡은 뒤에도 결과 저장소는 계속 사용할 수 있다
+create function trap_spill() returns setof text language plpgsql as $$
+begin
+  begin
+    for i in 1..1000 loop
+      return next repeat('x', 1000);
+    end loop;
+  exception when configuration_limit_exceeded then
+    perform set_config('temp_file_limit', '-1', true);
+    return next 'done';
+  end;
+end$$;
+
+set work_mem = '64kB';
+set temp_file_limit = '100kB';
+select count(*) > 1 as kept, count(*) filter (where t = 'done') as done,
+  count(*) filter (where length(t) not in (4, 1000)) as bad
+  from trap_spill() t;
+reset temp_file_limit;
+reset work_mem;
+
+drop function trap_spill();
+
+-- 메모리의 행들이 파일로 옮겨지기 전에 거부된 put은 그 행만 잃는다
+create function trap_refuse() returns table (id int, pad text)
+language plpgsql as $$
+declare
+  refused int := 0;
+begin
+  for i in 1..200 loop
+    begin
+      id := i;
+      pad := repeat('x', 1000);
+      return next;
+    exception when configuration_limit_exceeded then
+      refused := refused + 1;
+      if refused = 3 then
+        perform set_config('temp_file_limit', '-1', true);
+      end if;
+    end;
+  end loop;
+  id := -refused;
+  return next;
+end$$;
+
+set work_mem = '64kB';
+set temp_file_limit = '10kB';
+select count(*) filter (where id > 0) as kept,
+  count(distinct id) filter (where id > 0) as distinct_ids,
+  min(id) as refused, max(id) as last,
+  count(*) filter (where length(pad) <> 1000) as bad
+  from trap_refuse();
+reset temp_file_limit;
+reset work_mem;
+
+drop function trap_refuse();

@@ -1,47 +1,42 @@
 /*-------------------------------------------------------------------------
  *
  * tuplestore.c
- *	  Generalized routines for temporary tuple storage.
+ *	  튜플 임시 저장을 위한 범용 루틴.
  *
- * This module handles temporary storage of tuples for purposes such
- * as Materialize nodes, CTE scans, etc.  It is essentially
- * a dumbed-down version of tuplesort.c; it does no sorting of tuples
- * but can only store and regurgitate a sequence of tuples.  However,
- * because no sort is required, it is allowed to start reading the sequence
- * before it has all been written.  This is particularly useful for cursors,
- * because it allows random access within the already-scanned portion of
- * a query without having to process the underlying scan to completion.
- * Also, it is possible to support multiple independent read pointers.
+ * 이 모듈은 Materialize 노드, CTE 스캔 등을 위한 튜플 임시 저장을 다룬다.
+ * 본질적으로 tuplesort.c를 단순화한 버전으로, 튜플을 정렬하지 않고 튜플
+ * 시퀀스를 저장했다가 그대로 다시 내놓기만 할 수 있다.  하지만 정렬이 필요
+ * 없으므로 시퀀스가 모두 쓰이기 전에 읽기를 시작할 수 있다.  이는 특히
+ * 커서에 유용한데, 기반 스캔을 끝까지 처리하지 않고도 쿼리에서 이미 스캔한
+ * 부분 안에서 임의 접근을 할 수 있게 해 주기 때문이다.  또한 서로 독립된
+ * 여러 읽기 포인터를 지원할 수 있다.
  *
- * A temporary file is used to handle the data if it exceeds the
- * space limit specified by the caller.
+ * 데이터가 호출자가 지정한 공간 한도를 넘으면 임시 파일을 사용해 데이터를
+ * 다룬다.
  *
- * The (approximate) amount of memory allowed to the tuplestore is specified
- * in kilobytes by the caller.  We absorb tuples and simply store them in an
- * in-memory array as long as we haven't exceeded maxKBytes.  If we do exceed
- * maxKBytes, we dump all the tuples into a temp file and then read from that
- * when needed.
+ * tuplestore에 허용되는 (대략적인) 메모리 양은 호출자가 킬로바이트 단위로
+ * 지정한다.  maxKBytes를 넘지 않는 한 튜플을 받아들여 메모리 내 배열에
+ * 그냥 저장한다.  maxKBytes를 넘으면 모든 튜플을 임시 파일로 덤프하고
+ * 이후 필요할 때 그 파일에서 읽는다.
  *
- * Upon creation, a tuplestore supports a single read pointer, numbered 0.
- * Additional read pointers can be created using tuplestore_alloc_read_pointer.
- * Mark/restore behavior is supported by copying read pointers.
+ * tuplestore는 생성 시 0번 읽기 포인터 하나를 지원한다.  추가 읽기
+ * 포인터는 tuplestore_alloc_read_pointer로 만들 수 있다.  마크/복원 동작은
+ * 읽기 포인터를 복사하는 방식으로 지원한다.
  *
- * When the caller requests backward-scan capability, we write the temp file
- * in a format that allows either forward or backward scan.  Otherwise, only
- * forward scan is allowed.  A request for backward scan must be made before
- * putting any tuples into the tuplestore.  Rewind is normally allowed but
- * can be turned off via tuplestore_set_eflags; turning off rewind for all
- * read pointers enables truncation of the tuplestore at the oldest read point
- * for minimal memory usage.  (The caller must explicitly call tuplestore_trim
- * at appropriate times for truncation to actually happen.)
+ * 호출자가 역방향 스캔 기능을 요청하면 임시 파일을 정방향과 역방향 스캔이
+ * 모두 가능한 형식으로 쓴다.  그렇지 않으면 정방향 스캔만 허용된다.  역방향
+ * 스캔 요청은 tuplestore에 튜플을 넣기 전에 해야 한다.  되감기는 보통
+ * 허용되지만 tuplestore_set_eflags로 끌 수 있다.  모든 읽기 포인터에 대해
+ * 되감기를 끄면 메모리 사용을 최소화하도록 tuplestore를 가장 오래된 읽기
+ * 지점에서 자를 수 있게 된다.  (실제로 자르기가 일어나려면 호출자가
+ * 적절한 시점에 tuplestore_trim을 명시적으로 호출해야 한다.)
  *
- * Note: in TSS_WRITEFILE state, the temp file's seek position is the
- * current write position, and the write-position variables in the tuplestore
- * aren't kept up to date.  Similarly, in TSS_READFILE state the temp file's
- * seek position is the active read pointer's position, and that read pointer
- * isn't kept up to date.  We update the appropriate variables using
- * BufFileTell() before switching to the other state or activating a different
- * read pointer.
+ * 참고: TSS_WRITEFILE 상태에서 임시 파일의 seek 위치는 현재 쓰기 위치이거나
+ * put이 실패한 튜플 안(putstart_file 참조)이며, tuplestore의 쓰기 위치
+ * 변수는 최신으로 유지되지 않는다.  마찬가지로 TSS_READFILE 상태에서 임시
+ * 파일의 seek 위치는 활성 읽기 포인터의 위치이며, 그 읽기 포인터는 최신으로
+ * 유지되지 않는다.  다른 상태로 전환하거나 다른 읽기 포인터를 활성화하기
+ * 전에 BufFileTell()로 해당 변수를 갱신한다.
  *
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
@@ -62,6 +57,8 @@
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "storage/buffile.h"
+#include "storage/fd.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
 #include "utils/tuplestore.h"
@@ -79,31 +76,32 @@ typedef enum
 } TupStoreStatus;
 
 /*
- * State for a single read pointer.
+ * 단일 읽기 포인터의 상태.
  *
- * eflags shows the capability flags required for this pointer (which can
- * be different from one pointer to another).
+ * eflags는 이 포인터에 필요한 기능 플래그를 나타낸다(포인터마다 다를 수
+ * 있다).
  *
- * eof_reached is set true when the pointer is moved to EOF, as by a forward
- * read that fails to fetch another tuple.  While it is true, the pointer's
- * read position is implicitly equal to the write position, and we do not
- * maintain row/current/file/offset.  This rule saves us from having to
- * update such read pointers each time we write.
+ * eof_reached는 포인터가 EOF로 이동했을 때, 예컨대 정방향 읽기가 다음
+ * 튜플을 가져오지 못했을 때 true로 설정된다.  이것이 true인 동안 포인터의
+ * 읽기 위치는 암묵적으로 쓰기 위치와 같으며, row/current/file/offset을
+ * 유지하지 않는다.  이 규칙 덕분에 쓸 때마다 그런 읽기 포인터를 갱신하지
+ * 않아도 된다.
  *
- * row is the absolute row number of the next record to be read by this
- * pointer, counting from 0 as the first record inserted after tuplestore
- * creation or tuplestore_clear().  (Note that tuplestore_trim() does not
- * renumber rows, though it does make earlier rows inaccessible.)
+ * row는 이 포인터가 다음에 읽을 레코드의 절대 행 번호로, tuplestore 생성
+ * 또는 tuplestore_clear() 이후 처음 삽입된 레코드를 0으로 하여 센다.
+ * (tuplestore_trim()은 이전 행들을 접근할 수 없게 만들기는 하지만 행
+ * 번호를 다시 매기지는 않는다는 점에 유의하라.)
  *
- * current is valid only in state INMEM: it is the pointer's current read
- * position as an index into the in-memory array.
+ * current는 INMEM 상태에서만 유효하다: 메모리 내 배열에 대한 인덱스로
+ * 나타낸 포인터의 현재 읽기 위치이다.
  *
- * file/offset are valid in the non-INMEM states: they denote the pointer's
- * current read position in the underlying BufFile.  In state WRITEFILE,
- * all pointers' file/offset fields are valid.  In state READFILE, inactive
- * read pointers have valid file/offset, but the active read pointer
- * implicitly has position equal to the temp file's seek position, and we
- * do not update its file/offset fields.
+ * file/offset은 INMEM이 아닌 상태에서 유효하다: 하위 BufFile에서의 포인터의
+ * 현재 읽기 위치를 나타낸다.  WRITEFILE 상태에서는 모든 포인터의 file/offset
+ * 필드가 유효하다.  READFILE 상태에서는 비활성 읽기 포인터의 file/offset이
+ * 유효하지만, 활성 읽기 포인터는 암묵적으로 임시 파일의 seek 위치와 같은
+ * 위치를 가지며, 그 file/offset 필드는 갱신하지 않는다.  undo_failed_put()이
+ * 도중에 실패한 덤프를 마칠 때까지, 아직 메모리에 있는 행에 놓인 포인터는
+ * 계속 current를 사용한다.
  */
 typedef struct
 {
@@ -170,14 +168,15 @@ struct Tuplestorestate
 	void	   *(*readtup) (Tuplestorestate *state, unsigned int len);
 
 	/*
-	 * This array holds pointers to tuples in memory if we are in state INMEM.
-	 * In states WRITEFILE and READFILE it's not used.
+	 * INMEM 상태이면 이 배열은 메모리 내 튜플에 대한 포인터를 담고 있다.
+	 * WRITEFILE과 READFILE 상태에서는 도중에 실패한 덤프를 마칠 때를 제외하고는
+	 * 사용하지 않는다.
 	 *
-	 * When memtupdeleted > 0, the first memtupdeleted pointers are already
-	 * released due to a tuplestore_trim() operation, but we haven't expended
-	 * the effort to slide the remaining pointers down.  These unused pointers
-	 * are set to NULL to catch any invalid accesses.  Note that memtupcount
-	 * includes these deleted pointers.
+	 * memtupdeleted > 0이면, 처음 memtupdeleted개의 포인터는
+	 * tuplestore_trim() 동작으로 이미 해제되었지만, 나머지 포인터를 앞으로
+	 * 당기는 수고는 아직 들이지 않은 것이다.  이 사용되지 않는 포인터들은
+	 * 잘못된 접근을 잡아내기 위해 NULL로 설정된다.  memtupcount가 이
+	 * 삭제된 포인터들을 포함한다는 점에 유의하라.
 	 */
 	void	  **memtuples;		/* array of pointers to palloc'd tuples */
 	int			memtupdeleted;	/* the first N slots are currently unused */
@@ -219,6 +218,16 @@ struct Tuplestorestate
 
 	int			writepos_file;	/* file# (valid if READFILE state) */
 	pgoff_t		writepos_offset;	/* offset (valid if READFILE state) */
+
+	/*
+	 * putstart는 put이나 덤프가 파일에 쓰고 있는 행이 시작된 위치이다.
+	 * puttuple은 진행 중인 put의 튜플이다.  실패한 put은 undo_failed_put()을
+	 * 위해 둘 중 어느 것이든 설정된 채로 남길 수 있다.  진행 중인 put이
+	 * 없으면 둘은 -1과 NULL이다.
+	 */
+	int			putstart_file;
+	pgoff_t		putstart_offset;
+	void	   *puttuple;
 };
 
 #define COPYTUP(state,tup)	((*(state)->copytup) (state, tup))
@@ -227,6 +236,15 @@ struct Tuplestorestate
 #define LACKMEM(state)		((state)->availMem < 0)
 #define USEMEM(state,amt)	((state)->availMem -= (amt))
 #define FREEMEM(state,amt)	((state)->availMem += (amt))
+
+/*
+ * 도중에 실패한 put으로, undo_failed_put()이 할 일이 남은 상태: 해제할 그
+ * 튜플, putstart_file로 잘라낼 쓰기, 또는 덤프가 파일에 다 쓰지 못한 메모리의
+ * 행들(끝난 덤프는 memtupcount를 0으로 남긴다).
+ */
+#define PUT_FAILED(state) \
+	((state)->puttuple != NULL || (state)->putstart_file >= 0 || \
+	 ((state)->status != TSS_INMEM && (state)->memtupcount > 0))
 
 /*--------------------
  *
@@ -281,6 +299,7 @@ static void tuplestore_puttuple_common(Tuplestorestate *state, void *tuple);
 static void dumptuples(Tuplestorestate *state);
 static void release_heldtuple(Tuplestorestate *state);
 static void switch_to_readfile(Tuplestorestate *state);
+static void undo_failed_put(Tuplestorestate *state);
 static bool step_record_forward(Tuplestorestate *state);
 static bool step_record_backward(Tuplestorestate *state);
 #ifdef USE_ASSERT_CHECKING
@@ -288,10 +307,13 @@ static void check_read_pointer_rows(Tuplestorestate *state);
 #else
 #define check_read_pointer_rows(state)	((void) 0)
 #endif
+static void create_tempfile(Tuplestorestate *state);
 static void tuplestore_updatemax(Tuplestorestate *state);
 static unsigned int getlen(Tuplestorestate *state, bool eofOK);
 static void *copytup_heap(Tuplestorestate *state, void *tup);
 static void writetup_heap(Tuplestorestate *state, void *tup);
+static int64 tuple_file_size(void *tup, bool backward);
+static int64 dump_file_size(Tuplestorestate *state, void *tuple);
 static void *readtup_heap(Tuplestorestate *state, unsigned int len);
 
 
@@ -310,6 +332,7 @@ tuplestore_begin_common(int eflags, bool interXact, int maxKBytes)
 	state->status = TSS_INMEM;
 	state->eflags = eflags;
 	state->interXact = interXact;
+	state->putstart_file = -1;
 	state->usedDisk = false;
 	state->maxSpace = 0;
 	state->allowedMem = maxKBytes * (int64) 1024;
@@ -499,6 +522,7 @@ tuplestore_clear(Tuplestorestate *state)
 	if (state->myfile)
 		BufFileClose(state->myfile);
 	state->myfile = NULL;
+	state->putstart_file = -1;
 
 #ifdef USE_ASSERT_CHECKING
 	{
@@ -516,6 +540,8 @@ tuplestore_clear(Tuplestorestate *state)
 			availMem += GetMemoryChunkSpace(state->memtuples[i]);
 		if (state->heldtuple)
 			availMem += GetMemoryChunkSpace(state->heldtuple);
+		if (state->puttuple)
+			availMem += GetMemoryChunkSpace(state->puttuple);
 
 		availMem += GetMemoryChunkSpace(state->memtuples);
 
@@ -525,6 +551,7 @@ tuplestore_clear(Tuplestorestate *state)
 
 	/* clear the memory consumed by the memory tuples */
 	MemoryContextReset(state->context);
+	state->puttuple = NULL;
 
 	/*
 	 * Zero the used memory and re-consume the space for the memtuples array.
@@ -681,6 +708,7 @@ grow_memtuples(Tuplestorestate *state)
 	int			newmemtupsize;
 	int			memtupsize = state->memtupsize;
 	int64		memNowUsed = state->allowedMem - state->availMem;
+	Size		oldspace;
 
 	/* Forget it if we've already maxed out memtuples, per comment above */
 	if (!state->growmemtuples)
@@ -772,12 +800,13 @@ grow_memtuples(Tuplestorestate *state)
 	if (state->availMem < (int64) ((newmemtupsize - memtupsize) * sizeof(void *)))
 		goto noalloc;
 
-	/* OK, do it */
-	FREEMEM(state, GetMemoryChunkSpace(state->memtuples));
+	/* 이제 늘린다.  repalloc이 성공한 뒤에만 회계를 갱신한다 */
+	oldspace = GetMemoryChunkSpace(state->memtuples);
 	state->memtuples = (void **)
 		repalloc_huge(state->memtuples,
 					  newmemtupsize * sizeof(void *));
 	state->memtupsize = newmemtupsize;
+	FREEMEM(state, oldspace);
 	USEMEM(state, GetMemoryChunkSpace(state->memtuples));
 	if (LACKMEM(state))
 		elog(ERROR, "unexpected out-of-memory situation in tuplestore");
@@ -810,7 +839,13 @@ tuplestore_puttupleslot(Tuplestorestate *state,
 						TupleTableSlot *slot)
 {
 	MinimalTuple tuple;
-	MemoryContext oldcxt = MemoryContextSwitchTo(state->context);
+	MemoryContext oldcxt;
+
+	/* 실패한 put을 먼저 되돌려, 거기서 오류가 나도 새 튜플이 새지 않게 한다 */
+	if (unlikely(PUT_FAILED(state)))
+		undo_failed_put(state);
+
+	oldcxt = MemoryContextSwitchTo(state->context);
 
 	/*
 	 * Form a MinimalTuple in working memory
@@ -830,7 +865,12 @@ tuplestore_puttupleslot(Tuplestorestate *state,
 void
 tuplestore_puttuple(Tuplestorestate *state, HeapTuple tuple)
 {
-	MemoryContext oldcxt = MemoryContextSwitchTo(state->context);
+	MemoryContext oldcxt;
+
+	if (unlikely(PUT_FAILED(state)))
+		undo_failed_put(state);
+
+	oldcxt = MemoryContextSwitchTo(state->context);
 
 	/*
 	 * Copy the tuple.  (Must do this even in WRITEFILE case.  Note that
@@ -852,7 +892,12 @@ tuplestore_putvalues(Tuplestorestate *state, TupleDesc tdesc,
 					 const Datum *values, const bool *isnull)
 {
 	MinimalTuple tuple;
-	MemoryContext oldcxt = MemoryContextSwitchTo(state->context);
+	MemoryContext oldcxt;
+
+	if (unlikely(PUT_FAILED(state)))
+		undo_failed_put(state);
+
+	oldcxt = MemoryContextSwitchTo(state->context);
 
 	tuple = heap_form_minimal_tuple(tdesc, values, isnull, 0);
 	USEMEM(state, GetMemoryChunkSpace(tuple));
@@ -867,8 +912,8 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 {
 	TSReadPointer *readptr;
 	int			i;
-	ResourceOwner oldowner;
-	MemoryContext oldcxt;
+	int			startfile;
+	pgoff_t		startoffset;
 
 	check_read_pointer_rows(state);
 
@@ -877,63 +922,64 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 		case TSS_INMEM:
 
 			/*
-			 * Update read pointers as needed; see API spec above.
-			 */
-			readptr = state->readptrs;
-			for (i = 0; i < state->readptrcount; readptr++, i++)
-			{
-				if (readptr->eof_reached && i != state->activeptr)
-				{
-					readptr->eof_reached = false;
-					readptr->row = state->tuples;
-					readptr->current = state->memtupcount;
-				}
-			}
-
-			/*
-			 * Grow the array as needed.  Note that we try to grow the array
-			 * when there is still one free slot remaining --- if we fail,
-			 * there'll still be room to store the incoming tuple, and then
-			 * we'll switch to tape-based operation.
+			 * 필요에 따라 배열을 키운다.  빈 슬롯이 하나 남아 있는 동안
+			 * 시도한다; 그것이 실패하면 튜플은 stash되지 않고 테이프 기반
+			 * 동작으로 전환한다.
 			 */
 			if (state->memtupcount >= state->memtupsize - 1)
 			{
+				state->puttuple = tuple;
 				(void) grow_memtuples(state);
+				state->puttuple = NULL;
 				Assert(state->memtupcount < state->memtupsize);
 			}
 
-			/* Stash the tuple in the in-memory array */
-			state->memtuples[state->memtupcount++] = tuple;
-			state->tuples++;
+			/* 배열 슬롯과 메모리에 여유가 남으면 튜플을 stash한다 */
+			if (state->memtupcount + 1 < state->memtupsize && !LACKMEM(state))
+			{
+				state->memtuples[state->memtupcount++] = tuple;
+				state->tuples++;
 
-			/*
-			 * Done if we still fit in available memory and have array slots.
-			 */
-			if (state->memtupcount < state->memtupsize && !LACKMEM(state))
+				/* 필요에 따라 읽기 포인터를 갱신한다; 위의 API 명세 참조 */
+				readptr = state->readptrs;
+				for (i = 0; i < state->readptrcount; readptr++, i++)
+				{
+					if (readptr->eof_reached && i != state->activeptr)
+					{
+						readptr->eof_reached = false;
+						readptr->row = state->tuples - 1;
+						readptr->current = state->memtupcount - 1;
+					}
+				}
 				return;
+			}
 
 			/*
-			 * Nope; time to switch to tape-based operation.  Make sure that
-			 * the temp file(s) are created in suitable temp tablespaces.
+			 * 아니다. 테이프 기반 동작으로 전환할 때다.  파일을 먼저 만들어,
+			 * 거기서 실패해도 저장소가 원래대로 남게 한다.
 			 */
-			PrepareTempTablespaces();
-
-			/* associate the file with the store's resource owner */
-			oldowner = CurrentResourceOwner;
-			CurrentResourceOwner = state->resowner;
+			if (state->myfile == NULL)
+			{
+				state->puttuple = tuple;
+				create_tempfile(state);
+				state->puttuple = NULL;
+			}
 
 			/*
-			 * We switch out of the state->context as this is a generation
-			 * context, which isn't ideal for allocations relating to the
-			 * BufFile.
+			 * 덤프하기 전에 덤프 전체와 튜플을 temp_file_limit과 대조한다.
+			 * 그래야 한도를 넘어도 튜플만 거부되고 저장소는 메모리에 남는다.
+			 * 이 계산에는 버퍼에 남을 바이트도 넣는다.
 			 */
-			oldcxt = MemoryContextSwitchTo(state->context->parent);
-
-			state->myfile = BufFileCreateTemp(state->interXact);
-
-			MemoryContextSwitchTo(oldcxt);
-
-			CurrentResourceOwner = oldowner;
+			if (temp_file_limit >= 0 &&
+				TempFileLimitExceeded(dump_file_size(state, tuple)))
+			{
+				FREEMEM(state, GetMemoryChunkSpace(tuple));
+				heap_free_minimal_tuple(tuple);
+				ereport(ERROR,
+						(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+						 errmsg("temporary file size exceeds \"temp_file_limit\" (%dkB)",
+								temp_file_limit)));
+			}
 
 			/*
 			 * Freeze the decision about whether trailing length words will be
@@ -949,9 +995,18 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 			 */
 			tuplestore_updatemax(state);
 
+			/*
+			 * 도중에 실패한 덤프는 튜플을 다음 호출이 해제하도록 남긴다.
+			 * 그때 undo_failed_put()이 그 튜플 없이 덤프를 마친다.
+			 */
 			state->status = TSS_WRITEFILE;
+			state->puttuple = tuple;
 			dumptuples(state);
-			break;
+			state->puttuple = NULL;
+
+			/* 이제 튜플을 파일 상태에서처럼 쓴다 */
+			tuplestore_puttuple_common(state, tuple);
+			return;
 
 		case TSS_READFILE:
 
@@ -973,11 +1028,22 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 
 		case TSS_WRITEFILE:
 
+			/* put 함수들이 이번 것 이전의 실패한 put을 모두 되돌렸다 */
+			Assert(!PUT_FAILED(state));
+
 			/*
-			 * Update read pointers as needed; see API spec above. Note:
-			 * BufFileTell is quite cheap, so not worth trying to avoid
-			 * multiple calls.
+			 * 튜플을 먼저 쓰고, 모두 쓰일 때까지 다른 것은 아무것도 바꾸지
+			 * 않는다.  그래야 실패한 쓰기를 파일을 시작 위치로 잘라내서 되돌릴
+			 * 수 있다.
 			 */
+			BufFileTell(state->myfile, &startfile, &startoffset);
+			state->putstart_file = startfile;
+			state->putstart_offset = startoffset;
+			state->puttuple = tuple;
+			WRITETUP(state, tuple);
+			state->puttuple = NULL;
+
+			/* 필요에 따라 읽기 포인터를 갱신한다. 위의 API 명세를 참조하라 */
 			readptr = state->readptrs;
 			for (i = 0; i < state->readptrcount; readptr++, i++)
 			{
@@ -985,14 +1051,13 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 				{
 					readptr->eof_reached = false;
 					readptr->row = state->tuples;
-					BufFileTell(state->myfile,
-								&readptr->file,
-								&readptr->offset);
+					readptr->file = startfile;
+					readptr->offset = startoffset;
 				}
 			}
 
-			WRITETUP(state, tuple);
 			state->tuples++;
+			state->putstart_file = -1;
 			break;
 		default:
 			elog(ERROR, "invalid tuplestore state");
@@ -1424,16 +1489,20 @@ dumptuples(Tuplestorestate *state)
 		}
 		if (i >= state->memtupcount)
 			break;
+
+		/* 실패한 쓰기는 행이 시작되는 곳까지 잘라낸다 */
+		BufFileTell(state->myfile,
+					&state->putstart_file, &state->putstart_offset);
 		WRITETUP(state, state->memtuples[i]);
+		state->putstart_file = -1;
 
 		/*
-		 * Increase memtupdeleted to track the fact that we just deleted that
-		 * tuple.  Think not to remove this on the grounds that we'll reset
-		 * memtupdeleted to zero below.  We might not reach that if some later
-		 * WRITETUP fails (e.g. due to overrunning temp_file_limit).  If so,
-		 * we'd error out leaving an effectively-corrupt tuplestore, which
-		 * would be quite bad if it's a persistent data structure such as a
-		 * Portal's holdStore.
+		 * 방금 그 튜플을 삭제했다는 사실을 추적하도록 memtupdeleted를
+		 * 증가시킨다.  아래에서 memtupdeleted를 0으로 되돌린다는 이유로 이것을
+		 * 없애서는 안 된다.  나중의 WRITETUP이 (예: 디스크 공간 부족으로)
+		 * 실패하면 그 지점에 도달하지 못할 수 있다.  그 경우 사실상 손상된
+		 * tuplestore를 남긴 채 에러로 빠져나가게 되며, Portal의 holdStore 같은
+		 * 영속 자료 구조라면 상당히 나쁜 일이다.
 		 */
 		state->memtupdeleted++;
 	}
@@ -1466,6 +1535,8 @@ switch_to_readfile(Tuplestorestate *state)
 	TSReadPointer *readptr = &state->readptrs[state->activeptr];
 
 	Assert(state->status == TSS_WRITEFILE);
+	if (unlikely(PUT_FAILED(state)))
+		undo_failed_put(state);
 	BufFileTell(state->myfile,
 				&state->writepos_file, &state->writepos_offset);
 	if (!readptr->eof_reached)
@@ -1476,6 +1547,41 @@ switch_to_readfile(Tuplestorestate *state)
 					(errcode_for_file_access(),
 					 errmsg("could not seek in tuplestore temporary file")));
 	state->status = TSS_READFILE;
+}
+
+/*
+ * undo_failed_put - 저장소를 실패한 put 이전 상태로 둔다
+ *
+ * 실패한 put의 튜플은 저장소에 추가된 적이 없으므로 여기서 해제한다.  실패한
+ * 쓰기는 파일을 putstart까지 잘라내서 되돌린다.  put은 그 밖의 것을 아무것도
+ * 바꾸지 않았기 때문이다(tuplestore_puttuple_common() 참조).  도중에 실패한
+ * 덤프는 그 튜플 없이 마치며, 그러면 저장소는 전에 담던 행들을 파일에 담는다.
+ * 그것이 다시 실패하면 다음 호출이 다시 시도한다.
+ */
+static void
+undo_failed_put(Tuplestorestate *state)
+{
+	if (state->puttuple)
+	{
+		FREEMEM(state, GetMemoryChunkSpace(state->puttuple));
+		heap_free_minimal_tuple(state->puttuple);
+		state->puttuple = NULL;
+	}
+	if (state->status == TSS_INMEM)
+		return;
+	if (state->putstart_file >= 0)
+	{
+		BufFileTruncateTemp(state->myfile, state->putstart_file,
+							state->putstart_offset);
+		if (BufFileSeek(state->myfile, state->putstart_file,
+						state->putstart_offset, SEEK_SET) != 0)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not seek in tuplestore temporary file")));
+		state->putstart_file = -1;
+	}
+	if (state->memtupcount > 0)
+		dumptuples(state);
 }
 
 /*
@@ -1546,6 +1652,9 @@ tuplestore_rescan(Tuplestorestate *state)
 			readptr->current = 0;
 			break;
 		case TSS_WRITEFILE:
+			/* 실패한 덤프를 먼저 마친다; 덤프는 current로 pos를 설정한다 */
+			if (unlikely(PUT_FAILED(state)))
+				undo_failed_put(state);
 			readptr->eof_reached = false;
 			readptr->row = 0;
 			readptr->file = 0;
@@ -1799,6 +1908,35 @@ check_read_pointer_rows(Tuplestorestate *state)
 #endif
 
 /*
+ * create_tempfile - 덤프할 때처럼 저장소의 임시 파일을 만든다
+ */
+static void
+create_tempfile(Tuplestorestate *state)
+{
+	ResourceOwner oldowner;
+	MemoryContext oldcxt;
+
+	/* 임시 파일이 적절한 테이블스페이스에 만들어지도록 한다 */
+	PrepareTempTablespaces();
+
+	/* 파일을 저장소의 ResourceOwner에 연결한다 */
+	oldowner = CurrentResourceOwner;
+	CurrentResourceOwner = state->resowner;
+
+	/*
+	 * state->context는 generation 컨텍스트여서 BufFile 관련 할당에는
+	 * 이상적이지 않으므로, state->context에서 다른 컨텍스트로 전환한다.
+	 */
+	oldcxt = MemoryContextSwitchTo(state->context->parent);
+
+	state->myfile = BufFileCreateTemp(state->interXact);
+
+	MemoryContextSwitchTo(oldcxt);
+
+	CurrentResourceOwner = oldowner;
+}
+
+/*
  * tuplestore_updatemax
  *		Update the maximum space used by this tuplestore and the method used
  *		for storage.
@@ -1909,6 +2047,34 @@ writetup_heap(Tuplestorestate *state, void *tup)
 
 	FREEMEM(state, GetMemoryChunkSpace(tuple));
 	heap_free_minimal_tuple(tuple);
+}
+
+/*
+ * tuple_file_size - writetup_heap()이 튜플 하나에 대해 쓰는 바이트 수
+ */
+static int64
+tuple_file_size(void *tup, bool backward)
+{
+	MinimalTuple tuple = (MinimalTuple) tup;
+	int64		len = tuple->t_len - MINIMAL_TUPLE_DATA_OFFSET + sizeof(int);
+
+	return backward ? len + sizeof(int) : len;
+}
+
+/*
+ * dump_file_size - 메모리에 있는 행들에 대해 dumptuples()가 쓰고, 이어서
+ * 파일 상태에서 'tuple'의 put이 쓸 바이트 수
+ */
+static int64
+dump_file_size(Tuplestorestate *state, void *tuple)
+{
+	bool		backward = (state->eflags & EXEC_FLAG_BACKWARD) != 0;
+	int64		total = tuple_file_size(tuple, backward);
+
+	Assert(state->writetup == writetup_heap);
+	for (int i = state->memtupdeleted; i < state->memtupcount; i++)
+		total += tuple_file_size(state->memtuples[i], backward);
+	return total;
 }
 
 static void *

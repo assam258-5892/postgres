@@ -2464,6 +2464,18 @@ FileSize(File file)
 	return lseek(VfdCache[file].fd, 0, SEEK_END);
 }
 
+/*
+ * 임시 파일이 'growth' 바이트만큼 커지면 temp_file_limit를 넘는가?
+ * 절반만 끝난 채로 남겨서는 안 되는 쓰기를 시작하기 전에 호출자가 검사할 수
+ * 있게 한다.
+ */
+bool
+TempFileLimitExceeded(uint64 growth)
+{
+	return temp_file_limit >= 0 &&
+		temporary_files_size + growth > (uint64) temp_file_limit * (uint64) 1024;
+}
+
 int
 FileTruncate(File file, pgoff_t offset, uint32 wait_event_info)
 {

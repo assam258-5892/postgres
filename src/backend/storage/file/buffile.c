@@ -404,17 +404,18 @@ BufFileExportFileSet(BufFile *file)
 }
 
 /*
- * Close a BufFile
+ * BufFile을 닫는다
  *
- * Like fclose(), this also implicitly FileCloses the underlying File.
+ * 이것은 기반 File도 암묵적으로 FileClose한다.  fclose()와 달리, 임시
+ * 파일은 닫을 때 삭제되므로 fileset의 파일에 대해서만 버퍼를 내려쓴다.
  */
 void
 BufFileClose(BufFile *file)
 {
 	int			i;
 
-	/* flush any unwritten data */
-	BufFileFlush(file);
+	if (file->fileset != NULL)
+		BufFileFlush(file);
 	/* close and delete the underlying file(s) */
 	for (i = 0; i < file->numFiles; i++)
 		FileClose(file->files[i]);
@@ -489,15 +490,18 @@ BufFileLoadBuffer(BufFile *file)
 /*
  * BufFileDumpBuffer
  *
- * Dump buffer contents starting at curOffset.
- * At call, should have dirty = true, nbytes > 0.
- * On exit, dirty is cleared if successful write, and curOffset is advanced.
+ * curOffset부터 시작해 버퍼 내용을 덤프한다.
+ * 호출 시 dirty = true, nbytes > 0이어야 한다.
+ * 종료 시 쓰기가 성공했으면 dirty가 지워지고 curOffset이 전진한다.
+ * 실패한 쓰기는 버퍼와 그 위치를 그대로 남긴다.
  */
 static void
 BufFileDumpBuffer(BufFile *file)
 {
 	int64		wpos = 0;
 	File		thisfile;
+	int			curFile = file->curFile;
+	pgoff_t		curOffset = file->curOffset;
 
 	/*
 	 * Unlike BufFileLoadBuffer, we must dump the whole buffer even if it
@@ -514,24 +518,24 @@ BufFileDumpBuffer(BufFile *file)
 		/*
 		 * Advance to next component file if necessary and possible.
 		 */
-		if (file->curOffset >= MAX_PHYSICAL_FILESIZE)
+		if (curOffset >= MAX_PHYSICAL_FILESIZE)
 		{
-			while (file->curFile + 1 >= file->numFiles)
+			while (curFile + 1 >= file->numFiles)
 				extendBufFile(file);
-			file->curFile++;
-			file->curOffset = 0;
+			curFile++;
+			curOffset = 0;
 		}
 
 		/*
 		 * Determine how much we need to write into this file.
 		 */
 		bytestowrite = file->nbytes - wpos;
-		availbytes = MAX_PHYSICAL_FILESIZE - file->curOffset;
+		availbytes = MAX_PHYSICAL_FILESIZE - curOffset;
 
 		if (bytestowrite > availbytes)
 			bytestowrite = availbytes;
 
-		thisfile = file->files[file->curFile];
+		thisfile = file->files[curFile];
 
 		if (track_io_timing)
 			INSTR_TIME_SET_CURRENT(io_start);
@@ -541,7 +545,7 @@ BufFileDumpBuffer(BufFile *file)
 		rc = FileWrite(thisfile,
 					   file->buffer.data + wpos,
 					   bytestowrite,
-					   file->curOffset,
+					   curOffset,
 					   WAIT_EVENT_BUFFILE_WRITE);
 		if (rc <= 0)
 			ereport(ERROR,
@@ -555,7 +559,7 @@ BufFileDumpBuffer(BufFile *file)
 			INSTR_TIME_ACCUM_DIFF(pgBufferUsage.temp_blk_write_time, io_time, io_start);
 		}
 
-		file->curOffset += rc;
+		curOffset += rc;
 		wpos += rc;
 
 		pgBufferUsage.temp_blks_written++;
@@ -568,13 +572,15 @@ BufFileDumpBuffer(BufFile *file)
 	 * logical file position, ie, original value + pos, in case that is less
 	 * (as could happen due to a small backwards seek in a dirty buffer!)
 	 */
-	file->curOffset -= (file->nbytes - file->pos);
-	if (file->curOffset < 0)	/* handle possible segment crossing */
+	curOffset -= (file->nbytes - file->pos);
+	if (curOffset < 0)			/* 세그먼트 경계를 넘을 수 있는 경우 처리 */
 	{
-		file->curFile--;
-		Assert(file->curFile >= 0);
-		file->curOffset += MAX_PHYSICAL_FILESIZE;
+		curFile--;
+		Assert(curFile >= 0);
+		curOffset += MAX_PHYSICAL_FILESIZE;
 	}
+	file->curFile = curFile;
+	file->curOffset = curOffset;
 
 	/*
 	 * Now we can set the buffer empty without changing the logical position
@@ -923,17 +929,99 @@ BufFileAppend(BufFile *target, BufFile *source)
 }
 
 /*
+ * BufFileTruncateTemp
+ *
+ * BufFileCreateTemp()로 만든 파일을 주어진 fileno와 offset까지 뒤로
+ * 잘라내며, 호출자는 이를 도중에 실패한 쓰기를 되돌리는 데 사용한다.
+ * 아무것도 쓰지 않으므로 그 실패의 원인이 이를 막지 않는다; 그 지점
+ * 이전의 더티 데이터는 버퍼에 남는다.  구멍 안에서 자르면 파일은 그
+ * 길이를 유지한다.
+ */
+void
+BufFileTruncateTemp(BufFile *file, int fileno, pgoff_t offset)
+{
+	int64		size = (int64) fileno * MAX_PHYSICAL_FILESIZE + offset;
+	int64		bufstart = (int64) file->curFile * MAX_PHYSICAL_FILESIZE +
+		file->curOffset;
+
+	Assert(file->fileset == NULL && !file->readOnly);
+	Assert(fileno >= 0 && offset >= 0);
+
+	/*
+	 * BufFileSeek()이 그렇듯이, 그 지점을 그 앞 바이트를 담고 있는 세그먼트로
+	 * 나타낸다.  BufFileTell()은 세그먼트를 넘는 오프셋을 줄 수 있다.
+	 */
+	fileno = size > 0 ? (int) ((size - 1) / MAX_PHYSICAL_FILESIZE) : 0;
+	offset = (pgoff_t) (size - (int64) fileno * MAX_PHYSICAL_FILESIZE);
+
+	if (size > bufstart)
+	{
+		/* 버퍼가 그 지점 너머에 담고 있는 것을 버린다 */
+		file->nbytes = Min(file->nbytes, size - bufstart);
+		file->pos = Min(file->pos, file->nbytes);
+		if (file->nbytes == 0)
+			file->dirty = false;
+	}
+	else if (file->dirty && size > BufFileSize(file))
+	{
+		/*
+		 * 버퍼는 자르기가 끝나는 구멍 너머에 있다.  구멍의 마지막 바이트를 쓸
+		 * 데이터로 남겨, 파일이 여전히 그곳에서 끝나게 한다.
+		 */
+		file->curFile = fileno;
+		file->curOffset = offset - 1;
+		file->buffer.data[0] = 0;
+		file->pos = file->nbytes = 1;
+	}
+	else
+	{
+		file->curFile = fileno;
+		file->curOffset = offset;
+		file->pos = file->nbytes = 0;
+		file->dirty = false;
+	}
+
+	/* 그 지점 너머의 구성 파일을 닫으며, 이로써 그 파일들이 삭제된다 */
+	while (file->numFiles - 1 > fileno)
+		FileClose(file->files[--file->numFiles]);
+
+	/* 마지막 것을 자른다 */
+	if (fileno < file->numFiles)
+	{
+		pgoff_t		ondisk = FileSize(file->files[fileno]);
+
+		if (ondisk < 0)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not determine size of temporary file \"%s\": %m",
+							FilePathName(file->files[fileno]))));
+		if (ondisk > offset &&
+			FileTruncate(file->files[fileno], offset,
+						 WAIT_EVENT_BUFFILE_TRUNCATE) < 0)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not truncate file \"%s\": %m",
+							FilePathName(file->files[fileno]))));
+	}
+}
+
+/*
  * Truncate a BufFile created by BufFileCreateFileSet up to the given fileno
  * and the offset.
  */
 void
 BufFileTruncateFileSet(BufFile *file, int fileno, pgoff_t offset)
 {
-	int			numFiles = file->numFiles;
+	int			numFiles;
 	int			newFile = fileno;
-	pgoff_t		newOffset = file->curOffset;
+	pgoff_t		newOffset;
 	char		segment_name[MAXPGPATH];
 	int			i;
+
+	/* 버퍼가 파일들의 끝 너머 데이터를 담고 있을 수 있으므로 먼저 내려쓴다 */
+	BufFileFlush(file);
+	numFiles = file->numFiles;
+	newOffset = file->curOffset;
 
 	/*
 	 * Loop over all the files up to the given fileno and remove the files
