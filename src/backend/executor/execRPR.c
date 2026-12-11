@@ -252,8 +252,8 @@ nfa_state_clone(WindowAggState *winstate, int16 elemIdx,
  *
  * - Count-clear: zero the exited depth slot so the next occupant enters at
  *   zero (asserted on entry by nfa_advance_begin/nfa_route_to_elem).
- * - Arrival increment: landing on an END completes one iteration
- *   (saturating at RPR_COUNT_INF).
+ * - Arrival increment: landing on an END completes one iteration (the count
+ *   stops growing where RPRCountIncrement() says).
  * - isAbsorbable is recomputed against the target and is monotonic.
  *   Reapplying it is idempotent, so clone and in-place callers share this path.
  */
@@ -272,7 +272,10 @@ nfa_state_exit_to(WindowAggState *winstate, RPRNFAState *state, int depth,
 		RPRElemIsAbsorbableBranch(targetElem);
 
 	if (RPRElemIsEnd(targetElem))
-		RPRCountIncrement(state->counts[targetElem->depth]);
+	{
+		RPRCountIncrement(targetElem, state->counts[targetElem->depth]);
+		Assert(RPRElemWithinMax(targetElem, state->counts[targetElem->depth]));
+	}
 
 	return targetElem;
 }
@@ -304,21 +307,31 @@ nfa_states_equal(WindowAggState *winstate, RPRNFAState *s1, RPRNFAState *s2)
 	 * owning element exits (see nfa_advance_var and the inline fast path in
 	 * nfa_match), so it must not participate in equivalence judgment.
 	 *
-	 * XXX the comparison is finer than the future it stands for.  Where max
-	 * is RPR_QUANTITY_INF, RPRElemCanLoop() holds at every count and
-	 * RPRElemCanExit() at every count at or above min, so two states that
-	 * differ only above min behave identically from here on.  Counts saturate
-	 * at RPR_COUNT_INF, which is only the int32 guard, so this memcmp keeps
-	 * such states apart and neither in-context discard folds them back: dedup
-	 * calls them different, and the FIN early termination in nfa_advance()
-	 * never fires while the pattern cannot complete.  A branching unbounded
-	 * pattern that never reaches FIN then holds Theta(n^2) states at peak and
-	 * creates Theta(n^3) of them, each re-tested by the linear scan in
-	 * nfa_append_state_unique(): (A{2,} B)+ C with C never true takes 30 ms
-	 * over 80 rows, 37 s over 320, and does not finish over 640. Clamping the
-	 * increment to min where max is unbounded would fold them into the memcmp
-	 * already here, but every counts[] consumer, nfa_states_covered()
-	 * included, has to be shown that the clamp preserves it.
+	 * The comparison is nearly as fine as the future it stands for because of
+	 * where RPRCountIncrement() stops counting.  An unbounded quantifier's
+	 * count stops at Max(min, 1): RPRElemCanLoop() holds for every count and
+	 * RPRElemCanExit() for every count >= min, so two states that differ only
+	 * above min behave identically from here on, and the clamp makes them
+	 * compare equal.  The one exception is the floor of 1, which keeps count
+	 * 0 apart from count 1 for a min-0 quantifier so that isAbsorbable stays
+	 * a function of the counts (asserted below).  Every reader of counts[]
+	 * that decides something is unaffected by the clamp:
+	 * RPRElemCanLoop/CanExit (constant above min, and the clamp never lowers
+	 * a count below min), the cycle guard in nfa_advance_state() (CanExit,
+	 * and below min counts still advance one by one), nfa_match()'s inline
+	 * exit chain (needs count >= max, which an unbounded element never
+	 * satisfies; the ABSORBABLE_BRANCH test keeps it to bounded elements
+	 * anyway), the count-clear asserts (read 0 only), the RPRElemWithinMax()
+	 * asserts (always true for an unbounded element), and
+	 * nfa_states_covered() (it compares counts[depth] alone, with >=, which
+	 * the monotone clamp preserves; the only pairs it newly reports as
+	 * covered differ above min at that depth, where the quantifier's own
+	 * behaviour is the same, and whatever else covering needs is what the
+	 * absorbability analysis establishes, independent of the value).  Without
+	 * the clamp a diverging unbounded pattern that never reaches FIN, (A{2,}
+	 * B)+ C with C never true for instance, keeps O(n^2) states that differ
+	 * only above min, each rechecked by the linear scan of
+	 * nfa_append_state_unique().
 	 */
 	elem = &pattern->elements[s1->elemIdx];
 	compareDepth = elem->depth + 1;
@@ -725,8 +738,8 @@ nfa_try_absorb_context(WindowAggState *winstate, RPRNFAContext *ctx)
  * Absorb redundant contexts to reduce memory usage and computation.
  *
  * For patterns like A+, newer contexts starting later will produce subset
- * matches of older contexts with higher counts. By absorbing these redundant
- * contexts early, we avoid duplicate work.
+ * matches of older contexts whose counts are at least as high. By absorbing
+ * these redundant contexts early, we avoid duplicate work.
  *
  * Iterates from tail (newest) toward head (oldest) via prev chain.
  * Only in-progress contexts (states != NULL) are candidates for absorption;
@@ -856,17 +869,17 @@ nfa_eval_var_match(WindowAggState *winstate, RPRPatternElement *elem,
  * Only updates counts and removes dead states. Minimal transitions.
  *
  * For VAR elements:
- *   - matched: count++ (saturating at RPR_COUNT_INF), keep state
+ *   - matched: count++ (stopping where RPRCountIncrement() says), keep state
  *   - not matched: remove state (exit alternatives already exist from
  *     previous advance when count >= min was satisfied)
  *
  * For VARs that reached max count followed by END:
  *   - Advance through the END-element chain to the absorption
  *     comparison point
- *   - Only deterministic exits are handled.  A count saturates at
- *     RPR_COUNT_INF, so count >= max does not by itself exclude an unbounded
- *     VAR; what excludes it is the absorbable-region test, which no unbounded
- *     VAR inside a still-looping group passes.
+ *   - Only the deterministic exit is handled.  An unbounded VAR's count
+ *     stops below RPR_QUANTITY_INF, so count >= max alone already excludes
+ *     it; the absorbable-region test excludes it as well, since an unbounded
+ *     VAR inside a group that still loops does not pass.
  *   - Chains through END elements while count >= max (must-exit path)
  *
  * Non-VAR elements (only an END parked by the chain above) are kept as-is for
@@ -919,10 +932,10 @@ nfa_match(WindowAggState *winstate, RPRNFAContext *ctx, RPRVarMatch *varMatched,
 		count = state->counts[depth];
 
 		/*
-		 * Increment count, saturating at RPR_COUNT_INF to avoid int32
-		 * overflow; a saturated count then compares as "unbounded".
+		 * Count the match.  An unbounded VAR's count stops at Max(min, 1),
+		 * past which the value no longer matters; see nfa_states_equal().
 		 */
-		RPRCountIncrement(count);
+		RPRCountIncrement(elem, count);
 
 		/* Max constraint should not be exceeded */
 		Assert(RPRElemWithinMax(elem, count));
@@ -956,7 +969,7 @@ nfa_match(WindowAggState *winstate, RPRNFAContext *ctx, RPRVarMatch *varMatched,
 			int32		endCount = state->counts[endDepth];
 
 			/* Increment group count */
-			RPRCountIncrement(endCount);
+			RPRCountIncrement(endElem, endCount);
 			Assert(RPRElemWithinMax(endElem, endCount));
 
 			state->elemIdx = elem->next;
@@ -996,7 +1009,7 @@ nfa_match(WindowAggState *winstate, RPRNFAContext *ctx, RPRVarMatch *varMatched,
 				state->counts[endDepth] = 0;
 
 				/* Increment outer group count */
-				RPRCountIncrement(outerCount);
+				RPRCountIncrement(outerEnd, outerCount);
 				Assert(RPRElemWithinMax(outerEnd, outerCount));
 
 				state->elemIdx = endElem->next;

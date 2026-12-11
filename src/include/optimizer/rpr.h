@@ -28,14 +28,6 @@
  */
 #define RPR_VARID_MAX		0xEF	/* pattern variables are 0 to 0xEF */
 
-/*
- * RPR_COUNT_INF is the value a runtime repetition count saturates at to avoid
- * int32 overflow (see RPRCountIncrement() below).  It is defined as
- * RPR_QUANTITY_INF (from nodes/parsenodes.h, included above) so that a
- * saturated count compares as "unbounded", just like an unbounded
- * quantifier's max.
- */
-#define RPR_COUNT_INF		RPR_QUANTITY_INF
 #define RPR_ELEMIDX_MAX		PG_INT16_MAX	/* max pattern elements */
 #define RPR_ELEMIDX_INVALID	((RPRElemIdx) -1)	/* invalid index */
 #define RPR_DEPTH_MAX		PG_UINT8_MAX	/* 255 levels fit RPRDepth; depth
@@ -80,7 +72,11 @@
 #define RPRElemIsFin(e)			((e)->varId == RPR_VARID_FIN)
 #define RPRElemCanSkip(e)		((e)->min == 0)
 #define RPRElemIsUnbounded(e)	((e)->max == RPR_QUANTITY_INF)
-/* Quantifier tests; a saturated count compares as unbounded */
+/*
+ * Quantifier tests.  An unbounded quantifier's count stops at Max(min, 1)
+ * (see RPRCountIncrement() below), but at or above min neither test depends
+ * on the value.
+ */
 #define RPRElemCanLoop(e, count)	\
 	(RPRElemIsUnbounded(e) || (count) < (e)->max)
 #define RPRElemCanExit(e, count)	((count) >= (e)->min)
@@ -88,9 +84,27 @@
 #define RPRElemWithinMax(e, count)	\
 	(RPRElemIsUnbounded(e) || (count) <= (e)->max)
 
-/* Count one more iteration, saturating so that int32 cannot overflow */
-#define RPRCountIncrement(count)	\
-	do { if ((count) < RPR_COUNT_INF) (count)++; } while (0)
+/*
+ * Count one more iteration of e.
+ *
+ * A bounded quantifier's count never passes max, since the element has to
+ * exit there (callers assert RPRElemWithinMax), so it cannot overflow.  An
+ * unbounded quantifier's count stops at Max(min, 1).  Above min neither
+ * RPRElemCanLoop() nor RPRElemCanExit() depends on the value, so two states
+ * that differ only there have the same future; stopping the count there
+ * makes nfa_states_equal() merge them and nfa_states_covered() compare them
+ * as equal (see the commentary at nfa_states_equal()).  The floor of 1
+ * keeps a min-0 group's "entered, nothing completed yet" apart from
+ * "completed an iteration": the isAbsorbable derivation relies on the END
+ * counts alone to tell those apart.  A VAR gets the same floor for
+ * uniformity, so a VAR that has matched is never confused with a fresh
+ * arrival.
+ */
+#define RPRCountIncrement(e, count)	\
+	do { \
+		if (!RPRElemIsUnbounded(e) || (count) < Max((e)->min, 1)) \
+			(count)++; \
+	} while (0)
 
 extern RPRPattern *buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 								   RPSkipTo rpSkipTo, int frameOptions,
