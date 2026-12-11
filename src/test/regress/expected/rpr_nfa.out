@@ -5636,6 +5636,44 @@ WINDOW w AS (
   6 | {_}   |             |          
 (6 rows)
 
+-- Loop-backs to A from inside (A B)* and through C differ only in isAbsorbable;
+-- the count floor of 1 keeps their counts apart (checked by the Assert in
+-- nfa_states_equal()).  No E, so nothing matches.
+WITH test_count_floor AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A','B','C']),
+        (2, ARRAY['A','B','C']),
+        (3, ARRAY['A','B','C']),
+        (4, ARRAY['A','B','C']),
+        (5, ARRAY['A','B','C']),
+        (6, ARRAY['A','B','C'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_count_floor
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (((A B)* C)* E)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        E AS 'E' = ANY(flags)
+);
+ id |  flags  | match_start | match_end 
+----+---------+-------------+-----------
+  1 | {A,B,C} |             |          
+  2 | {A,B,C} |             |          
+  3 | {A,B,C} |             |          
+  4 | {A,B,C} |             |          
+  5 | {A,B,C} |             |          
+  6 | {A,B,C} |             |          
+(6 rows)
+
 -- Absorption skipped when no absorbable state remains
 -- Pattern (A B)+ C D with SKIP PAST LAST ROW
 -- After reaching C (non-absorbable), no absorbable state remains.

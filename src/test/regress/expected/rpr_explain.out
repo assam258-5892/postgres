@@ -967,9 +967,9 @@ WINDOW w AS (
          Storage: Memory  Maximum Storage: NkB
 (10 rows)
 
--- Overlapping DEFINEs let two branches reach the same state, so this is the
--- only case here with a nonzero merged count; the alt_merge names above mean
--- the optimizer's merge of consecutive ALTs, not this counter.
+-- Overlapping DEFINEs let two branches reach the same state, so this case has
+-- a nonzero merged count; the alt_merge names above mean the optimizer's merge
+-- of consecutive ALTs, not this counter.
 CREATE VIEW rpr_ev_state_dedup AS
 SELECT count(*) OVER w
 FROM generate_series(1, 40) AS s(v)
@@ -1008,6 +1008,52 @@ WINDOW w AS (
    ->  Function Scan on generate_series s (actual rows=40.00 loops=1)
          Storage: Memory  Maximum Storage: NkB
 (10 rows)
+
+-- Unbounded counts stop at Max(min, 1): the states of (A{2,} B)+ merge, so
+-- the NFA state count stays small over 80 rows (C never matches)
+CREATE VIEW rpr_ev_state_count_clamp AS
+SELECT count(*) OVER w
+FROM generate_series(1, 80) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A{2,} B)+ C)
+    DEFINE A AS v > 0, B AS v > 0, C AS v < 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_state_count_clamp'), E'\n')) AS line WHERE line ~ 'PATTERN';
+           line           
+--------------------------
+   PATTERN ((a{2,} b)+ c)
+(1 row)
+
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 80) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A{2,} B)+ C)
+    DEFINE A AS v > 0, B AS v > 0, C AS v < 0
+);');
+                              rpr_explain_filter                              
+------------------------------------------------------------------------------
+ WindowAgg (actual rows=80.00 loops=1)
+   Window: w AS (ORDER BY v ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+   Pattern: (a{2,}# b)+ c
+   Storage: Memory  Maximum Storage: NkB
+   NFA States: 10 peak, 464 total, 300 merged
+   NFA Contexts: 2 peak, 81 total, 0 pruned
+   NFA: 0 matched, 1 mismatched (len 80/80/80.0)
+   NFA: 79 absorbed (len 1/1/1.0), 0 skipped
+   ->  Sort (actual rows=80.00 loops=1)
+         Sort Key: v
+         Sort Method: quicksort  Memory: NkB
+         ->  Function Scan on generate_series s (actual rows=80.00 loops=1)
+               Storage: Memory  Maximum Storage: NkB
+(13 rows)
 
 -- ============================================================
 -- Context Statistics Tests (peak, total, pruned + absorbed/skipped)
