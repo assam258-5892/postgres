@@ -1577,6 +1577,57 @@ WINDOW w AS (
     DEFINE A AS v > 0, B AS v > 0, C AS v > 0, E AS v < 0, F AS v < 0
 );');
 
+-- Over three states per context: duplicates and merges go through the state
+-- set, which grows past its first size
+CREATE VIEW rpr_ev_ctx_merge_state_set AS
+SELECT count(*) OVER w
+FROM generate_series(1, 80) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){40,} C)
+    DEFINE A AS v % 2 = 1, B AS v % 2 = 0, C AS v % 80 = 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_merge_state_set'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 80) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){40,} C)
+    DEFINE A AS v % 2 = 1, B AS v % 2 = 0, C AS v % 80 = 0
+);');
+
+-- A later partition needs a larger state set than an earlier one
+CREATE VIEW rpr_ev_ctx_merge_state_set_part AS
+SELECT p, count(*) OVER w
+FROM (VALUES (1, 6), (2, 20)) AS t(p, n), generate_series(1, n) AS s(v)
+WINDOW w AS (
+    PARTITION BY p
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){20,} C)
+    DEFINE A AS v % 2 = 1, B AS v % 2 = 0, C AS v % 20 = 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_merge_state_set_part'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT p, count(*) OVER w
+FROM (VALUES (1, 6), (2, 20)) AS t(p, n), generate_series(1, n) AS s(v)
+WINDOW w AS (
+    PARTITION BY p
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){20,} C)
+    DEFINE A AS v % 2 = 1, B AS v % 2 = 0, C AS v % 20 = 0
+);');
+
 -- ============================================================
 -- Match Length Statistics Tests
 -- ============================================================

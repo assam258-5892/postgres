@@ -2335,6 +2335,28 @@ FROM (
   1100 |   1 | 1100
 (1 row)
 
+-- Two states with equal hashes in the state set are not duplicates
+SELECT v, c FROM (
+    SELECT v, count(*) OVER w AS c
+    FROM generate_series(1, 1789) AS s(v)
+    WINDOW w AS (
+        ORDER BY v
+        ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (S (A{1,5000} B){45,5000} C)
+        DEFINE
+            S AS v = 1,
+            A AS NOT (v % 2 = 1 AND v BETWEEN 13 AND 87) AND v < 1788,
+            B AS (v % 2 = 1 AND v <= 87) OR v IN (1291, 1788),
+            C AS v = 1789
+    )
+) sub
+WHERE c > 0;
+ v |  c   
+---+------
+ 1 | 1789
+(1 row)
+
 -- ============================================================
 -- Statistics and Diagnostics
 -- ============================================================

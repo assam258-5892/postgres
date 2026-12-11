@@ -1201,9 +1201,8 @@ neither RPRElemCanLoop() nor RPRElemCanExit() depends on the value, so two
 states that differ only there have the same future; stopping the count
 there makes nfa_states_equal() merge them and the count-dominance test of
 IX-3 read them as equal.  Without the clamp a diverging unbounded pattern
-that never reaches FIN keeps O(n^2) states that differ only above min
-and rechecks each of them in the linear scan of nfa_append_state_unique()
--- (A{2,} B)+ C with C never true is such a pattern.  The floor of 1 keeps a
+that never reaches FIN keeps O(n^2) states that differ only above min --
+(A{2,} B)+ C with C never true is such a pattern.  The floor of 1 keeps a
 min-0 group's "entered, nothing completed yet" (count 0) apart from
 "completed an iteration" (count 1): the isAbsorbable derivation relies on
 the counts alone to tell those apart.  Every other reader of counts[] that
@@ -1259,6 +1258,12 @@ VI-3. RPR Fields of WindowAggState
   nfaVisitedMinWord             Lowest bitmapword index touched since reset
   nfaVisitedMaxWord             Highest bitmapword index touched since reset
   nfaStateSize                  Precomputed size of RPRNFAState
+  nfaHashSlots                  State set: open-addressing slots (X-5)
+  nfaHashNSlots                 Slots in use, a power of 2; 0 while a step
+                                searches its list
+  nfaHashAllocated              Slots allocated
+  nfaHashNEntries               States in the set
+  nfaStepTail                   List tail while a step uses the set
   defineMatchStartDependent     DEFINE vars needing per-context evaluation
                                 (match_start_dependent)
   nfaLastProcessedRow           Last row processed by NFA (-1 = none)
@@ -2146,10 +2151,8 @@ It traverses from head (oldest) to tail (newest).
       if ctx has no states:
           continue
       for state in ctx.states:
-          for older = ctx.prev to head:
-              if older holds a state equal to state:
-                  free(state)  -- cross-merged
-                  break
+          if an older context holds a state equal to state:
+              free(state)  -- cross-merged
       if ctx has no states and no recorded match:
           free(ctx)  -- merged
 
@@ -2158,18 +2161,17 @@ contexts survives only in the oldest of them.  A context that lost its
 last state in its step is not touched and is never counted as merged; it
 leaves as a failed, matched or skipped context (XIII-9).
 
-The search is linear: a state is compared with every state of every older
-context until an equal one is found, as nfa_append_state_unique() does
-within one context, so a row costs a number of comparisons quadratic in
-the number of live states.  Where the merge applies, the contexts it keeps
-are bounded by the pattern, not by the partition: by about the largest
-min of an unbounded quantifier, so S A{k,} B keeps about k contexts.
-Where counts never become equal the search finds nothing and is pure
-cost: a bounded quantifier's count is not stopped below max, so A{2,200} E
-over rows that match A and never E keeps about 200 contexts whose counts
-all differ, and drops no state.  Either way a large k makes the merge
-slower than no merge at all (A{2,2000} E, S A{1000,} B); a hash table on
-the state key would remove the quadratic factor.
+With more than RPR_HASH_LINEAR_MAX (3) live states, the pass puts the
+states it keeps into the state set (X-5), the oldest context's first;
+since a context holds no two equal states, a state the set already holds
+belongs to an older context.  A row then costs one lookup per live state.
+With at most 3 the pass searches the older contexts linearly.  Where
+the merge applies, the contexts it keeps are bounded by the pattern, not
+by the partition: by about the largest min of an unbounded quantifier, so
+S A{k,} B keeps about k contexts.  Where counts never become equal the
+pass finds nothing and is pure cost: a bounded quantifier's count is not
+stopped below max, so A{2,200} E over rows that match A and never E keeps
+about 200 contexts whose counts all differ, and drops no state.
 
 IX-11. Merge and Absorption
 
@@ -2425,6 +2427,18 @@ existing states of the context, after consuming the row;
 if an identical state already exists, it is not added.
 
 Comparison criteria: elemIdx + counts[0..elem->depth] (see VI-1)
+
+The step searches its list while it holds at most RPR_HASH_LINEAR_MAX (3)
+states, so the common case of a state that loops or moves on stays
+linear.  The state that finds that many there builds the state set
+(nfaHashSlots) from the list and joins it; later states are looked up
+there.  The set is open-addressing, keyed by nfa_state_hash() of the same
+fields (murmurhash32 combined with hash_combine).  It starts at 16 slots
+and is rebuilt at twice the size when half full.  It only
+answers whether an equal state is present: the list keeps the order, so
+the state stored first wins.  The step empties the set when it
+starts, and the merge pass (IX-10) fills it again for its own use; only
+the slots in use are cleared.
 
 This deduplication is the core mechanism that suppresses NFA state
 explosion.
@@ -3072,6 +3086,10 @@ XIV-4. Memory Pool Management
   counts[] array), but maxDepth is fixed within a single query, so all
   states have the same size.
 
+  The state set (X-5) is allocated in the same partition context when a
+  step or a merge pass first needs it, and reused while it is large
+  enough.
+
 XIV-5. Execution Optimization Summary
 
   The following optimizations make the NFA simulation practical.
@@ -3269,6 +3287,7 @@ Appendix A. Data Structure Relationship Diagram
     |        (touched-word range for fast reset)
     |--- nfaLastProcessedRow: int64 (-1 = none)
     |--- nfaStateSize: Size (pre-calculated RPRNFAState allocation size)
+    |--- nfaHashSlots: RPRNFAHashSlot[] (state set: state, hash)
     |--- nfaContext <-> nfaContextTail (doubly-linked list)
     |   +--- RPRNFAContext
     |       |--- states: RPRNFAState* (linked list)

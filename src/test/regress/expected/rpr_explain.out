@@ -2658,6 +2658,101 @@ WINDOW w AS (
                Storage: Memory  Maximum Storage: NkB
 (13 rows)
 
+-- Over three states per context: duplicates and merges go through the state
+-- set, which grows past its first size
+CREATE VIEW rpr_ev_ctx_merge_state_set AS
+SELECT count(*) OVER w
+FROM generate_series(1, 80) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){40,} C)
+    DEFINE A AS v % 2 = 1, B AS v % 2 = 0, C AS v % 80 = 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_merge_state_set'), E'\n')) AS line WHERE line ~ 'PATTERN';
+            line            
+----------------------------
+   PATTERN ((a? b?){40,} c)
+(1 row)
+
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 80) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){40,} C)
+    DEFINE A AS v % 2 = 1, B AS v % 2 = 0, C AS v % 80 = 0
+);');
+                              rpr_explain_filter                              
+------------------------------------------------------------------------------
+ WindowAgg (actual rows=80.00 loops=1)
+   Window: w AS (ORDER BY v ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+   Pattern: (a? b?){40,} c
+   Storage: Memory  Maximum Storage: NkB
+   NFA States: 941 peak, 196696 total, 21479 merged, 42720 cross-merged
+   NFA Contexts: 41 peak, 81 total, 0 pruned, 40 merged
+   NFA: 1 matched (len 80/80/80.0), 0 mismatched
+   NFA: 0 absorbed, 39 skipped (len 2/78/40.0)
+   ->  Sort (actual rows=80.00 loops=1)
+         Sort Key: v
+         Sort Method: quicksort  Memory: NkB
+         ->  Function Scan on generate_series s (actual rows=80.00 loops=1)
+               Storage: Memory  Maximum Storage: NkB
+(13 rows)
+
+-- A later partition needs a larger state set than an earlier one
+CREATE VIEW rpr_ev_ctx_merge_state_set_part AS
+SELECT p, count(*) OVER w
+FROM (VALUES (1, 6), (2, 20)) AS t(p, n), generate_series(1, n) AS s(v)
+WINDOW w AS (
+    PARTITION BY p
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){20,} C)
+    DEFINE A AS v % 2 = 1, B AS v % 2 = 0, C AS v % 20 = 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_merge_state_set_part'), E'\n')) AS line WHERE line ~ 'PATTERN';
+            line            
+----------------------------
+   PATTERN ((a? b?){20,} c)
+(1 row)
+
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT p, count(*) OVER w
+FROM (VALUES (1, 6), (2, 20)) AS t(p, n), generate_series(1, n) AS s(v)
+WINDOW w AS (
+    PARTITION BY p
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){20,} C)
+    DEFINE A AS v % 2 = 1, B AS v % 2 = 0, C AS v % 20 = 0
+);');
+                                               rpr_explain_filter                                               
+----------------------------------------------------------------------------------------------------------------
+ WindowAgg (actual rows=26.00 loops=1)
+   Window: w AS (PARTITION BY "*VALUES*".column1 ORDER BY s.v ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+   Pattern: (a? b?){20,} c
+   Storage: Memory  Maximum Storage: NkB
+   NFA States: 206 peak, 16513 total, 3233 merged, 1852 cross-merged
+   NFA Contexts: 11 peak, 28 total, 0 pruned, 13 merged
+   NFA: 1 matched (len 20/20/20.0), 3 mismatched (len 2/6/4.0)
+   NFA: 0 absorbed, 9 skipped (len 2/18/10.0)
+   ->  Sort (actual rows=26.00 loops=1)
+         Sort Key: "*VALUES*".column1, s.v
+         Sort Method: quicksort  Memory: NkB
+         ->  Nested Loop (actual rows=26.00 loops=1)
+               ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
+               ->  Function Scan on generate_series s (actual rows=13.00 loops=2)
+                     Storage: Memory  Maximum Storage: NkB
+(15 rows)
+
 -- ============================================================
 -- Match Length Statistics Tests
 -- ============================================================

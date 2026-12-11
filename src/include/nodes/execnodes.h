@@ -2589,6 +2589,17 @@ typedef struct RPRNFAState
 } RPRNFAState;
 
 /*
+ * RPRNFAHashSlot - slot of the open-addressing set of NFA states
+ *
+ * A slot with a NULL state is empty.
+ */
+typedef struct RPRNFAHashSlot
+{
+	RPRNFAState *state;			/* the state */
+	uint32		hash;			/* its hash, see nfa_state_hash() */
+} RPRNFAHashSlot;
+
+/*
  * RPRNFAContext - context for NFA pattern matching execution
  *
  * Two-flag absorption design:
@@ -2730,6 +2741,15 @@ typedef struct WindowAggState
 	RPRNFAContext *nfaContextFree;	/* recycled NFA context nodes */
 	RPRNFAState *nfaStateFree;	/* recycled NFA state nodes */
 	Size		nfaStateSize;	/* pre-calculated RPRNFAState size */
+	RPRNFAHashSlot *nfaHashSlots;	/* scratch set of states: those the
+									 * running step has stored, or those a
+									 * merge pass has kept */
+	uint32		nfaHashNSlots;	/* slots in use (power of 2); 0 while a step
+								 * searches its list */
+	uint32		nfaHashAllocated;	/* slots allocated */
+	uint32		nfaHashNEntries;	/* states in the set */
+	RPRNFAState *nfaStepTail;	/* tail of ctx->states while a step uses the
+								 * set */
 	RPRVarMatch *nfaVarMatched; /* per-row tri-state cache: varMatched[varId]
 								 * for varId < list_length(defineClauseExprs),
 								 * evaluated lazily */

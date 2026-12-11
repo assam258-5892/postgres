@@ -2520,6 +2520,7 @@ RPRDepth
 RPRElemFlags
 RPRElemIdx
 RPRNFAContext
+RPRNFAHashSlot
 RPRNFAState
 RPRNavExpr
 RPRNavKind

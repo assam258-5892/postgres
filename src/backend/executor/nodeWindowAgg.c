@@ -1616,6 +1616,9 @@ release_partition(WindowAggState *winstate)
 	winstate->nfaContextTail = NULL;
 	winstate->nfaContextFree = NULL;
 	winstate->nfaStateFree = NULL;
+	winstate->nfaHashSlots = NULL;	/* freed with partcontext */
+	winstate->nfaHashNSlots = 0;
+	winstate->nfaHashAllocated = 0;
 	winstate->nfaLastProcessedRow = -1;
 	winstate->nfaStatesActive = 0;
 	winstate->nfaContextsActive = 0;
@@ -3123,6 +3126,13 @@ ExecInitWindowAgg(WindowAgg *node, EState *estate, int eflags)
 		winstate->nfaStateFree = NULL;
 		winstate->nfaStateSize = offsetof(RPRNFAState, counts) +
 			sizeof(int32) * node->rpPattern->maxDepth;
+
+		/* The state set is allocated when first needed */
+		winstate->nfaHashSlots = NULL;
+		winstate->nfaHashNSlots = 0;
+		winstate->nfaHashAllocated = 0;
+		winstate->nfaHashNEntries = 0;
+		winstate->nfaStepTail = NULL;
 
 		/*
 		 * Allocate the per-row varMatched cache.  varNames are built in

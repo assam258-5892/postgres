@@ -22,11 +22,13 @@
  */
 #include "postgres.h"
 
+#include "common/hashfn.h"
 #include "common/int.h"
 #include "executor/execRPR.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "optimizer/rpr.h"
+#include "port/pg_bitutils.h"
 #include "utils/memutils.h"
 
 /*
@@ -94,6 +96,14 @@ nfa_mark_group_entered(WindowAggState *winstate, RPRPatternElement *begin)
 	if (RPRElemCanEmptyLoop(end))
 		nfa_mark_visited(winstate, begin->jump);
 }
+
+/*
+ * A step searches up to RPR_HASH_LINEAR_MAX stored states linearly, and so
+ * does a merge pass over that many live states; beyond that they use the
+ * state set (nfaHashSlots).
+ */
+#define RPR_HASH_LINEAR_MAX		3
+#define RPR_HASH_MAX_SLOTS		((uint32) 1 << 30)
 
 /* Forward declarations */
 static RPRNFAState *nfa_state_make(WindowAggState *winstate);
@@ -372,8 +382,7 @@ nfa_states_equal(WindowAggState *winstate, RPRNFAState *s1, RPRNFAState *s2)
 	 * absorbability analysis establishes, independent of the value).  Without
 	 * the clamp a diverging unbounded pattern that never reaches FIN, (A{2,}
 	 * B)+ C with C never true for instance, keeps O(n^2) states that differ
-	 * only above min, each rechecked by the linear scan of
-	 * nfa_append_state_unique().
+	 * only above min.
 	 */
 	elem = &pattern->elements[s1->elemIdx];
 	compareDepth = elem->depth + 1;
@@ -385,6 +394,108 @@ nfa_states_equal(WindowAggState *winstate, RPRNFAState *s1, RPRNFAState *s2)
 	Assert(s1->isAbsorbable == s2->isAbsorbable);
 
 	return true;
+}
+
+/*
+ * nfa_state_hash
+ *
+ * Hash what nfa_states_equal() compares: elemIdx and the counts through the
+ * element's depth.
+ */
+static inline uint32
+nfa_state_hash(RPRPattern *pattern, RPRNFAState *state)
+{
+	int			depth = pattern->elements[state->elemIdx].depth;
+	uint32		h = murmurhash32((uint32) state->elemIdx);
+
+	for (int d = 0; d <= depth; d++)
+		h = hash_combine(h, murmurhash32((uint32) state->counts[d]));
+
+	return h;
+}
+
+/*
+ * nfa_hash_start
+ *
+ * Empty the state set and give it room for nstates states at a load factor
+ * of at most 1/2.  Only the slots in use are cleared, so a small set stays
+ * in few cache lines.  More than RPR_HASH_MAX_SLOTS / 2 states is an error.
+ */
+static void
+nfa_hash_start(WindowAggState *winstate, int64 nstates)
+{
+	uint32		nslots;
+
+	if (nstates > RPR_HASH_MAX_SLOTS / 2)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("too many row pattern matching states")));
+	nslots = pg_nextpower2_32((uint32) nstates * 2);
+
+	if (nslots > winstate->nfaHashAllocated)
+	{
+		if (winstate->nfaHashSlots != NULL)
+			pfree(winstate->nfaHashSlots);
+		winstate->nfaHashSlots =
+			MemoryContextAllocExtended(winstate->partcontext,
+									   sizeof(RPRNFAHashSlot) * nslots,
+									   MCXT_ALLOC_HUGE);
+		winstate->nfaHashAllocated = nslots;
+	}
+
+	memset(winstate->nfaHashSlots, 0, sizeof(RPRNFAHashSlot) * nslots);
+	winstate->nfaHashNSlots = nslots;
+	winstate->nfaHashNEntries = 0;
+}
+
+/*
+ * nfa_hash_add
+ *
+ * Add state to the set unless an equal state is there; return whether it
+ * was added.  The caller keeps the set at most half full.
+ */
+static inline bool
+nfa_hash_add(WindowAggState *winstate, RPRNFAState *state)
+{
+	uint32		hash = nfa_state_hash(winstate->rpPattern, state);
+	uint32		mask = winstate->nfaHashNSlots - 1;
+	RPRNFAHashSlot *slot;
+
+	Assert(winstate->nfaHashNEntries < winstate->nfaHashNSlots);
+
+	for (uint32 i = hash & mask;; i = (i + 1) & mask)
+	{
+		slot = &winstate->nfaHashSlots[i];
+		if (slot->state == NULL)
+			break;
+		if (slot->hash == hash &&
+			nfa_states_equal(winstate, slot->state, state))
+			return false;
+	}
+
+	slot->state = state;
+	slot->hash = hash;
+	winstate->nfaHashNEntries++;
+
+	return true;
+}
+
+/*
+ * nfa_hash_fill
+ *
+ * Rebuild the set from a list of distinct states, with room for nstates.
+ */
+static void
+nfa_hash_fill(WindowAggState *winstate, RPRNFAState *list, int64 nstates)
+{
+	nfa_hash_start(winstate, nstates);
+	for (; list != NULL; list = list->next)
+	{
+		bool		added PG_USED_FOR_ASSERTS_ONLY;
+
+		added = nfa_hash_add(winstate, list);
+		Assert(added);
+	}
 }
 
 /*
@@ -403,6 +514,7 @@ nfa_append_state_unique(WindowAggState *winstate, RPRNFAContext *ctx,
 {
 	RPRNFAState *s;
 	RPRNFAState *tail = NULL;
+	int			nstates = 0;
 
 	/*
 	 * The first-path walk of nfa_fast_finish() stops at the first VAR, before
@@ -436,22 +548,65 @@ nfa_append_state_unique(WindowAggState *winstate, RPRNFAContext *ctx,
 	/* Compare after consuming: the END chain may move the state */
 	nfa_consume_var(winstate, state);
 
-	/* Check for duplicate and find tail */
-	for (s = ctx->states; s != NULL; s = s->next)
+	/*
+	 * Check for a duplicate and find the tail.  A duplicate has better
+	 * lexical order, so the new state is discarded.  A short list is searched
+	 * as it is; once it holds RPR_HASH_LINEAR_MAX states the step keeps them
+	 * in the state set too.
+	 */
+	if (winstate->nfaHashNSlots == 0)
 	{
-		CHECK_FOR_INTERRUPTS();
-
-		if (nfa_states_equal(winstate, s, state))
+		for (s = ctx->states; s != NULL; s = s->next)
 		{
-			/*
-			 * Duplicate found - existing has better lexical order, discard
-			 * new
-			 */
+			if (nfa_states_equal(winstate, s, state))
+			{
+				nfa_state_free(winstate, state);
+				winstate->nfaStatesMerged++;
+				return;
+			}
+			tail = s;
+			nstates++;
+		}
+
+		if (nstates >= RPR_HASH_LINEAR_MAX)
+		{
+			nfa_hash_fill(winstate, ctx->states, (int64) nstates * 2);
+			(void) nfa_hash_add(winstate, state);
+			winstate->nfaStepTail = state;
+		}
+	}
+	else
+	{
+		/* Keep the set at most half full */
+		if (winstate->nfaHashNEntries * 2 >= winstate->nfaHashNSlots)
+			nfa_hash_fill(winstate, ctx->states,
+						  (int64) winstate->nfaHashNEntries * 2);
+
+		if (!nfa_hash_add(winstate, state))
+		{
+#ifdef USE_ASSERT_CHECKING
+			/* The equal state is on the list */
+			for (s = ctx->states; s != NULL; s = s->next)
+				if (nfa_states_equal(winstate, s, state))
+					break;
+			Assert(s != NULL);
+#endif
 			nfa_state_free(winstate, state);
 			winstate->nfaStatesMerged++;
 			return;
 		}
-		tail = s;
+
+#ifdef USE_ASSERT_CHECKING
+		/* The set holds the states of the list, which ends at the tail */
+		for (s = ctx->states; s != NULL; s = s->next)
+		{
+			Assert(!nfa_states_equal(winstate, s, state));
+			Assert(s->next != NULL || s == winstate->nfaStepTail);
+		}
+#endif
+
+		tail = winstate->nfaStepTail;
+		winstate->nfaStepTail = state;
 	}
 
 	/* No duplicate, add at end */
@@ -871,6 +1026,7 @@ nfa_merge_contexts(WindowAggState *winstate)
 {
 	RPRNFAContext *ctx;
 	RPRNFAContext *next;
+	bool		useHash;
 
 	if (!winstate->rpPattern->isMergeable)
 		return;
@@ -887,6 +1043,19 @@ nfa_merge_contexts(WindowAggState *winstate)
 	if (next == NULL)
 		return;
 
+	/*
+	 * With more than RPR_HASH_LINEAR_MAX live states, put the states kept
+	 * into the state set, oldest context first.  A context holds no two equal
+	 * states, so a state found in the set belongs to an older context.
+	 */
+	useHash = (winstate->nfaStatesActive > RPR_HASH_LINEAR_MAX);
+	if (useHash)
+	{
+		nfa_hash_start(winstate, winstate->nfaStatesActive);
+		for (RPRNFAState *s = ctx->states; s != NULL; s = s->next)
+			(void) nfa_hash_add(winstate, s);
+	}
+
 	/* The first context holding states has nothing older to compare with */
 	for (ctx = ctx->next; ctx != NULL; ctx = next)
 	{
@@ -901,9 +1070,20 @@ nfa_merge_contexts(WindowAggState *winstate)
 
 		for (state = ctx->states; state != NULL; state = nextState)
 		{
+			bool		held;
+
 			nextState = state->next;
 
-			if (!nfa_state_held_by_older(winstate, ctx, state))
+			if (useHash)
+			{
+				CHECK_FOR_INTERRUPTS();
+				held = !nfa_hash_add(winstate, state);
+				Assert(held == nfa_state_held_by_older(winstate, ctx, state));
+			}
+			else
+				held = nfa_state_held_by_older(winstate, ctx, state);
+
+			if (!held)
 			{
 				prevPtr = &state->next;
 				continue;
@@ -1809,6 +1989,7 @@ nfa_step(WindowAggState *winstate, RPRNFAContext *ctx,
 	RPRNFAState *state;
 
 	ctx->states = NULL;			/* Will rebuild */
+	winstate->nfaHashNSlots = 0;	/* search linearly while states are few */
 	ctx->matchUpdated = false;
 
 	/* Process each state in lexical order (DFS order from previous step) */
