@@ -94,6 +94,7 @@ static void computeAbsorbabilityRecursive(RPRPattern *pattern,
 										  RPRPatternElement *elem,
 										  bool *hasAbsorbable);
 static void computeAbsorbability(RPRPattern *pattern);
+static void computeExitMayFin(RPRPattern *pattern);
 
 /*
  * rprNodeRowCount
@@ -2022,6 +2023,73 @@ computeAbsorbability(RPRPattern *pattern)
 }
 
 /*
+ * computeExitMayFin
+ *		Set RPR_ELEM_EXIT_MAY_FIN on each VAR and END whose exit may reach
+ *		FIN before any VAR on the first path an advance takes from there.
+ *
+ * The first path takes the preferred choice at each element: a reluctant
+ * optional VAR or group is skipped, an ALT takes its first branch.  An
+ * unbounded greedy END that cannot loop empty loops first for every count,
+ * so its body reaches a VAR.  A bounded or reluctant END is assumed to exit,
+ * and an empty-loop END answers "may".  The path only moves forward, so one
+ * backward pass computes mayFin[] for every element from its successors.
+ *
+ * nfa_first_path_reaches_var() reads the flag so that fast finish
+ * (nfa_fast_finish) can skip its walk.
+ */
+static void
+computeExitMayFin(RPRPattern *pattern)
+{
+	bool	   *mayFin = palloc_array(bool, pattern->numElements);
+
+	for (int i = pattern->numElements - 1; i >= 0; i--)
+	{
+		RPRPatternElement *elem = &pattern->elements[i];
+
+		if (RPRElemIsFin(elem))
+		{
+			mayFin[i] = true;
+			continue;
+		}
+
+		Assert(elem->next > i);
+
+		if (RPRElemIsVar(elem))
+			mayFin[i] = RPRElemCanSkip(elem) && RPRElemIsReluctant(elem) &&
+				mayFin[elem->next];
+		else if (RPRElemIsAlt(elem))
+			mayFin[i] = mayFin[elem->next];
+		else if (RPRElemIsBegin(elem))
+		{
+			if (RPRElemCanSkip(elem) && RPRElemIsReluctant(elem))
+				mayFin[i] = mayFin[pattern->elements[elem->jump].next];
+			else
+				mayFin[i] = mayFin[elem->next];
+		}
+		else if (RPRElemIsEnd(elem))
+		{
+			if (RPRElemCanEmptyLoop(elem))
+				mayFin[i] = true;
+			else if (RPRElemIsUnbounded(elem) && !RPRElemIsReluctant(elem))
+				mayFin[i] = false;
+			else
+				mayFin[i] = mayFin[elem->next];
+		}
+		else
+		{
+			/* No link leads to a SEP once the pattern is finalized */
+			Assert(RPRElemIsSep(elem));
+			mayFin[i] = true;
+		}
+
+		if ((RPRElemIsVar(elem) || RPRElemIsEnd(elem)) && mayFin[elem->next])
+			elem->flags |= RPR_ELEM_EXIT_MAY_FIN;
+	}
+
+	pfree(mayFin);
+}
+
+/*
  * buildRPRPattern
  *		Compile pattern parse tree to flat bytecode array.
  *
@@ -2031,7 +2099,8 @@ computeAbsorbability(RPRPattern *pattern)
  *   3. Allocate result structure
  *   4. Fill elements from parse tree (pass 2)
  *   5. Finalize pattern structure
- *   6. Compute context absorption eligibility
+ *   6. Mark elements whose exit may reach FIN first
+ *   7. Compute context absorption eligibility
  *
  * Called from createplan.c during plan creation.
  */
@@ -2088,6 +2157,7 @@ buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 
 	/* Finalize: set up next pointers, flags, and add FIN marker */
 	finalizeRPRPattern(result);
+	computeExitMayFin(result);
 
 	/*
 	 * Compute context absorption eligibility. Absorption requires both

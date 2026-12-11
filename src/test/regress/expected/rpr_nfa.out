@@ -12,12 +12,12 @@
 --   control which pattern variables match at each row.
 --
 -- Test Coverage:
---   Basic NFA Flow (match->absorb->advance)
+--   Basic NFA Flow (step->absorb->merge)
 --   Absorption Optimization
 --   Cross-Context State Merge
 --   Context Lifecycle Management
---   Advance Phase (Epsilon Transitions)
---   Match Phase (Variable Matching)
+--   Advance (Epsilon Transitions)
+--   Match (Evaluating Reached VARs)
 --   Frame Boundary Handling
 --   State Management (Deduplication)
 --   Statistics and Diagnostics
@@ -1395,7 +1395,7 @@ WINDOW w AS (
 (4 rows)
 
 -- ============================================================
--- Advance Phase (Epsilon Transitions)
+-- Advance (Epsilon Transitions)
 -- ============================================================
 -- Nested groups ((A B)+)
 WITH test_nested_groups AS (
@@ -1898,7 +1898,7 @@ WINDOW w AS (
 (5 rows)
 
 -- ============================================================
--- Match Phase
+-- Match (Evaluating Reached VARs)
 -- ============================================================
 -- Simple VAR with END next (A B C all min=max=1)
 WITH test_simple_var AS (
@@ -2162,6 +2162,40 @@ WINDOW w AS (
   3 | {B}   |             |          
   4 | {_}   |             |          
 (4 rows)
+
+-- Frame boundary step reaches FIN through the group END
+WITH test_frame_end_chain AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['B']),
+        (3, ARRAY['A']),
+        (4, ARRAY['B']),
+        (5, ARRAY['A']),
+        (6, ARRAY['B'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_frame_end_chain
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND 3 FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A B)+)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A}   |           1 |         4
+  2 | {B}   |             |          
+  3 | {A}   |             |          
+  4 | {B}   |             |          
+  5 | {A}   |           5 |         6
+  6 | {B}   |             |          
+(6 rows)
 
 -- ============================================================
 -- State Management
@@ -2443,7 +2477,7 @@ WINDOW w AS (
               rpr_nfa_counters              
 --------------------------------------------
  Pattern: a+?
- NFA States: 2 peak, 10 total, 0 merged
+ NFA States: 2 peak, 6 total, 0 merged
  NFA Contexts: 2 peak, 6 total, 1 pruned
  NFA: 4 matched (len 1/1/1.0), 0 mismatched
 (4 rows)
@@ -2476,7 +2510,7 @@ WINDOW w AS (
               rpr_nfa_counters              
 --------------------------------------------
  Pattern: a+#
- NFA States: 3 peak, 10 total, 0 merged
+ NFA States: 4 peak, 10 total, 0 merged
  NFA Contexts: 3 peak, 6 total, 1 pruned
  NFA: 1 matched (len 4/4/4.0), 0 mismatched
  NFA: 3 absorbed (len 1/1/1.0), 0 skipped

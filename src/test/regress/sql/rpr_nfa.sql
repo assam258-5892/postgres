@@ -12,12 +12,12 @@
 --   control which pattern variables match at each row.
 --
 -- Test Coverage:
---   Basic NFA Flow (match->absorb->advance)
+--   Basic NFA Flow (step->absorb->merge)
 --   Absorption Optimization
 --   Cross-Context State Merge
 --   Context Lifecycle Management
---   Advance Phase (Epsilon Transitions)
---   Match Phase (Variable Matching)
+--   Advance (Epsilon Transitions)
+--   Match (Evaluating Reached VARs)
 --   Frame Boundary Handling
 --   State Management (Deduplication)
 --   Statistics and Diagnostics
@@ -992,7 +992,7 @@ WINDOW w AS (
 );
 
 -- ============================================================
--- Advance Phase (Epsilon Transitions)
+-- Advance (Epsilon Transitions)
 -- ============================================================
 
 -- Nested groups ((A B)+)
@@ -1378,7 +1378,7 @@ WINDOW w AS (
 );
 
 -- ============================================================
--- Match Phase
+-- Match (Evaluating Reached VARs)
 -- ============================================================
 
 -- Simple VAR with END next (A B C all min=max=1)
@@ -1577,6 +1577,31 @@ WINDOW w AS (
     ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING
     AFTER MATCH SKIP TO NEXT ROW
     PATTERN (A+? B)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags)
+);
+
+-- Frame boundary step reaches FIN through the group END
+WITH test_frame_end_chain AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['B']),
+        (3, ARRAY['A']),
+        (4, ARRAY['B']),
+        (5, ARRAY['A']),
+        (6, ARRAY['B'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_frame_end_chain
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND 3 FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A B)+)
     DEFINE
         A AS 'A' = ANY(flags),
         B AS 'B' = ANY(flags)

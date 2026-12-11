@@ -720,16 +720,17 @@ Chapter V  Compilation Phase
 V-1. Entry Point
 
   create_windowagg_plan() (createplan.c)
-    +-- buildRPRPattern()           NFA compilation (6 phases)
+    +-- buildRPRPattern()           NFA compilation (7 phases)
 
-V-2. The 6 Phases of buildRPRPattern()
+V-2. The 7 Phases of buildRPRPattern()
 
   Phase 1: parse tree optimization (optimizeRPRPattern)
   Phase 2: Statistics collection (scanRPRPattern)
   Phase 3: Memory allocation (makeRPRPattern)
   Phase 4: NFA element fill (fillRPRPattern)
   Phase 5: Finalization (finalizeRPRPattern)
-  Phase 6: Absorbability analysis (computeAbsorbability)
+  Phase 6: First-path analysis (computeExitMayFin)
+  Phase 7: Absorbability analysis (computeAbsorbability)
 
 Phase 2 also rejects a pattern too large for the element array and keeps
 a depth test as a guard.  The depth test is made on entry to each node,
@@ -906,12 +907,19 @@ Element flags (1 byte, bitmask):
           - Simple unbounded VAR (A+): set on the VAR itself
           - Unbounded GROUP ((A B)+): set on the END element only
 
+  0x20  RPR_ELEM_EXIT_MAY_FIN       (VAR, END)
+        The first path from the element's exit may reach FIN before
+        any VAR.  Without it, fast finish skips its walk from a first
+        state on the element, unless the element is an END whose body
+        can match empty (Chapter VIII).
+
   Accessor macros:
     RPRElemIsReluctant(e)        (e)->flags & 0x01
     RPRElemCanEmptyLoop(e)       (e)->flags & 0x02
     RPRElemIsEmptyPreferred(e)   (e)->flags & 0x04
     RPRElemIsAbsorbableBranch(e) (e)->flags & 0x08
     RPRElemIsAbsorbable(e)       (e)->flags & 0x10
+    RPRElemExitMayFin(e)         (e)->flags & 0x20
 
 Roles of next and jump:
 
@@ -1008,7 +1016,7 @@ Example: PATTERN ((B C)* | A)   -- GROUP + ALT combined
   final SEP.
 
   BEGIN.jump names the group's END so that entering the group can mark that
-  END visited in one step (see X-6).
+  END visited (see X-6).
 
 V-5. Reluctant Flag (RPR_ELEM_RELUCTANT)
 
@@ -1026,8 +1034,8 @@ The flag is set on all elements that carry the quantifier:
   Simple VAR (A+?):     RPR_ELEM_RELUCTANT on the VAR element
   Group ((...)+?):      RPR_ELEM_RELUCTANT on BEGIN and END elements
 
-At runtime (nfa_advance), the flag controls Depth-First Search
-(DFS) exploration order:
+At runtime (the advance of Chapter X), the flag controls Depth-First
+Search (DFS) exploration order:
 
   VAR with quantifier:  (a VAR has no jump; looping stays on the element)
     Greedy:    primary path = stay (loop), second path = next (exit)
@@ -1217,8 +1225,8 @@ start row."
   matchedState          State that reached FIN, or NULL; its being
                         non-NULL is what records a match (the state
                         itself is never read)
-  matchUpdated          Whether the advance now running already recorded
-                        a match (at most one per advance)
+  matchUpdated          Whether the step now running already recorded a
+                        match (at most one per advance)
   hasAbsorbableState    Whether this context can absorb other contexts
   allStatesAbsorbable   Whether this context can be absorbed
   next, prev            Doubly-linked list
@@ -1231,12 +1239,12 @@ two states coexist within the context:
 
   Element array: [0:ALT 1:A 2:SEP 3:B 4:SEP 5:C 6:FIN]
 
-  State 1: elemIdx=5 (waiting for C, via branch A)
-  State 2: elemIdx=5 (waiting for C, via branch B)
+  State 1: elemIdx=1 (A, consumed the first row)
+  State 2: elemIdx=3 (B, consumed the first row)
 
-In this case, since the (elemIdx, counts) of the two states are equal,
-nfa_append_state_unique() retains only State 1 (branch A), which was
-added first.
+On the next row both advance to C.  If C matches, the two states reaching
+it have equal (elemIdx, counts), and nfa_append_state_unique() retains
+only the one via branch A, which was added first.
 Because DFS processes the first branch of ALT first, the state via A
 is registered first, and the state via B is discarded as a duplicate.
 This is the preferment guarantee.
@@ -1277,7 +1285,7 @@ Memory management:
   returned to the pool upon deallocation.
   This reduces the overhead of frequent allocation/deallocation.
 
-Chapter VII  NFA Execution: 3-Phase Model
+Chapter VII  NFA Execution: Steps
 ============================================================================
 
 VII-1. Entry Point and Overall Flow
@@ -1316,7 +1324,7 @@ Pseudocode of the row processing loop:
           ExecRPRCleanupDeadContexts()      -- clean up after finalization
           break
 
-      ExecRPRProcessRow(currentPos)         -- 3-phase processing
+      ExecRPRProcessRow(currentPos)         -- step, absorb, merge
       ExecRPRStartContext(currentPos + 1)   -- pre-create next start point
       ExecRPRCleanupDeadContexts()          -- remove dead contexts
 
@@ -1326,16 +1334,16 @@ row N requires looking at rows beyond N.
 
 Partition end: when rpr_prepare_row() reports no row at the scan
 position, ExecRPRFinalizeAllContexts() stops every context that is still
-running.  It calls nfa_match() with a NULL varMatched, which fails every
-VAR, then nfa_advance() to drain the epsilon transitions that failure
-leaves behind.  The point is uniformity: every context comes out with
-states == NULL, so the cleanup that follows classifies them all by one
-rule.  Genuine FIN reaches have all been recorded in flight, so only
-three shapes survive to this call: pure pursuit (matchedState == NULL),
-which the forced mismatch turns into a failure; an empty-match candidate
-whose VAR states are still chasing a longer match (matchedState != NULL,
-matchEndRow < matchStartRow); and a recorded match whose states are
-still looping for a longer one.
+running.  It takes one more step with a NULL varMatched (Chapter VIII):
+every VAR fails, so the step can only reach FIN, which it records as a
+match ending at the last row.  An A B+ match whose B+ runs to the last
+row is found this way, and a context started past the end records its
+empty match here if the pattern can match empty.  The point is
+uniformity: every context comes out with states == NULL, so the cleanup
+that follows classifies them all by one rule.  Three shapes come out:
+pure pursuit (matchedState == NULL), which the step turns into a failure;
+an empty match (matchedState != NULL, matchEndRow < matchStartRow); and a
+real match.
 
 ExecRPRCleanupDeadContexts() then frees every context left with no
 states, with two exceptions.  The context the caller passes as
@@ -1347,43 +1355,47 @@ take it for a failure and count it as pruned or mismatched.
 
 VII-2. Context Creation: ExecRPRStartContext()
 
-Creates a new context and performs the initial advance.
+Creates a new context holding one unexpanded state.
 
   (1) Allocate context via nfa_context_make()
   (2) Set matchStartRow = pos
   (3) Create initial state: elemIdx=0 (first pattern element),
       counts=all zero
-  (4) Call nfa_advance() with currentPos = pos - 1 (no row consumed
-      yet)
+  (4) Add the context to the tail of the context list
 
-The initial advance expands epsilon transitions at the beginning of
-the pattern. For example, the initial advance for PATTERN ((A | B) C):
+The state has consumed no row, so the context's first step, at row pos,
+runs with currentPos = pos - 1 (Chapter VIII).  That step expands the
+epsilon transitions at the beginning of the pattern and matches each VAR
+it reaches against row pos.  For example, the first step for PATTERN
+((A | B) C):
 
   Start: elemIdx=0 (ALT)
     -> Expand ALT branches
-      -> elemIdx=1 (A) -- VAR, so add state; stop here
-      -> elemIdx=3 (B) -- VAR, so add state; stop here
+      -> elemIdx=1 (A) -- VAR: kept if row pos matches A
+      -> elemIdx=3 (B) -- VAR: kept if row pos matches B
          (element 2 is branch 1's SEP terminator)
 
-  Result: Two states in the context {waiting for A, waiting for B}
+  Result: the context holds the branch states that consumed row pos
 
-Reaching FIN during the initial advance is recorded like any other
-match.  Since currentPos is pos - 1, the record has matchEndRow <
-matchStartRow: an empty match (RF_EMPTY_MATCH) if matchedState is set,
-otherwise unmatched (RF_UNMATCHED).
+Reaching FIN during the first step is recorded like any other match.
+Since currentPos is pos - 1, the match ends before it starts
+(matchEndRow < matchStartRow): an empty match (RF_EMPTY_MATCH).  If the
+partition ends before row pos, the step of ExecRPRFinalizeAllContexts()
+is the first one (VII-1).
 
 The quantifier flavors reach it differently.  Reluctant min=0 (A*?, A??):
 the skip path reaches FIN first and early termination prunes the enter
-paths, so the empty match is final.  Greedy (A*): the enter path adds its
-VAR states before the skip path records FIN, so those states survive and
-may match a longer span on a later row.
+paths, so the empty match is final.  Greedy (A*): the enter path keeps
+its VAR states before the skip path records FIN, so those states survive
+and may match a longer span on a later row.
 
 VII-3. Row Preparation: rpr_prepare_row()
 
 Prepares the DEFINE evaluation context for the current row.  DEFINE
 predicates are NOT evaluated here; each variable is evaluated lazily the
-first time the NFA consumes it (Phase 1 / nfa_eval_var_match), so a
-variable that no active state tests at this row is never evaluated.
+first time a state reaches it (in the match of a step, by
+nfa_eval_var_match), so a variable that no active state tests at this row
+is never evaluated.
 
   fetch current row into temp_slot_1  -- return false if out of partition
   set ecxt_outertuple = current row
@@ -1392,8 +1404,8 @@ variable that no active state tests at this row is never evaluated.
 
 nfaVarMatched is a tri-state array (RPRVarMatch): RPR_VAR_UNEVALUATED,
 RPR_VAR_TRUE, or RPR_VAR_FALSE.  nfa_eval_var_match() evaluates a
-variable's DEFINE with ExecQual() on first consumption and caches the
-result, so a NULL result is cached as RPR_VAR_FALSE (IV-3).  The caller
+variable's DEFINE with ExecQual() the first time it is reached and caches
+the result, so a NULL result is cached as RPR_VAR_FALSE (IV-3).  The caller
 (advance_reduced_frame_nfa) holds winstate->currentpos at the scan
 position for the whole row (restored after the loop) because the deferred
 navigation opcodes read currentpos.
@@ -1481,8 +1493,8 @@ RPRNavExpr's resulttype and stores them in the shared RPRNavState as it
 emits the RESTORE step; every compilation of the same navigation writes
 the same pair, so repeating it is harmless.
 
-The nfaVarMatched entries are filled lazily during Phase 1 (Match) as
-variables are consumed.
+The nfaVarMatched entries are filled lazily during the steps of a row as
+states reach variables.
 
 VII-4. Slot Swap Consumers: Interpreter and JIT
 
@@ -1543,7 +1555,7 @@ nav_slot cache.  match_start-independent variables keep their cached value
 across contexts (they do not read nav_match_start).
 
 nav_match_start is left installed and NOT restored: FIRST/LAST read it at
-evaluation time, which happens later during nfa_match(); the next
+evaluation time, which happens later during nfa_step(); the next
 context's invalidation or the next row's setup overwrites it.
 
 Summary of evaluation strategy by navigation content (a variable is
@@ -1640,42 +1652,56 @@ in the DEFINE.  Each dimension is reported only when some navigation feeds it
 (hasMaxNav, hasFirstNav), so an empty one prints nothing rather than a reach of
 zero.
 
-VII-7. ExecRPRProcessRow(): 3-Phase Processing
+VII-7. ExecRPRProcessRow(): Step, Absorb, Merge
 
-NFA processing for a single row is divided into three phases:
+NFA processing for a single row is divided into two phases:
 
   +--------------------------------------------+
-  |  Phase 1: MATCH (convergence)              |
-  |  Compare the current row against each VAR  |
-  |  state. Remove states that fail to match.  |
+  |  Phase 1: STEP (advance + match)           |
+  |  Expand each context's states through      |
+  |  epsilon transitions, and test each VAR    |
+  |  reached against the current row.  Keep    |
+  |  only the states that match, and finish    |
+  |  on this row a context whose first state   |
+  |  goes to FIN first (fast finish).          |
   |                                            |
-  |  Phase 2: ABSORB and MERGE (reduction)     |
+  |  Phase 2: ABSORB and MERGE                 |
   |  Drop the contexts, then the states, that  |
   |  an older context already covers.          |
-  |                                            |
-  |  Phase 3: ADVANCE (expansion)              |
-  |  Expand epsilon transitions to prepare     |
-  |  for the next row.                         |
   +--------------------------------------------+
+
+A step is the work one context does for one row: an advance of the
+states that consumed the rows before it (Chapter X), and a match of each
+VAR the advance reaches against the row (Chapter VIII).  Only a state
+whose VAR matches is kept, so between rows a context holds exactly the
+states that consumed the last row, or, if new, its initial state (VII-2).
 
 This ordering is important:
 
-  - Match executes first to "consume the current row."
-  - Absorb executes immediately after Match, when states have been updated;
-    Merge follows Absorb, so it never compares a context Absorb has freed.
-  - Advance executes last to prepare "states waiting for the next row."
+  - Every context steps first, consuming the current row.  A context
+    whose step records a match frees, under SKIP PAST LAST ROW, the
+    contexts started inside the match before they step.
+  - Absorb compares the states every context holds once the row is
+    consumed; Merge follows Absorb, so it never compares a context
+    Absorb has freed.
 
-Chapter VIII  Phase 1: Match
+Chapter VIII  Phase 1: Step (Advance and Match)
 ============================================================================
 
-nfa_match() iterates through each state in the context.  Every state it
-sees is a VAR: the advance phase parks only VAR states, and a fresh context
-is advanced before its first match.  This is asserted, not checked at
-runtime.  For each state:
+nfa_step() takes one step for a context.  It advances the context's
+states, each of which has consumed the rows through the previous one, or,
+for a new context, no row at all (VII-2); Chapter X describes the advance
+element by element.  When the advance reaches a VAR, it hands the state
+to nfa_append_state_unique(), which matches it:
 
   (1) Compare against the current row using nfa_eval_var_match()
-  (2) Match success: increment repetition count, retain state
-  (3) Match failure: remove state
+  (2) Match failure: free the state; it is never stored
+  (3) Match success: consume the row (nfa_consume_var): increment the
+      repetition count, and take the END chain below
+  (4) Store the state unless an equal one is already stored (X-5)
+
+A FIN the advance reaches ends the match at the previous row: the states
+that reach it consumed the rows through that row and no further.
 
 Match determination (nfa_eval_var_match):
 
@@ -1686,18 +1712,63 @@ Match determination (nfa_eval_var_match):
   If varId exceeds the range (variable not defined in DEFINE):
       Unconditionally true (matches all rows)
 
-Immediate advance to the comparison point:
+  If varMatched is NULL: false.  A context at its frame boundary (XI-4)
+  and every context at partition end (VII-1) take their step that way:
+  no row is left to consume, so only FIN can still be reached, and the
+  context comes out with no states.
+
+Moving to the comparison point:
 
   For a VAR inside an absorbable region -- one carrying
   RPR_ELEM_ABSORBABLE_BRANCH without being the comparison point itself --
   that has no iteration left (count >= max) and whose next element is END,
-  the Match phase advances through the END chain immediately.
-  This is necessary for accurate state comparison in Phase 2 (Absorb).
+  consuming the row also moves the state through the END chain.  This is
+  necessary for accurate state comparison in Phase 2 (Absorb).  The
+  state is compared for (4) after the chain has moved it.
 
   Example: In PATTERN ((A B)+), A stays where it is when it matches, since
-  its next element is B; when B matches, the state advances through END so
+  its next element is B; when B matches, the state moves through END so
   that the group count is complete for the absorption comparison with
   other contexts.
+
+Fast finish:
+
+  A step that keeps states ends with nfa_fast_finish(), which asks
+  whether the next step would reach FIN from the first state before any
+  VAR.  It advances a copy of the first state with firstPathOnly set: the
+  first VAR the advance reaches ends the walk unevaluated, and a FIN
+  reached before it records a match ending at the current row.  The
+  context then frees its states; the states after the first rank lower,
+  and the step that reached FIN would drop them.  A FIN the step itself
+  reached came after the states it kept, so the match found here replaces
+  it.  The walk is the advance of Chapter X, so it takes the path the next
+  step would take first: a reluctant element exited or skipped, an
+  alternation's first branch, a group leaving through END at its max
+  count.  Its states are not counted in the NFA States statistics
+  (XIII-9).
+
+  The walk is skipped when nfa_first_path_reaches_var() shows that the
+  first path reaches a VAR.  It looks at the first state's element and at
+  the ENDs its exit enters in turn, each with the count it would have
+  there (an END whose body can match empty ends the check, and the walk
+  runs): if the element loops first at that count, the loop reaches a VAR
+  (a body that cannot match empty has one); if it has no
+  RPR_ELEM_EXIT_MAY_FIN, its exit does.  computeExitMayFin() sets that
+  flag at plan time by following the first path from the exit: a
+  reluctant optional element is skipped, an alternation takes its first
+  branch, and an unbounded greedy END that cannot loop empty loops for
+  every count.  A bounded or reluctant END is assumed to exit, since its
+  choice depends on the count, and an END whose body can match empty is
+  not judged.  Assert-enabled builds walk anyway and check that no FIN was
+  reached.
+
+  A match whose tail does not repeat first thus ends on its last row:
+  A B, A B+?, (A B){2}, A B C??.  A greedy tail such as A B+ may still
+  loop, so its match is recorded by the next row's step, and a context
+  started inside it may fail before SKIP PAST LAST ROW would free it
+  (XIII-9).  Only the first state is looked at: a FIN reached from a later
+  one leaves the states before it running, so the context could not
+  finish on this row anyway.
 
 Chapter IX  Phase 2: Absorb and Merge (Context Reduction)
 ============================================================================
@@ -1718,9 +1789,9 @@ shapes that absorption rejects.
 
 IX-1. Problem
 
-In the current implementation, a new context is started for each row
-processed.  Applying PATTERN (A+) to 10 rows produces 10 contexts,
-each of which tracks state independently.
+A new context is started for each row processed.  Applying PATTERN (A+)
+to 10 rows produces 10 contexts, each of which tracks state
+independently.
 
 If there are N rows, the total number of states becomes O(N^2):
 
@@ -1909,11 +1980,12 @@ newer copy is therefore redundant:
   - If the older copy fails on some row, the newer copy would fail on
     that row too.
   - If the older copy reaches FIN, or is removed because a state that
-    outranks it reached FIN first (X-4(e)), the older context records a
-    match ending at or after the current row.  The newer context started
-    at or before the current row, so its start row lies inside that match
-    and nfa_prune_skipped_contexts() frees it before it can report a
-    match of its own (X-4(e), XI-2).
+    outranks it reached FIN first (X-4(e)) or fast finish ended its
+    context (Chapter VIII), the older context records a match ending at
+    or after the current row.  The newer context started at or before
+    the current row, so its start row lies inside that match and
+    nfa_prune_skipped_contexts() frees it before it can report a match
+    of its own (X-4(e), XI-2).
   - If the older context is itself absorbed, merged or skipped on a later
     row, the context that covers it takes its place in this argument.
 
@@ -1922,7 +1994,7 @@ drops it, and frees a context left with neither states nor a recorded
 match.
 
 Worked example for PATTERN (A B+ C) over 5 rows (rows 1-4 match A and B,
-row 5 matches only C).  The states shown are those left by Phase 1:
+row 5 matches only C).  The states shown are those left by the step:
 
   After row 1:
     Ctx_1 (started row 1): state at A with counts[0] = 1
@@ -1945,11 +2017,12 @@ row 5 matches only C).  The states shown are those left by Phase 1:
     Ctx_4 (started row 4): state at A with counts[0] = 1
     -> Ctx_3's state equals Ctx_1's and is dropped; Ctx_3 freed (merged).
 
-  After row 5:
-    Ctx_1: state at C with counts[0] = 1 (its B state failed)
-    Ctx_4, Ctx_5: no states (the row matches neither B nor A)
-    -> Phase 3 takes Ctx_1 to FIN: match of rows 1-5.
-    -> Ctx_4 and Ctx_5 start inside that match: freed (skipped, XI-2).
+  Row 5:
+    Ctx_1: state at C with counts[0] = 1 (its B loop failed)
+    -> Ctx_1's C can only reach FIN, so a fast finish ends its step
+       (Chapter VIII): match of rows 1-5.
+    -> Ctx_4 and Ctx_5 start inside that match: freed before they step
+       (skipped, XI-2).
 
 The result is the one match of rows 1-5, as without the merge.  EXPLAIN
 ANALYZE reports 2 cross-merged states and 2 merged contexts (XIII-9), and
@@ -2061,8 +2134,9 @@ context.
 IX-10. Merge Order and Cost
 
 ExecRPRProcessRow() calls nfa_merge_contexts() right after
-nfa_absorb_contexts() and before Phase 3, so the merge never compares a
-context absorption has freed, and the states it drops are never advanced.
+nfa_absorb_contexts(), once every context has taken its step, so the merge
+never compares a context absorption has freed, and the states it drops
+are never advanced.
 It traverses from head (oldest) to tail (newest).
 
   if not pattern.isMergeable:
@@ -2081,7 +2155,7 @@ It traverses from head (oldest) to tail (newest).
 
 Since a state is compared only with older contexts, a state held by several
 contexts survives only in the oldest of them.  A context that lost its
-last state in Phase 1 is not touched and is never counted as merged; it
+last state in its step is not touched and is never counted as merged; it
 leaves as a failed, matched or skipped context (XIII-9).
 
 The search is linear: a state is compared with every state of every older
@@ -2150,13 +2224,14 @@ and is absorbed.  Over 60 such rows EXPLAIN ANALYZE reports 58
 cross-merged states, 57 absorbed contexts and a peak of 4 contexts.  The
 merge alone would hold each context until its count at A reached 30.
 
-Chapter X  Phase 3: Advance (Epsilon Transition Expansion)
+Chapter X  Advance (Epsilon Transition Expansion)
 ============================================================================
 
 X-1. Overview
 
-nfa_advance() expands epsilon transitions from each state after Match,
-generating "new states waiting for the next row."
+The advance is the first half of a step (Chapter VIII): it expands
+epsilon transitions from each state the context holds, which consumed the
+previous row, until it reaches the VARs that may consume the current one.
 
 An epsilon transition is a transition that moves without consuming a row:
 
@@ -2166,8 +2241,9 @@ An epsilon transition is a transition that moves without consuming a row:
   - FIN: record match completion
   - VAR loop/exit: repeat/exit according to the quantifier
 
-Expansion stops upon reaching a VAR element, and the state is added.
-This is because VAR is the element that "will consume the next row."
+Expansion stops upon reaching a VAR element, and the state goes to the
+match (Chapter VIII), which keeps it only if the VAR matches the current
+row.  This is because VAR is the element that consumes a row.
 
 X-2. Processing Order: DFS and Preferment
 
@@ -2188,9 +2264,9 @@ so the state added first (= from the preferred branch) is retained.
 
 X-3. Routing Function: nfa_route_to_elem()
 
-Most inter-element transitions in the advance phase go through
+Most inter-element transitions in the advance go through
 nfa_route_to_elem(), but three callers reach nfa_advance_state()
-directly: nfa_advance() (each state it pops), nfa_advance_alt() (its
+directly: nfa_step() (each state it pops), nfa_advance_alt() (its
 per-branch clone), and nfa_route_to_elem()'s own skip path.  The result
 matches either way -- for a bypassed VAR, nfa_advance_var()'s count-zero
 handling produces what park-and-skip would -- so "a VAR not yet matched"
@@ -2199,12 +2275,12 @@ is handled in two places.
 nfa_route_to_elem() branches on the type of the next element:
 
   If the next element is VAR:
-    (1) Add the state to the context (nfa_append_state_unique)
+    (1) Match the state against the current row and keep it if the VAR
+        matches (nfa_append_state_unique, Chapter VIII)
     (2) If the VAR has min=0, also add a skip path (recurse via next).
         A reluctant VAR (A??, A*?) reverses the order: the skip path
-        goes first, and the waiting state is dropped if it reaches FIN
-    -> Expansion stops here (VAR is the element that "will consume the
-       next row")
+        goes first, and the entering state is dropped if it reaches FIN
+    -> Expansion stops here (VAR is the element that consumes a row)
 
   If the next element is non-VAR (ALT, BEGIN, END, FIN):
     -> Recursively call nfa_advance_state() to continue expansion
@@ -2288,7 +2364,7 @@ X-4. Per-Element advance Behavior
   Let count be the count at the current depth:
 
   count < min:
-    Unconditional loop (stay at the same elemIdx, wait for the next row)
+    Unconditional loop (stay at the same elemIdx)
 
   min <= count < max:
     Greedy: loop first, exit (next) second
@@ -2301,20 +2377,21 @@ X-4. Per-Element advance Behavior
   On exit: reset counts[depth] = 0, and if the next element is an outer END,
   increment the count at the outer depth, as in (c).
 
-  Every exit and skip in the advance phase goes through
+  Every exit and skip in the advance goes through
   nfa_state_exit_to(), which clears the exited depth slot and counts one
   iteration on an END it lands on (RPRCountIncrement()): the exits of (c) and (d), the
   fast-forward of (c), the min=0 VAR skip of X-3 and the group skip of
   (b).  A skip that lands on an outer END therefore counts one iteration
   of that group, and the group's min check and the below-min
   fall-through of X-6 read that count.  The inline END chain of
-  nfa_match() (Chapter VIII) repeats the clear and increment by hand, so
-  the two must change together.
+  nfa_consume_var() (Chapter VIII) repeats the clear and increment by
+  hand, so the two must change together.
 
 (e) FIN
 
   Match success. The current state is moved to matchedState for recording,
-  and matchEndRow is set to the current row.
+  and matchEndRow is set to the last row the state consumed, the one
+  before the row the step matches against.
 
   Upon reaching FIN, all remaining unprocessed states are removed
   (early termination). By DFS order, the path that reached FIN first
@@ -2337,13 +2414,14 @@ X-4. Per-Element advance Behavior
   In SKIP PAST LAST ROW mode the later contexts that started within the
   match range become unreachable, but reaching FIN does not free them:
   it only sets matchUpdated.  ExecRPRProcessRow() reads that flag once
-  nfa_advance() has finished with the context and calls
-  nfa_prune_skipped_contexts() there.
+  nfa_step() has finished with the context and calls
+  nfa_prune_skipped_contexts() there.  A fast finish (Chapter VIII)
+  sets the same flag.
 
 X-5. State Deduplication: nfa_append_state_unique()
 
-When adding a new state to a context, it is compared against existing
-states;
+When the match keeps a state (Chapter VIII), it is compared against the
+existing states of the context, after consuming the row;
 if an identical state already exists, it is not added.
 
 Comparison criteria: elemIdx + counts[0..elem->depth] (see VI-1)
@@ -2524,7 +2602,7 @@ XI-3. INITIAL vs SEEK
 XI-4. Bounded Frame Handling
 
   With RPR, the frame mode is always ROWS and the frame start must be
-  CURRENT ROW. The frame end must be UNBOUNDED FOLLOWING or a positive
+  CURRENT ROW.  The frame end must be UNBOUNDED FOLLOWING or a positive
   offset (n >= 1) FOLLOWING; a CURRENT ROW end or a zero offset is
   rejected, since it would reduce the frame to the single current row.
 
@@ -2538,12 +2616,13 @@ XI-4. Bounded Frame Handling
   When the frame is bounded (e.g., ROWS BETWEEN CURRENT ROW AND 5
   FOLLOWING), ExecRPRProcessRow derives the upper bound itself from
   winstate->frameOptions and winstate->endOffsetValue, using a
-  frameOffset of -1 to mean the frame runs to the partition end.  In the
-  match phase, a context whose frame boundary has been reached
-  (currentPos == matchStartRow + frameOffset + 1) is matched with a NULL
-  varMatched instead, which forces a mismatch and finalizes it.  This
-  prevents matches from extending beyond the window frame.  The sum is
-  clamped to PG_INT64_MAX on overflow.
+  frameOffset of -1 to mean the frame runs to the partition end.  A
+  context whose frame boundary has been reached
+  (currentPos == matchStartRow + frameOffset + 1, the sum clamped to
+  PG_INT64_MAX on overflow) takes its step with a NULL varMatched
+  (Chapter VIII): every VAR fails, so only a FIN ending inside the frame
+  can still be recorded, and the context comes out with no states.  This
+  prevents matches from extending beyond the window frame.
 
   Note that bounded frames also disable context absorption at the
   planner level (see IX-3(b)), since the frame boundary breaks the
@@ -2602,11 +2681,12 @@ XII-3. Compilation Result
 
   DEFINE: A -> "price > PREV(price)", B -> "price < PREV(price)"
   isAbsorbable = true (A+ is a simple unbounded VAR)
+  RPR_ELEM_EXIT_MAY_FIN on B only (A's exit reaches B, a VAR)
 
 XII-4. Execution Trace
 
 The trace lists every variable's DEFINE value together for readability.  In
-the lazy model each variable is evaluated only when a state consumes it
+the lazy model each variable is evaluated only when a state reaches it
 (nfa_eval_var_match); a variable no state tests at a row stays
 RPR_VAR_UNEVALUATED.
 
@@ -2614,8 +2694,7 @@ RPR_VAR_UNEVALUATED.
 
   update_reduced_frame(0) called.
 
-  Context C0 created (matchStartRow=0).
-  Initial advance: elemIdx=0(A) -> VAR, so state is added.
+  Context C0 created (matchStartRow=0), its initial state unexpanded.
   C0.states = [{elemIdx=0, counts=[0]}]
 
   DEFINE values, row 0:
@@ -2624,14 +2703,15 @@ RPR_VAR_UNEVALUATED.
     varMatched = [false, false]
 
   ExecRPRProcessRow(0):
-    Phase 1 (Match): A(0) state vs varMatched[0]=false -> state removed
+    Phase 1 (Step):
+      C0 {elemIdx=0, counts=[0]}: A+ below min, so the state stays on A
+        Match: A does not match -> freed
     C0.states = [] (empty)
 
-    Phase 2 (Absorb): skipped (no states)
-    Phase 3 (Advance): skipped (no states)
+    Phase 2: nothing to do (no states)
 
   Context C1 created (matchStartRow=1).
-  Initial advance: C1.states = [{elemIdx=0, counts=[0]}]
+  C1.states = [{elemIdx=0, counts=[0]}]
 
   C0.states is empty, so the loop terminates.
   matchedState is NULL -> unmatched.
@@ -2641,7 +2721,6 @@ RPR_VAR_UNEVALUATED.
   update_reduced_frame(1) called.
 
   C1 is the head context and starts at 1, so it is the target.
-  C1.states = [{elemIdx=0, counts=[0]}]
 
   DEFINE values, row 1:
     A: 110 > PREV(100) -> true
@@ -2649,21 +2728,16 @@ RPR_VAR_UNEVALUATED.
     varMatched = [true, false]
 
   ExecRPRProcessRow(1):
-    Phase 1 (Match): A(0) match succeeds -> counts[0]++ -> counts=[1]
+    Phase 1 (Step):
+      C1 {elemIdx=0, counts=[0]}: A+ below min, so the state stays on A
+        Match: A matches -> counts=[1], stored
+        Fast finish: skipped, A has no RPR_ELEM_EXIT_MAY_FIN
+          -> C1 continues
     C1.states = [{elemIdx=0, counts=[1]}]
 
-    Phase 3 (Advance):
-      State {elemIdx=0, counts=[1]}: A+ (min=1, count=1, max=INF)
-        count >= min, so:
-        Greedy -> loop first: keep {elemIdx=0, counts=[1]}
-                  exit: reset counts[0]=0, next(=1) -> {elemIdx=1,
-                        counts=[0]}
-    C1.states = [{elemIdx=0, counts=[1]}, {elemIdx=1, counts=[0]}]
+  Context C2 created (matchStartRow=2).
 
 --- Row 2 (price=120) ---
-
-  Context C2 created (matchStartRow=2).
-  Initial advance: C2.states = [{elemIdx=0, counts=[0]}]
 
   DEFINE values, row 2:
     A: 120 > PREV(110) -> true
@@ -2671,25 +2745,23 @@ RPR_VAR_UNEVALUATED.
     varMatched = [true, false]
 
   ExecRPRProcessRow(2):  (each phase walks every context in turn)
-    Phase 1 (Match):
-      C1 {elemIdx=0, counts=[1]}: A matches -> counts=[1] (stays at
-                                               Max(min, 1) = 1)
-      C1 {elemIdx=1, counts=[0]}: B does not match -> removed
-      C2 {elemIdx=0, counts=[0]}: A matches -> counts=[1]
+    Phase 1 (Step):
+      C1 {elemIdx=0, counts=[1]}: A+ (min=1, count=1, max=INF)
+        count >= min, so greedy -> loop first, then exit:
+        Loop: A matches -> {elemIdx=0, counts=[1]} (stays at
+              Max(min, 1) = 1), stored
+        Exit: reset counts[0]=0, next(=1) -> B does not match -> freed
+        Fast finish: skipped as on row 1 -> C1 continues
+      C2 {elemIdx=0, counts=[0]}: A matches -> counts=[1], stored
+        Fast finish: skipped as for C1 -> C2 continues
     C1.states = [{elemIdx=0, counts=[1]}]
     C2.states = [{elemIdx=0, counts=[1]}]
 
-    Phase 2 (Absorb):
-      Does C1 (started earlier) cover C2?
+    Phase 2 (Absorb and Merge):
+      Absorb: does C1 (started earlier) cover C2?
         C1: {elemIdx=0, counts=[1]}, C2: {elemIdx=0, counts=[1]}
         Same elemIdx, C1.counts >= C2.counts -> covered
-      C2 absorbed. -> removed.
-
-    Phase 3 (Advance):
-      {elemIdx=0, counts=[1]}: Greedy -> loop + exit
-        Loop: {elemIdx=0, counts=[1]}
-        Exit: reset counts[0]=0, next(=1) -> {elemIdx=1, counts=[0]}
-    C1.states = [{elemIdx=0, counts=[1]}, {elemIdx=1, counts=[0]}]
+        C2 absorbed -> removed.
 
   Context C3 created (matchStartRow=3).
 
@@ -2701,18 +2773,18 @@ RPR_VAR_UNEVALUATED.
     varMatched = [false, true]
 
   ExecRPRProcessRow(3):
-    Phase 1 (Match):
-      {elemIdx=0, counts=[1]}: A does not match -> removed
-      {elemIdx=1, counts=[0]}: B matches -> counts=[1]
-    C1.states = [{elemIdx=1, counts=[1]}]
+    Phase 1 (Step):
+      C1 {elemIdx=0, counts=[1]}: greedy -> loop first, then exit:
+        Loop: A does not match -> freed
+        Exit: reset counts[0]=0, next(=1) -> B matches -> counts=[1],
+              stored
+        Fast finish: B (min=1, max=1) with count(1) >= max can only
+          exit, and its next element is FIN
+          -> matchEndRow = 3, matchedState recorded, C1.states freed
+      SKIP PAST LAST ROW frees C3, which started at 3, before it steps
+      (skipped)
 
-    Phase 3 (Advance):
-      {elemIdx=1, counts=[1]}: B (min=1, max=1)
-        count(1) >= max(1) -> unconditional exit
-        Reset counts[0]=0, next = 2 (FIN)
-      FIN reached -> matchEndRow = 3, matchedState recorded.
-      Early termination: no remaining states, so completed immediately.
-    C1.states = [] (empty after reaching FIN)
+    Phase 2: nothing to absorb or merge
 
   Context C4 created (matchStartRow=4).
 
@@ -2724,15 +2796,17 @@ RPR_VAR_UNEVALUATED.
 --- Row 4 (price=130) ---
 
   update_reduced_frame(4) called.
-  C3 was pruned when C1 recorded its match: under SKIP PAST LAST ROW every
-  context that started within the match's range is freed there.
   C4 is the head context and starts at 4, so it is the target.
 
   DEFINE values, row 4:
     A: 130 > PREV(115) -> true
     B: 130 < PREV(115) -> false
 
-  ... No subsequent rows, so ExecRPRFinalizeAllContexts() is called.
+  ExecRPRProcessRow(4): C4's A matches -> C4.states =
+  [{elemIdx=0, counts=[1]}]; Context C5 created.
+
+  No row 5, so ExecRPRFinalizeAllContexts() takes one more step with a
+  NULL varMatched: C4's loop and exit both fail, and C5 matches nothing.
   Match incomplete -> unmatched.
 
 XII-5. Final Result
@@ -2939,7 +3013,13 @@ with neither states nor a recorded match as merged, and SKIP PAST LAST ROW
 counts the contexts it frees because they start inside a recorded match as
 skipped (XI-2).  ExecRPRRecordContextFailure() reports a failure of length 1
 as pruned and any other as mismatched, so the pruned counter is not SKIP
-pruning.  Every length but a match's is lastProcessedRow - matchStartRow + 1.
+pruning.  A context started inside a match is skipped only if it is still
+in the context list when the match is recorded: when the next row's step
+records it, as for a greedy tail (Chapter VIII), such a context may fail
+first and count as pruned or mismatched instead.  Every length but a
+match's is lastProcessedRow - matchStartRow + 1, except that a running
+context freed by a fast finish before it steps counts through the
+match's last row.
 Matched, mismatched, absorbed and skipped carry min/max/avg lengths, shown
 only when the count is nonzero.  The text format folds these into the NFA
 States, NFA Contexts and NFA lines, adds cross-merged and merged only when
@@ -3006,10 +3086,10 @@ XIV-5. Execution Optimization Summary
     and other transformations.
 
     Significance: Reducing the element count directly shrinks the state
-    space, decreasing the cost of all subsequent runtime phases (match,
-    absorb and merge, advance).
+    space, decreasing the cost of all subsequent runtime work (step,
+    absorb and merge).
 
-  -- Runtime: advance phase --
+  -- Runtime: within a step --
 
   (2) Group Skip (X-4(b))
 
@@ -3022,17 +3102,26 @@ XIV-5. Execution Optimization Summary
     a skip path without exploring the body, avoiding unnecessary DFS
     expansion.
 
-  (3) State Deduplication (X-5)
+  (3) Match on Arrival (Chapter VIII)
+
+    A VAR the advance reaches is matched against the current row at once,
+    and a state that fails is freed instead of being stored.
+
+    Significance: A context holds only the states that consumed the last
+    row, so the duplicate check, absorption and merge scan fewer states.
+    Patterns that reach many VARs at a time, through nullable elements and
+    alternations, gain the most.
+
+  (4) State Deduplication (X-5)
 
     During advance, DFS may generate states with the same (elemIdx, counts)
     combination through multiple paths.  Additionally, for group absorption,
-    nfa_match performs inline advance from bounded VARs (count >= max) within
-    the absorbable region (ABSORBABLE_BRANCH) through END chains to reach the
-    comparison point (ABSORBABLE END).  This process can also produce
-    duplicate states reaching the same END.  nfa_append_state_unique() blocks
-    duplicate addition during advance.  The inline advance adds nothing -- it
-    moves states in place -- so the duplicates it leaves on an END are
-    collapsed when the next advance re-adds their successors.
+    consuming a row (nfa_consume_var) performs inline advance from bounded
+    VARs (count >= max) within the absorbable region (ABSORBABLE_BRANCH)
+    through END chains to reach the comparison point (ABSORBABLE END).  This
+    process can also produce duplicate states reaching the same END.
+    nfa_append_state_unique() compares a state after that inline advance, so
+    it blocks both kinds of duplicate.
 
     Significance: Prevents exponential growth of the state count in
     ALT branches and quantifier expansion. Since DFS order causes the
@@ -3040,7 +3129,7 @@ XIV-5. Execution Optimization Summary
     from lower-priority branches are automatically discarded, thereby
     also guaranteeing preferment.
 
-  (4) Cycle Detection and Fast-Forward (X-6, X-4(c))
+  (5) Cycle Detection and Fast-Forward (X-6, X-4(c))
 
     When a nullable group body (e.g., A?) repeats empty matches,
     the END -> first-child loop-back can continue indefinitely.
@@ -3060,7 +3149,7 @@ XIV-5. Execution Optimization Summary
     Without these, patterns containing nullable groups would fall
     into infinite loops or fail to match.
 
-  (5) Count Clamp (VI-1)
+  (6) Count Clamp (VI-1)
 
     RPRCountIncrement() stops an unbounded quantifier's count at
     Max(min, 1).  Above min no decision reads the value, so states that
@@ -3070,9 +3159,9 @@ XIV-5. Execution Optimization Summary
     Significance: Keeps a diverging unbounded pattern that never reaches
     FIN from accumulating O(n^2) states that differ only above min.
 
-  (6) Match Pruning (X-4(e))
+  (7) Match Pruning (X-4(e))
 
-    When a state reaches FIN during advance, all remaining unprocessed
+    When a state reaches FIN during a step, all remaining unprocessed
     states of that context are removed. Because of DFS order, the path
     that reaches FIN first has the highest preferment, so the remaining
     paths are inferior.
@@ -3081,9 +3170,20 @@ XIV-5. Execution Optimization Summary
     inferior paths is immediately terminated. This mechanism achieves
     both preferment guarantees and performance optimization.
 
+  (8) Fast Finish (Chapter VIII)
+
+    A step that keeps states advances a copy of its first state until
+    the first VAR; a FIN reached before it records the match ending on
+    the current row.  A plan-time flag and the state's counts skip the
+    walk where the first path surely reaches a VAR.
+
+    Significance: A match whose tail does not repeat first ends on its
+    last row, so the next row is not read for it, and SKIP PAST LAST ROW
+    frees the contexts started inside it on that row.
+
   -- Runtime: inter-context --
 
-  (7) Early Termination (SKIP PAST LAST ROW)
+  (9) Early Termination (SKIP PAST LAST ROW)
 
     In SKIP PAST LAST ROW mode, when a match is found, subsequent
     contexts whose start rows fall within the match range are pruned
@@ -3094,7 +3194,7 @@ XIV-5. Execution Optimization Summary
     Significance: Prunes subsequent contexts whose start rows overlap
     with a prior match range, avoiding unnecessary processing.
 
-  (8) Context Absorption (Chapter IX)
+  (10) Context Absorption (Chapter IX)
 
     If an independent context is created for each row, O(n^2) states
     accumulate. By exploiting the monotonicity that an earlier-started
@@ -3108,7 +3208,7 @@ XIV-5. Execution Optimization Summary
     level, achieving O(n^2) -> O(n) time complexity. Without this,
     performance degrades sharply on long partitions.
 
-  (9) Cross-Context State Merge (IX-6 to IX-11)
+  (11) Cross-Context State Merge (IX-6 to IX-11)
 
     After absorption, a state equal to one an older context holds is
     dropped from the newer context, and a context left with neither

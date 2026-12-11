@@ -57,6 +57,8 @@
  */
 #define RPR_ELEM_ABSORBABLE_BRANCH	0x08	/* element in absorbable region */
 #define RPR_ELEM_ABSORBABLE			0x10	/* absorption comparison point */
+#define RPR_ELEM_EXIT_MAY_FIN		0x20	/* VAR/END: first path from the
+											 * exit may reach FIN */
 
 /* Accessor macros for RPRPatternElement */
 #define RPRElemIsReluctant(e)			(((e)->flags & RPR_ELEM_RELUCTANT) != 0)
@@ -64,6 +66,7 @@
 #define RPRElemIsEmptyPreferred(e)		(((e)->flags & RPR_ELEM_EMPTY_PREFERRED) != 0)
 #define RPRElemIsAbsorbableBranch(e)	(((e)->flags & RPR_ELEM_ABSORBABLE_BRANCH) != 0)
 #define RPRElemIsAbsorbable(e)			(((e)->flags & RPR_ELEM_ABSORBABLE) != 0)
+#define RPRElemExitMayFin(e)			(((e)->flags & RPR_ELEM_EXIT_MAY_FIN) != 0)
 #define RPRElemIsVar(e)			((e)->varId <= RPR_VARID_MAX)
 #define RPRElemIsBegin(e)		((e)->varId == RPR_VARID_BEGIN)
 #define RPRElemIsEnd(e)			((e)->varId == RPR_VARID_END)

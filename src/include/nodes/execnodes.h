@@ -2621,7 +2621,8 @@ typedef struct RPRNFAContext
 	RPRNFAState *matchedState;
 
 	bool		matchUpdated;	/* matchedState was set or replaced during the
-								 * advance now running */
+								 * step now running; nfa_fast_finish()'s walk
+								 * also sets it to stop at the first VAR */
 
 	/* Two-flag absorption optimization */
 	bool		hasAbsorbableState; /* can absorb others (>=1 absorbable
