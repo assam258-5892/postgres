@@ -1638,7 +1638,7 @@ fillRPRPattern(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth depth)
  *		Finalize pattern structure after filling elements.
  *
  * This performs:
- *   1. Initialize absorption flag to false
+ *   1. Initialize absorption and merge flags to false
  *   2. Set up next pointers for sequential flow
  *   3. Add FIN marker at the end
  */
@@ -1649,8 +1649,9 @@ finalizeRPRPattern(RPRPattern *result)
 	int			i;
 	RPRPatternElement *finElem;
 
-	/* Initialize absorption flag */
+	/* Initialize absorption and merge flags */
 	result->isAbsorbable = false;
+	result->isMergeable = false;
 
 	/* Set up next pointers for elements that don't have one */
 	for (i = 0; i < finIdx; i++)
@@ -2112,11 +2113,17 @@ buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 	 * against the start of its own match, so two contexts that differ only in
 	 * where they started can classify the same row differently and the older
 	 * one no longer covers the newer.
+	 *
+	 * Cross-context state merging (nfa_merge_contexts) rests on the same
+	 * three conditions and on nothing structural, so it is enabled here
+	 * before the structural check.
 	 */
 	if (rpSkipTo == ST_PAST_LAST_ROW &&
 		(frameOptions & FRAMEOPTION_END_UNBOUNDED_FOLLOWING) &&
 		!hasMatchStartDependent)
 	{
+		result->isMergeable = true;
+
 		/* Runtime conditions met - check structural absorbability */
 		computeAbsorbability(result);
 	}

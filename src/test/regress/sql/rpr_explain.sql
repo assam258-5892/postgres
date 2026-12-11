@@ -8,8 +8,8 @@
 --
 -- This test suite validates EXPLAIN output for RPR queries,
 -- including NFA statistics shown in EXPLAIN ANALYZE:
---   - NFA States: peak, total, merged
---   - NFA Contexts: peak, total, pruned
+--   - NFA States: peak, total, merged, cross-merged (when nonzero)
+--   - NFA Contexts: peak, total, pruned, merged (when nonzero)
 --   - NFA: matched (len min/max/avg), mismatched (len min/max/avg)
 --   - NFA: absorbed (len min/max/avg), skipped (len min/max/avg)
 --   - Pattern deparse formatting
@@ -19,6 +19,7 @@
 --   Basic NFA Statistics Tests
 --   State Statistics Tests
 --   Context Statistics Tests
+--   Cross-Context Merge Tests
 --   Match Length Statistics Tests
 --   Mismatch Length Statistics Tests
 --   JSON Format Tests
@@ -1069,7 +1070,8 @@ WINDOW w AS (
 
 -- Alternation, non-absorbable branch match survives absorption: A+ B | C
 -- The dominating A+ run absorbs redundant contexts, but the recorded C matches
--- are not absorbable, so they survive (2 matched, not 0)
+-- are not absorbable, so they survive (2 matched, not 0); some of its
+-- cross-merged states are held by a non-adjacent older context
 CREATE VIEW rpr_ev_ctx_absorb_alt_nonabsorb AS
 WITH d(id, flags) AS (
     VALUES (1, ARRAY['A']), (2, ARRAY['A', 'C']), (3, ARRAY['A']),
@@ -1101,7 +1103,8 @@ WINDOW w AS (
 
 -- Alternation, both branches absorbable: A+ C | B+
 -- A+ C never completes (C absent) so its A+ run absorbs redundant contexts;
--- the finalized B+ matches on the other branch survive (2 matched, not 0)
+-- the finalized B+ matches on the other branch survive (2 matched, not 0);
+-- some of its cross-merged states are held by a non-adjacent older context
 CREATE VIEW rpr_ev_ctx_absorb_alt_both AS
 WITH d(id, flags) AS (
     VALUES (1, ARRAY['A', 'B']), (2, ARRAY['A', 'B']), (3, ARRAY['A', 'B']),
@@ -1131,6 +1134,176 @@ WINDOW w AS (
     AFTER MATCH SKIP PAST LAST ROW
     PATTERN (A+ C | B+)
     DEFINE A AS ''A'' = ANY(flags), B AS ''B'' = ANY(flags), C AS ''C'' = ANY(flags)
+);');
+
+-- ============================================================
+-- Cross-Context Merge Tests (cross-merged states, merged contexts)
+-- ============================================================
+
+-- X* Y* E: once a context passes X*, its Y* states merge (E never matches)
+CREATE VIEW rpr_ev_ctx_merge_star_star AS
+SELECT count(*) OVER w
+FROM generate_series(1, 60) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (X* Y* E)
+    DEFINE X AS v > 0, Y AS v > 0, E AS v < 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_merge_star_star'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 60) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (X* Y* E)
+    DEFINE X AS v > 0, Y AS v > 0, E AS v < 0
+);');
+
+-- A B C* D is not absorbable, but its C* states merge (D never matches)
+CREATE VIEW rpr_ev_ctx_merge_prefix AS
+SELECT count(*) OVER w
+FROM generate_series(1, 60) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A B C* D)
+    DEFINE A AS v > 0, B AS v > 0, C AS v > 0, D AS v < 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_merge_prefix'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 60) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A B C* D)
+    DEFINE A AS v > 0, B AS v > 0, C AS v > 0, D AS v < 0
+);');
+
+-- Cross-context merge in an alternation group: (A | A A)+ Z (Z never matches)
+CREATE VIEW rpr_ev_ctx_merge_alt AS
+SELECT count(*) OVER w
+FROM generate_series(1, 60) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A | A A)+ Z)
+    DEFINE A AS v > 0, Z AS v < 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_merge_alt'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 60) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A | A A)+ Z)
+    DEFINE A AS v > 0, Z AS v < 0
+);');
+
+-- Cross-context merge with a reluctant start: A+? E (E never matches)
+CREATE VIEW rpr_ev_ctx_merge_reluctant AS
+SELECT count(*) OVER w
+FROM generate_series(1, 60) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A+? E)
+    DEFINE A AS v > 0, E AS v < 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_merge_reluctant'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 60) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A+? E)
+    DEFINE A AS v > 0, E AS v < 0
+);');
+
+-- Contexts that recorded a match still serve as merge sources: 1 cross-merged
+CREATE VIEW rpr_ev_ctx_merge_recorded AS
+WITH d(id, flags) AS (
+    VALUES
+        (1, ARRAY['A', 'B', 'C', 'D']),
+        (2, ARRAY['A', 'B', 'C', 'D']),
+        (3, ARRAY['A', 'B', 'C', 'D']),
+        (4, ARRAY['A', 'B', 'C', 'D']),
+        (5, ARRAY['A', 'B', 'C', 'D']),
+        (6, ARRAY['A', 'B', 'C', 'D']),
+        (7, ARRAY['A', 'B', 'C', 'D']),
+        (8, ARRAY['_']))
+SELECT id, first_value(id) OVER w AS match_start, last_value(id) OVER w AS match_end
+FROM d
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A (B C+ D)*)
+    DEFINE A AS 'A' = ANY(flags), B AS 'B' = ANY(flags),
+           C AS 'C' = ANY(flags), D AS 'D' = ANY(flags)
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_merge_recorded'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+WITH d(id, flags) AS (
+    VALUES
+        (1, ARRAY[''A'', ''B'', ''C'', ''D'']),
+        (2, ARRAY[''A'', ''B'', ''C'', ''D'']),
+        (3, ARRAY[''A'', ''B'', ''C'', ''D'']),
+        (4, ARRAY[''A'', ''B'', ''C'', ''D'']),
+        (5, ARRAY[''A'', ''B'', ''C'', ''D'']),
+        (6, ARRAY[''A'', ''B'', ''C'', ''D'']),
+        (7, ARRAY[''A'', ''B'', ''C'', ''D'']),
+        (8, ARRAY[''_'']))
+SELECT id, first_value(id) OVER w AS match_start, last_value(id) OVER w AS match_end
+FROM d
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A (B C+ D)*)
+    DEFINE A AS ''A'' = ANY(flags), B AS ''B'' = ANY(flags),
+           C AS ''C'' = ANY(flags), D AS ''D'' = ANY(flags)
+);');
+
+-- Merging the B C* states lets the oldest context absorb the A{30,} ones
+CREATE VIEW rpr_ev_ctx_merge_then_absorb AS
+SELECT count(*) OVER w
+FROM generate_series(1, 60) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A{30,} E | B C* F)
+    DEFINE A AS v > 0, B AS v > 0, C AS v > 0, E AS v < 0, F AS v < 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_merge_then_absorb'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 60) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A{30,} E | B C* F)
+    DEFINE A AS v > 0, B AS v > 0, C AS v > 0, E AS v < 0, F AS v < 0
 );');
 
 -- ============================================================
@@ -1344,6 +1517,30 @@ WINDOW w AS (
     AFTER MATCH SKIP PAST LAST ROW
     PATTERN (A+ B+)
     DEFINE A AS v % 3 = 1, B AS v % 3 = 2
+)');
+
+-- JSON format with cross-context merge counters (they differ: 118 and 59)
+CREATE VIEW rpr_ev_json_merge AS
+SELECT count(*) OVER w
+FROM generate_series(1, 60) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (X* Y* E)
+    DEFINE X AS v > 0, Y AS v > 0, E AS v < 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_json_merge'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON)
+SELECT count(*) OVER w
+FROM generate_series(1, 60) AS s(v)
+WINDOW w AS (
+    ORDER BY v
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (X* Y* E)
+    DEFINE X AS v > 0, Y AS v > 0, E AS v < 0
 )');
 
 -- JSON format with match length statistics

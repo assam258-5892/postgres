@@ -14,6 +14,7 @@
 -- Test Coverage:
 --   Basic NFA Flow (match->absorb->advance)
 --   Absorption Optimization
+--   Cross-Context State Merge
 --   Context Lifecycle Management
 --   Advance Phase (Epsilon Transitions)
 --   Match Phase (Variable Matching)
@@ -645,6 +646,220 @@ WINDOW w AS (
     DEFINE
         A AS 'A' = ANY(flags),
         B AS 'B' = ANY(flags)
+);
+
+-- ============================================================
+-- Cross-Context State Merge
+-- ============================================================
+
+-- Equal states of a newer context are dropped; the last three tests break one
+-- prerequisite each (SKIP, frame, FIRST), where merging would change results.
+
+-- (A | B)+ C is not absorbable; the contexts of rows 2-4 merge into row 1's
+WITH test_merge_alt AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['B']),
+        (3, ARRAY['A']),
+        (4, ARRAY['B']),
+        (5, ARRAY['C']),
+        (6, ARRAY['_'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_merge_alt
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A | B)+ C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+);
+
+-- Merging into a context that already recorded a match keeps the 1-7 result
+WITH test_merge_recorded AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A', 'B', 'C', 'D']),
+        (2, ARRAY['A', 'B', 'C', 'D']),
+        (3, ARRAY['A', 'B', 'C', 'D']),
+        (4, ARRAY['A', 'B', 'C', 'D']),
+        (5, ARRAY['A', 'B', 'C', 'D']),
+        (6, ARRAY['A', 'B', 'C', 'D']),
+        (7, ARRAY['A', 'B', 'C', 'D']),
+        (8, ARRAY['_'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_merge_recorded
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A (B C+ D)*)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+);
+
+-- A context emptied by merging keeps its recorded match: row 2 reports 2-2
+WITH test_merge_kept_match AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['A', 'B']),
+        (3, ARRAY['B', 'C']),
+        (4, ARRAY['C']),
+        (5, ARRAY['C']),
+        (6, ARRAY['_'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_merge_kept_match
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A (B C+ D)*)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+);
+
+-- Only the equal state merges; its lower-priority sibling matches 2-3
+WITH test_merge_sibling AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['A', 'B']),
+        (3, ARRAY['B', 'E']),
+        (4, ARRAY['_'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_merge_sibling
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A B* C | B E)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        E AS 'E' = ANY(flags)
+);
+
+-- Merging stays within a partition: contexts left in p = 1 do not affect p = 2
+WITH test_merge_partition AS (
+    SELECT * FROM (VALUES
+        (1, 1, ARRAY['A']),
+        (1, 2, ARRAY['B']),
+        (1, 3, ARRAY['A']),
+        (1, 4, ARRAY['B']),
+        (2, 1, ARRAY['B']),
+        (2, 2, ARRAY['A']),
+        (2, 3, ARRAY['C']),
+        (2, 4, ARRAY['A']),
+        (3, 1, ARRAY['A']),
+        (3, 2, ARRAY['A']),
+        (3, 3, ARRAY['B']),
+        (3, 4, ARRAY['C'])
+    ) AS t(p, id, flags)
+)
+SELECT p, id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_merge_partition
+WINDOW w AS (
+    PARTITION BY p
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A | B)+ C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+);
+
+-- SKIP TO NEXT ROW reports every start row: rows 1 and 2 both match
+WITH test_merge_next_row AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['A']),
+        (3, ARRAY['B'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_merge_next_row
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A+ B)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags)
+);
+
+-- Each context's frame ends at its own row: row 1 misses B, row 2 matches
+WITH test_merge_bounded_frame AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['A']),
+        (3, ARRAY['A']),
+        (4, ARRAY['B'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_merge_bounded_frame
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A+ B)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags)
+);
+
+-- FIRST() differs by start row: only row 2's context sees v > FIRST(v)
+WITH test_merge_first AS (
+    SELECT * FROM (VALUES
+        (1, 5),
+        (2, 1),
+        (3, 3)
+    ) AS t(id, v)
+)
+SELECT id, v,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_merge_first
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A+ B)
+    DEFINE
+        A AS true,
+        B AS v > FIRST(v)
 );
 
 -- ============================================================

@@ -3871,9 +3871,11 @@ show_rpr_nfa_stats(WindowAggState *winstate, ExplainState *es)
 		ExplainPropertyInteger("NFA States Peak", NULL, winstate->nfaStatesMax, es);
 		ExplainPropertyInteger("NFA States Total", NULL, winstate->nfaStatesTotalCreated, es);
 		ExplainPropertyInteger("NFA States Merged", NULL, winstate->nfaStatesMerged, es);
+		ExplainPropertyInteger("NFA States Cross-Merged", NULL, winstate->nfaStatesCrossMerged, es);
 		ExplainPropertyInteger("NFA Contexts Peak", NULL, winstate->nfaContextsMax, es);
 		ExplainPropertyInteger("NFA Contexts Total", NULL, winstate->nfaContextsTotalCreated, es);
 		ExplainPropertyInteger("NFA Contexts Absorbed", NULL, winstate->nfaContextsAbsorbed, es);
+		ExplainPropertyInteger("NFA Contexts Merged", NULL, winstate->nfaContextsMerged, es);
 		ExplainPropertyInteger("NFA Contexts Skipped", NULL, winstate->nfaContextsSkipped, es);
 		ExplainPropertyInteger("NFA Contexts Pruned", NULL, winstate->nfaContextsPruned, es);
 
@@ -3920,16 +3922,25 @@ show_rpr_nfa_stats(WindowAggState *winstate, ExplainState *es)
 		/* State and context counters */
 		ExplainIndentText(es);
 		appendStringInfo(es->str,
-						 "NFA States: " INT64_FORMAT " peak, " INT64_FORMAT " total, " INT64_FORMAT " merged\n",
+						 "NFA States: " INT64_FORMAT " peak, " INT64_FORMAT " total, " INT64_FORMAT " merged",
 						 winstate->nfaStatesMax,
 						 winstate->nfaStatesTotalCreated,
 						 winstate->nfaStatesMerged);
+		/* Cross-context merging is shown only when it happened */
+		if (winstate->nfaStatesCrossMerged > 0)
+			appendStringInfo(es->str, ", " INT64_FORMAT " cross-merged",
+							 winstate->nfaStatesCrossMerged);
+		appendStringInfoChar(es->str, '\n');
 		ExplainIndentText(es);
 		appendStringInfo(es->str,
-						 "NFA Contexts: " INT64_FORMAT " peak, " INT64_FORMAT " total, " INT64_FORMAT " pruned\n",
+						 "NFA Contexts: " INT64_FORMAT " peak, " INT64_FORMAT " total, " INT64_FORMAT " pruned",
 						 winstate->nfaContextsMax,
 						 winstate->nfaContextsTotalCreated,
 						 winstate->nfaContextsPruned);
+		if (winstate->nfaContextsMerged > 0)
+			appendStringInfo(es->str, ", " INT64_FORMAT " merged",
+							 winstate->nfaContextsMerged);
+		appendStringInfoChar(es->str, '\n');
 
 		/* Match/mismatch counts with length min/max/avg */
 		ExplainIndentText(es);

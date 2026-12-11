@@ -1336,6 +1336,14 @@ typedef struct RPRPattern
 	 * suffixes of earlier ones.
 	 */
 	bool		isAbsorbable;	/* true if pattern supports context absorption */
+
+	/*
+	 * Cross-context state merging needs only the runtime conditions that
+	 * absorption needs (see buildRPRPattern), not its structural analysis, so
+	 * isAbsorbable implies isMergeable.
+	 */
+	bool		isMergeable;	/* true if equal states of different contexts
+								 * may be merged */
 } RPRPattern;
 
 /* ----------------

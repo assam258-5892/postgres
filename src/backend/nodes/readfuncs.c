@@ -646,6 +646,7 @@ _readRPRPattern(ReadNodeContext *ctx)
 	}
 
 	READ_BOOL_FIELD(isAbsorbable);
+	READ_BOOL_FIELD(isMergeable);
 
 	READ_DONE();
 }

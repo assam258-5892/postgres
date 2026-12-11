@@ -1266,8 +1266,9 @@ VI-3. RPR Fields of WindowAggState
   update_reduced_frame creates one only where none exists.  Other code
   relies on the head holding the smallest matchStartRow: the lookup in
   update_reduced_frame (VII-1), the tuplestore mark (VII-6), the
-  nav_match_start the head context uses without invalidation (VII-5), and
-  the tail-to-head walk of absorption (IX-5).
+  nav_match_start the head context uses without invalidation (VII-5), the
+  tail-to-head walk of absorption (IX-5), and the merge's search of older
+  contexts (IX-10).
 
 Memory management:
 
@@ -1648,9 +1649,9 @@ NFA processing for a single row is divided into three phases:
   |  Compare the current row against each VAR  |
   |  state. Remove states that fail to match.  |
   |                                            |
-  |  Phase 2: ABSORB (absorption)              |
-  |  Merge duplicate contexts to prevent       |
-  |  state explosion.                          |
+  |  Phase 2: ABSORB and MERGE (reduction)     |
+  |  Drop the contexts, then the states, that  |
+  |  an older context already covers.          |
   |                                            |
   |  Phase 3: ADVANCE (expansion)              |
   |  Expand epsilon transitions to prepare     |
@@ -1660,7 +1661,8 @@ NFA processing for a single row is divided into three phases:
 This ordering is important:
 
   - Match executes first to "consume the current row."
-  - Absorb executes immediately after Match, when states have been updated.
+  - Absorb executes immediately after Match, when states have been updated;
+    Merge follows Absorb, so it never compares a context Absorb has freed.
   - Advance executes last to prepare "states waiting for the next row."
 
 Chapter VIII  Phase 1: Match
@@ -1697,7 +1699,7 @@ Immediate advance to the comparison point:
   that the group count is complete for the absorption comparison with
   other contexts.
 
-Chapter IX  Phase 2: Absorb (Context Absorption)
+Chapter IX  Phase 2: Absorb and Merge (Context Reduction)
 ============================================================================
 
 Absorption is the runtime optimization that collapses contexts which
@@ -1708,6 +1710,11 @@ discarded.  The optimization is safe because pattern matching is
 monotonic -- an earlier context's reachable matches always contain a
 later context's.  This is what reduces the naive O(N^2) state count
 to O(N).
+
+Phase 2 then drops, one state at a time, each state that an older context
+already holds (IX-6 to IX-11).  This merge compares by equality rather
+than by dominance and needs no structural analysis, so it also covers
+shapes that absorption rejects.
 
 IX-1. Problem
 
@@ -1866,6 +1873,282 @@ nfa_absorb_contexts() traverses from tail (newest) to head (oldest).
 
 Since inspection starts from the newest context, the most recently started
 (= having the shortest match) context is absorbed first.
+
+IX-6. Problem: What Absorption Leaves
+
+Absorption needs a comparison point, and V-7 flags one only for certain
+shapes.  A pattern of any other shape gets no flag, and its contexts are
+never absorbed:
+
+  A B+ C, S U+ D+    a prefix before the repetition
+  (A | B)+ C         an alternation inside a group
+  A+? E              a reluctant quantifier
+  (A{2,3} B)+ C      min != max inside a group
+
+Such a pattern is back to the problem of IX-1.  Applying PATTERN (A B+ C)
+to N rows that all match A and B and never C leaves:
+
+  Context 1 (started at row 1): state at B, waiting for C
+  Context 2 (started at row 2): state at B, waiting for C
+  ...
+  Context N (started at row N): state at A
+
+Every row is matched against every context, although all but the last
+hold the same state: at B with count 1, where the count of an unbounded
+element stops (VI-1).
+
+IX-7. Solution: Cross-Context State Merge
+
+Key observation: under the prerequisites of IX-8, what a state can still
+match depends only on its elemIdx and counts, not on the context holding
+it or on the row where that context started.
+
+If an older context holds a state equal to one of a newer context, the
+newer copy is therefore redundant:
+
+  - If the older copy fails on some row, the newer copy would fail on
+    that row too.
+  - If the older copy reaches FIN, or is removed because a state that
+    outranks it reached FIN first (X-4(e)), the older context records a
+    match ending at or after the current row.  The newer context started
+    at or before the current row, so its start row lies inside that match
+    and nfa_prune_skipped_contexts() frees it before it can report a
+    match of its own (X-4(e), XI-2).
+  - If the older context is itself absorbed, merged or skipped on a later
+    row, the context that covers it takes its place in this argument.
+
+In every case the newer copy never decides a result.  nfa_merge_contexts()
+drops it, and frees a context left with neither states nor a recorded
+match.
+
+Worked example for PATTERN (A B+ C) over 5 rows (rows 1-4 match A and B,
+row 5 matches only C).  The states shown are those left by Phase 1:
+
+  After row 1:
+    Ctx_1 (started row 1): state at A with counts[0] = 1
+
+  After row 2:
+    Ctx_1: state at B with counts[0] = 1
+    Ctx_2 (started row 2): state at A with counts[0] = 1
+    -> Different elemIdx; nothing is equal.
+
+  After row 3:
+    Ctx_1: state at B with counts[0] = 1 (stays at Max(min, 1) = 1)
+    Ctx_2: state at B with counts[0] = 1
+    Ctx_3 (started row 3): state at A with counts[0] = 1
+    -> Ctx_2's state equals Ctx_1's and is dropped.
+    -> Ctx_2 has no states and no recorded match: freed (merged).
+
+  After row 4:
+    Ctx_1: state at B with counts[0] = 1
+    Ctx_3: state at B with counts[0] = 1
+    Ctx_4 (started row 4): state at A with counts[0] = 1
+    -> Ctx_3's state equals Ctx_1's and is dropped; Ctx_3 freed (merged).
+
+  After row 5:
+    Ctx_1: state at C with counts[0] = 1 (its B state failed)
+    Ctx_4, Ctx_5: no states (the row matches neither B nor A)
+    -> Phase 3 takes Ctx_1 to FIN: match of rows 1-5.
+    -> Ctx_4 and Ctx_5 start inside that match: freed (skipped, XI-2).
+
+The result is the one match of rows 1-5, as without the merge.  EXPLAIN
+ANALYZE reports 2 cross-merged states and 2 merged contexts (XIII-9), and
+a peak of 3 contexts where the run without the merge has 5.
+
+A context catches up with Ctx_1 on its second row and is merged there, so
+at most three contexts are live however long the run of rows is: Ctx_1,
+the one started on the previous row and the one just started.  Over 1000
+rows like those of IX-6 the peak is 3 contexts and 2000 states are created;
+without the merge the peak is 1001 contexts and 500501 states are created.
+
+IX-8. Merge Conditions
+
+Planner-time prerequisites (all must hold for the merge to be enabled):
+
+  (a) SKIP PAST LAST ROW.
+  (b) Unbounded frame (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING).
+  (c) No match_start_dependent navigation in DEFINE (see the table in
+      IX-3).
+
+These are the prerequisites of absorption (IX-3) and nothing else.
+buildRPRPattern() sets RPRPattern.isMergeable when they hold, before the
+structural analysis of V-7 and whatever its outcome, so isAbsorbable
+implies isMergeable.
+
+With (a)-(c) in force the key observation of IX-7 holds: a DEFINE result
+is cached per row and shared by every context, PREV and NEXT are relative
+to currentpos, and every context's frame ends at the partition end.
+
+Each prerequisite carries one step of the argument in IX-7.  The cases
+below break one each with PATTERN (A+ B).  In all three Ctx_1 and Ctx_2
+hold equal states at A after row 2, and dropping Ctx_2's would lose a
+match.  (With all three prerequisites met, row 2 reports nothing; A+ B
+is also absorbable, so there absorption frees Ctx_2 before the merge.)
+
+  (a) The older context's match must cover the newer context.  SKIP TO
+      NEXT ROW reports a match for every start row and prunes nothing.
+
+      Rows A, A, B with SKIP TO NEXT ROW: row 1 reports the match 1-3
+      and row 2 must still report the match 2-3.
+
+  (b) Equal states must read the same rows.  A bounded frame ends each
+      context at a row of its own.
+
+      Rows A, A, A, B with ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING:
+      Ctx_1's frame ends at row 3, before B, and it fails; Ctx_2's frame
+      reaches row 4 and it matches rows 2-4.
+
+  (c) Equal states must get the same DEFINE results.  A match_start
+      dependent variable is evaluated for each context against its own
+      matchStartRow.
+
+      A AS true, B AS v > FIRST(v), with v = 5, 1, 3: on row 3 B is
+      false for Ctx_1 (3 > 5) and true for Ctx_2 (3 > 1), which matches
+      rows 2-3.
+
+Runtime conditions ((1) and (2) per row, (3) per state):
+
+  (1) The pattern is marked as isMergeable
+  (2) At least two contexts hold states
+  (3) A context older than the state's own holds an equal state
+
+Equal condition (nfa_states_equal):
+
+  Same elemIdx and the same counts up to the depth of that element.
+  This is the comparison nfa_append_state_unique() makes within one
+  context (X-5), applied across contexts.  No element flag is involved,
+  so a state on any element can be merged, and the flags of IX-4 are not
+  consulted.  A recorded match in either context does not prevent the
+  drop; it only keeps an emptied context from being freed (IX-9).
+
+  Contexts that started on different rows mostly arrive at equal counts
+  because an unbounded quantifier's count stops at Max(min, 1) (VI-1):
+  in the example of IX-7, B+ keeps counts[0] = 1 in Ctx_1 on every row,
+  the value Ctx_2 reaches on its second row.  Paths of different lengths
+  that meet on one element, as in (A | A A) B C, do so as well.
+
+IX-9. Merge and Recorded Matches
+
+Absorption does not free a context that holds a recorded match (IX-2).
+The merge has no such exclusion, because the argument of IX-7 does not ask
+whether either context has recorded a match.  A state that remains beside
+a recorded match outranks that match and replaces it on reaching FIN
+(X-4(e)); the dropped copy would either have failed or have sat in a
+context that SKIP PAST LAST ROW frees.  So a context with a recorded match
+serves as a source of equal states, and as a target it loses its redundant
+states but keeps the match.
+
+Example: PATTERN (A (B C+ D)*) over 5 rows, where row 1 matches A, row 2
+A and B, row 3 B and C, and row 4 C (the contexts started at rows 3-5 fail
+on their first row).  The group is optional, so Ctx_1 and Ctx_2 each
+record a one-row match on their first row (1-1 and 2-2) and keep a state
+inside the group, which outranks it.  After row 4:
+
+    Ctx_1: match 1-1; state at C with count 1
+    Ctx_2: match 2-2; state at C with count 1
+    -> Ctx_2's state equals Ctx_1's and is dropped, although both
+       contexts hold a recorded match.
+    -> Ctx_2 has no states but keeps its match 2-2: not freed.
+
+If row 5 matches nothing, Ctx_1's state at C fails, as the dropped copy
+would have, and rows 1 and 2 report 1-1 and 2-2.  If row 5 matches D,
+Ctx_1 reaches FIN and replaces 1-1 with 1-5; Ctx_2 starts inside that
+match and is freed with its match 2-2 (skipped), as it would have been
+had it kept the copy.  Either way the result is that of a run without the
+merge, and EXPLAIN ANALYZE reports 1 cross-merged state and no merged
+context.
+
+IX-10. Merge Order and Cost
+
+ExecRPRProcessRow() calls nfa_merge_contexts() right after
+nfa_absorb_contexts() and before Phase 3, so the merge never compares a
+context absorption has freed, and the states it drops are never advanced.
+It traverses from head (oldest) to tail (newest).
+
+  if not pattern.isMergeable:
+      return
+  first = oldest context holding states
+  for ctx = first.next to tail:
+      if ctx has no states:
+          continue
+      for state in ctx.states:
+          for older = ctx.prev to head:
+              if older holds a state equal to state:
+                  free(state)  -- cross-merged
+                  break
+      if ctx has no states and no recorded match:
+          free(ctx)  -- merged
+
+Since a state is compared only with older contexts, a state held by several
+contexts survives only in the oldest of them.  A context that lost its
+last state in Phase 1 is not touched and is never counted as merged; it
+leaves as a failed, matched or skipped context (XIII-9).
+
+The search is linear: a state is compared with every state of every older
+context until an equal one is found, as nfa_append_state_unique() does
+within one context, so a row costs a number of comparisons quadratic in
+the number of live states.  Where the merge applies, the contexts it keeps
+are bounded by the pattern, not by the partition: by about the largest
+min of an unbounded quantifier, so S A{k,} B keeps about k contexts.
+Where counts never become equal the search finds nothing and is pure
+cost: a bounded quantifier's count is not stopped below max, so A{2,200} E
+over rows that match A and never E keeps about 200 contexts whose counts
+all differ, and drops no state.  Either way a large k makes the merge
+slower than no merge at all (A{2,2000} E, S A{1000,} B); a hash table on
+the state key would remove the quadratic factor.
+
+IX-11. Merge and Absorption
+
+The two reductions differ in what they compare and in what they free:
+
+                    Absorption                 Merge
+  ---------------------------------------------------------------------
+  Unit freed        a whole context            one state at a time; then
+                                               the context, if left with
+                                               neither states nor a match
+  Comparison        count-dominance (>=)       equality
+  Where             comparison points (V-7)    any element
+  Planner flag      isAbsorbable               isMergeable
+  Recorded match    context is not absorbed    does not block (IX-9)
+  EXPLAIN counter   absorbed                   cross-merged, merged
+
+Neither replaces the other.
+
+The merge covers the shapes V-7 rejects.  Peak contexts over 300 rows on
+which every variable but the last always matches and the last never does
+(without the merge each peak is 301, one context per row and the one
+created for the row after the last):
+
+  S U+ D+            3
+  A B C* D           4
+  (A | B)+ C         3
+  A+? E              2
+  (A{2,3} B)+ C      7
+
+Absorption covers what equality cannot.  Below min the counts of contexts
+that started on different rows differ; dominance accepts that and
+equality does not.  With rows that all match S and A and never E:
+
+  A{30,} E      absorbable: each new context is absorbed on its first
+                row, and 2 contexts are live at peak.
+  S A{30,} E    not absorbable: a context's count at A equals an older
+                one's only once it has reached 30, so about 30 contexts
+                stay live (EXPLAIN ANALYZE reports a peak of 32).
+
+The two also cooperate.  A context holding a non-absorbable state cannot
+be absorbed (IX-4); once the merge has dropped that state, the next row's
+nfa_update_absorption_flags() can find the context absorbable, if the
+states it has left all are.
+
+Example: PATTERN (A{30,} E | B C* F) over rows that all match A, B and C.
+Only the A{30,} E branch is absorbable.  A context holds a state at A and,
+from its second row on, a state at C with count 1.  The C state keeps the
+context from being absorbed, but it equals the oldest context's C state
+and the merge drops it on that second row.  On its third row the context
+holds only its state at A, whose count the oldest context's dominates,
+and is absorbed.  Over 60 such rows EXPLAIN ANALYZE reports 58
+cross-merged states, 57 absorbed contexts and a peak of 4 contexts.  The
+merge alone would hold each context until its count at A reached 30.
 
 Chapter X  Phase 3: Advance (Epsilon Transition Expansion)
 ============================================================================
@@ -2640,24 +2923,28 @@ XIII-9. NFA Counters Under EXPLAIN ANALYZE
 
 With ANALYZE, once the tuplestore exists, show_windowagg_info() (explain.c)
 adds the matcher's counters from the WindowAggState via show_rpr_nfa_stats().
-States: peak live, total created, and merged, the new states
-nfa_append_state_unique() discards as duplicates (X-5).  Contexts: peak live
-and total created, plus the outcome counters, which the code that frees a
-context updates; ExecRPRFreeContext() itself records no outcome.
-update_reduced_frame() counts the context whose result it registers as
-matched, with length matchEndRow - matchStartRow + 1 (0 for an empty match),
-or else as failed.  ExecRPRCleanupDeadContexts() counts a context that died
-without a recorded match as failed, unless it never processed its start row,
-as with one created for a row beyond the partition.  Absorption counts its
-context as absorbed (IX), and SKIP PAST LAST ROW counts the contexts it
-frees because they start inside a recorded match as skipped (XI-2).
-ExecRPRRecordContextFailure() reports a failure of length 1 as pruned and any
-other as mismatched, so the pruned counter is not SKIP pruning.  Every length
-but a match's is lastProcessedRow - matchStartRow + 1.  Matched, mismatched,
-absorbed and skipped carry min/max/avg lengths, shown only when the count is
-nonzero.  The text format folds these into the NFA States, NFA Contexts and
-NFA lines and prints the absorbed/skipped line only when either is nonzero;
-the other formats emit every count as its own property.
+States: peak live, total created, merged (the new states
+nfa_append_state_unique() discards as duplicates, X-5) and cross-merged (the
+states nfa_merge_contexts() drops because an older context holds an equal
+one).
+Contexts: peak live and total created, plus the outcome counters, which the
+code that frees a context updates; ExecRPRFreeContext() itself records no
+outcome.  update_reduced_frame() counts the context whose result it registers
+as matched, with length matchEndRow - matchStartRow + 1 (0 for an empty
+match), or else as failed.  ExecRPRCleanupDeadContexts() counts a context that
+died without a recorded match as failed, unless it never processed its start
+row, as with one created for a row beyond the partition.  Absorption counts
+its context as absorbed (IX), nfa_merge_contexts() counts a context it leaves
+with neither states nor a recorded match as merged, and SKIP PAST LAST ROW
+counts the contexts it frees because they start inside a recorded match as
+skipped (XI-2).  ExecRPRRecordContextFailure() reports a failure of length 1
+as pruned and any other as mismatched, so the pruned counter is not SKIP
+pruning.  Every length but a match's is lastProcessedRow - matchStartRow + 1.
+Matched, mismatched, absorbed and skipped carry min/max/avg lengths, shown
+only when the count is nonzero.  The text format folds these into the NFA
+States, NFA Contexts and NFA lines, adds cross-merged and merged only when
+nonzero, and prints the absorbed/skipped line only when either is nonzero; the
+other formats emit every count as its own property.
 
 Chapter XIV  Summary of Key Design Decisions
 ============================================================================
@@ -2720,7 +3007,7 @@ XIV-5. Execution Optimization Summary
 
     Significance: Reducing the element count directly shrinks the state
     space, decreasing the cost of all subsequent runtime phases (match,
-    absorb, advance).
+    absorb and merge, advance).
 
   -- Runtime: advance phase --
 
@@ -2821,6 +3108,17 @@ XIV-5. Execution Optimization Summary
     level, achieving O(n^2) -> O(n) time complexity. Without this,
     performance degrades sharply on long partitions.
 
+  (9) Cross-Context State Merge (IX-6 to IX-11)
+
+    After absorption, a state equal to one an older context holds is
+    dropped from the newer context, and a context left with neither
+    states nor a recorded match is freed.
+
+    Significance: Bounds the active contexts of patterns absorption
+    rejects -- a prefix before the repetition, an alternation inside a
+    group, a reluctant start -- turning their O(n^2) in the number of
+    rows into O(n) (limits in IX-10).
+
 Appendix A. Data Structure Relationship Diagram
 ============================================================================
 
@@ -2847,6 +3145,7 @@ Appendix A. Data Structure Relationship Diagram
          |--- varNames: char**
          |--- maxDepth: RPRDepth
          |--- isAbsorbable: bool
+         |--- isMergeable: bool
          |--- numElements: int
          +--- elements: RPRPatternElement[]  (flat array)
               |--- varId      (1B)

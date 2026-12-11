@@ -2749,10 +2749,14 @@ typedef struct WindowAggState
 	int64		nfaStatesMax;	/* peak active states */
 	int64		nfaStatesTotalCreated;	/* total states allocated */
 	int64		nfaStatesMerged;	/* states merged (deduplicated) */
+	int64		nfaStatesCrossMerged;	/* states dropped as equal to one in
+										 * an older context */
 	int64		nfaContextsActive;	/* current active contexts (internal) */
 	int64		nfaContextsMax; /* peak active contexts */
 	int64		nfaContextsTotalCreated;	/* total contexts allocated */
 	int64		nfaContextsAbsorbed;	/* contexts absorbed (optimization) */
+	int64		nfaContextsMerged;	/* contexts emptied by cross-context
+									 * merging */
 	int64		nfaContextsSkipped; /* contexts skipped (SKIP PAST LAST ROW) */
 	int64		nfaContextsPruned;	/* contexts pruned on first row */
 	int64		nfaMatchesSucceeded;	/* successful pattern matches */

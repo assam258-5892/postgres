@@ -766,6 +766,7 @@ _outRPRPattern(StringInfo str, const RPRPattern *node)
 	}
 
 	WRITE_BOOL_FIELD(isAbsorbable);
+	WRITE_BOOL_FIELD(isMergeable);
 }
 
 

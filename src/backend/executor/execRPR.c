@@ -99,6 +99,9 @@ static bool nfa_states_covered(RPRPattern *pattern, RPRNFAContext *older,
 							   RPRNFAContext *newer);
 static void nfa_try_absorb_context(WindowAggState *winstate, RPRNFAContext *ctx);
 static void nfa_absorb_contexts(WindowAggState *winstate);
+static bool nfa_state_held_by_older(WindowAggState *winstate,
+									RPRNFAContext *ctx, RPRNFAState *state);
+static void nfa_merge_contexts(WindowAggState *winstate);
 static void nfa_prune_skipped_contexts(WindowAggState *winstate,
 									   RPRNFAContext *ctx);
 
@@ -132,9 +135,10 @@ static void nfa_invalidate_dependent_vars(WindowAggState *winstate,
 
 /*
  * The engine runs three phases per row: match (evaluate VARs, prune dead
- * states), absorb (drop contexts an older context already covers), advance
- * (expand epsilon transitions until states park on VARs).  Per-element
- * advance behaviour, the absorption argument and the dual-flag contract are
+ * states), absorb and merge (drop contexts an older context already covers,
+ * then states an older context already holds), advance (expand epsilon
+ * transitions until states park on VARs).  Per-element advance behaviour,
+ * the absorption and merge arguments and the dual-flag contract are
  * documented in README.rpr chapters IX and X and in the RPRNFAContext
  * comment in nodes/execnodes.h.
  */
@@ -283,7 +287,9 @@ nfa_state_exit_to(WindowAggState *winstate, RPRNFAState *state, int depth,
 /*
  * nfa_states_equal
  *
- * Check if two states are equivalent (same elemIdx and counts).
+ * Check if two states are equivalent (same elemIdx and counts).  Used within
+ * one context by nfa_append_state_unique() and across contexts by
+ * nfa_merge_contexts().
  */
 static bool
 nfa_states_equal(WindowAggState *winstate, RPRNFAState *s1, RPRNFAState *s2)
@@ -763,6 +769,93 @@ nfa_absorb_contexts(WindowAggState *winstate)
 		 */
 		if (ctx->states != NULL)
 			nfa_try_absorb_context(winstate, ctx);
+	}
+}
+
+/*
+ * nfa_state_held_by_older
+ *
+ * Does a context older than ctx hold a state equal to state?
+ */
+static bool
+nfa_state_held_by_older(WindowAggState *winstate, RPRNFAContext *ctx,
+						RPRNFAState *state)
+{
+	for (RPRNFAContext *older = ctx->prev; older != NULL; older = older->prev)
+	{
+		for (RPRNFAState *s = older->states; s != NULL; s = s->next)
+		{
+			CHECK_FOR_INTERRUPTS();
+
+			if (nfa_states_equal(winstate, s, state))
+				return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * nfa_merge_contexts
+ *
+ * Drop each state of a newer context that equals a state of an older one,
+ * and free a context left with no states and no match.  Under the conditions
+ * isMergeable stands for, the newer copy never decides a result; see
+ * README.rpr IX-7.
+ */
+static void
+nfa_merge_contexts(WindowAggState *winstate)
+{
+	RPRNFAContext *ctx;
+	RPRNFAContext *next;
+
+	if (!winstate->rpPattern->isMergeable)
+		return;
+
+	/* Nothing to merge unless two contexts still hold states */
+	for (ctx = winstate->nfaContext; ctx != NULL; ctx = ctx->next)
+		if (ctx->states != NULL)
+			break;
+	if (ctx == NULL)
+		return;
+	for (next = ctx->next; next != NULL; next = next->next)
+		if (next->states != NULL)
+			break;
+	if (next == NULL)
+		return;
+
+	/* The first context holding states has nothing older to compare with */
+	for (ctx = ctx->next; ctx != NULL; ctx = next)
+	{
+		RPRNFAState **prevPtr = &ctx->states;
+		RPRNFAState *state;
+		RPRNFAState *nextState;
+
+		next = ctx->next;
+
+		if (ctx->states == NULL)
+			continue;
+
+		for (state = ctx->states; state != NULL; state = nextState)
+		{
+			nextState = state->next;
+
+			if (!nfa_state_held_by_older(winstate, ctx, state))
+			{
+				prevPtr = &state->next;
+				continue;
+			}
+
+			*prevPtr = nextState;
+			nfa_state_free(winstate, state);
+			winstate->nfaStatesCrossMerged++;
+		}
+
+		if (ctx->states == NULL && ctx->matchedState == NULL)
+		{
+			ExecRPRFreeContext(winstate, ctx);
+			winstate->nfaContextsMerged++;
+		}
 	}
 }
 
@@ -1884,7 +1977,8 @@ ExecRPRRecordContextFailure(WindowAggState *winstate, int64 failedLen)
  *
  * Process all contexts for one row:
  *   1. Match all contexts (convergence) - evaluate VARs, prune dead states
- *   2. Absorb redundant contexts - ideal timing after convergence
+ *   2. Absorb redundant contexts, then merge equal states across contexts -
+ *      ideal timing after convergence
  *   3. Advance all contexts (divergence) - create new states for next row
  */
 void
@@ -1973,6 +2067,13 @@ ExecRPRProcessRow(WindowAggState *winstate, int64 currentPos)
 	 */
 	nfa_update_absorption_flags(winstate);
 	nfa_absorb_contexts(winstate);
+
+	/*
+	 * Then drop the states that an older context already holds.  Absorption
+	 * goes first so that contexts it frees are never compared; the flags it
+	 * reads are recomputed from what is left on the next row.
+	 */
+	nfa_merge_contexts(winstate);
 
 	/*
 	 * Phase 3: Advance all contexts (divergence).  Create new states

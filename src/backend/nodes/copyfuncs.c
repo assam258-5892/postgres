@@ -192,6 +192,7 @@ _copyRPRPattern(const RPRPattern *from)
 		   from->numElements * sizeof(RPRPatternElement));
 
 	COPY_SCALAR_FIELD(isAbsorbable);
+	COPY_SCALAR_FIELD(isMergeable);
 
 	return newnode;
 }
