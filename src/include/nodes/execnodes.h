@@ -2575,14 +2575,48 @@ typedef enum WindowAggStatus
 /*
  * RPRNFAState - single NFA state for pattern matching
  *
- * counts[] tracks repetition counts at each nesting depth.
+ * stateNo numbers the element together with the counts of the element and
+ * its enclosing groups (see RPRStateBases()), so two states are equal
+ * exactly when their stateNo is.  elemIdx follows from it and is kept so
+ * the element need not be looked up.
  */
 typedef struct RPRNFAState
 {
 	struct RPRNFAState *next;	/* next state in linked list */
 	int16		elemIdx;		/* current pattern element index */
-	int32		counts[FLEXIBLE_ARRAY_MEMBER];	/* repetition counts by depth */
+	int64		stateNo;		/* element and counts, numbered */
 } RPRNFAState;
+
+/*
+ * RPRStateSet - sets of NFA state numbers sharing one structure
+ *
+ * Bitmap leaves of one cache line each under arrays of up to
+ * RPR_SET_FANOUT entries, as many levels of arrays as the numbering needs
+ * (none when one leaf covers it); see execRPR.c.  An entry of a lowest array
+ * holds one leaf per set, a way, so one walk reaches a number in every way.
+ * Arrays below the top and leaves are allocated when first reached.
+ * Clearing a way moves the leaves it filled, listed in its touched, to a
+ * free list for reuse, and so the arrays below the top which that leaves
+ * empty.
+ */
+#define RPR_SET_MAX_WAYS	2
+
+typedef struct RPRStateSet
+{
+	MemoryContext cxt;			/* holds the arrays and leaves */
+	void	   *root;			/* top array, or the leaf of each way */
+	int			levels;			/* levels of arrays above the leaves */
+	int			topEntries;		/* entries in the top array */
+	int			ways;			/* sets kept, at most RPR_SET_MAX_WAYS */
+	void	   *freeLeaves;		/* leaves ready for reuse */
+	void	   *freeArrays;		/* emptied arrays ready for reuse */
+	struct RPRSetTouched *touched[RPR_SET_MAX_WAYS];	/* lowest-array entries
+														 * filled since the last
+														 * clear */
+	int			ntouched[RPR_SET_MAX_WAYS]; /* entries in touched */
+	int			maxtouched[RPR_SET_MAX_WAYS];	/* allocated length of touched */
+	bool		rootDirty[RPR_SET_MAX_WAYS];	/* the only leaf has bits set */
+} RPRStateSet;
 
 /*
  * RPRNFAContext - context for NFA pattern matching execution
@@ -2608,6 +2642,8 @@ typedef struct RPRNFAContext
 
 	bool		matchUpdated;	/* matchedState was set or replaced during the
 								 * advance now running */
+	bool		lostToOlder;	/* a state was dropped as one an older context
+								 * already holds */
 } RPRNFAContext;
 
 /*
@@ -2711,7 +2747,13 @@ typedef struct WindowAggState
 								 * and no match since the last
 								 * ExecRPRCleanupDeadContexts() */
 	RPRNFAState *nfaStateFree;	/* recycled NFA state nodes */
-	Size		nfaStateSize;	/* pre-calculated RPRNFAState size */
+	RPRStateSet nfaSeen;		/* states the advancing context has reached,
+								 * and, when the pattern is mergeable, those
+								 * parked on this row by any context */
+	int64		nfaStepRow;		/* row nfaSeen's step way was built on, or
+								 * PG_INT64_MIN if it must be started afresh */
+	RPRNFAState *nfaStatesTail; /* last state of the list nfa_advance() is
+								 * building */
 	RPRVarMatch *nfaVarMatched; /* per-row tri-state cache: varMatched[varId]
 								 * for varId < list_length(defineClauseExprs),
 								 * evaluated lazily */
@@ -2737,6 +2779,7 @@ typedef struct WindowAggState
 	int64		nfaContextsTotalCreated;	/* total contexts allocated */
 	int64		nfaContextsSkipped; /* contexts skipped (SKIP PAST LAST ROW) */
 	int64		nfaContextsPruned;	/* contexts pruned on first row */
+	int64		nfaContextsMerged;	/* contexts left empty by merging */
 	int64		nfaMatchesSucceeded;	/* successful pattern matches */
 	int64		nfaMatchesFailed;	/* failed pattern matches */
 	NFALengthStats nfaMatchLen; /* successful match length stats */

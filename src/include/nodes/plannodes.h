@@ -1260,16 +1260,32 @@ typedef int32 RPRQuantity;		/* quantifier min/max */
 typedef int16 RPRElemIdx;		/* element array index */
 
 /*
- * RPRPatternElement - flat element for NFA pattern matching (16 bytes)
+ * RPRDivisor - a divisor with the multiplier and shift that divide by it:
+ * n / d == (n * magic) >> (64 + shift) for 0 <= n < 2^63 when d > 1.  See
+ * RPRDivisorInit().
+ */
+typedef struct RPRDivisor
+{
+	int64		d;				/* the divisor */
+	uint64		magic;			/* multiplier dividing by d */
+	int			shift;			/* extra right shift after the multiply */
+} RPRDivisor;
+
+/*
+ * RPRPatternElement - flat element for NFA pattern matching (48 bytes)
  *
- * Layout optimized for alignment (no padding holes):
+ * Layout optimized for alignment:
  *   varId(1) + depth(1) + flags(1) + reserved(1) + min(4) + max(4) + next(2) + jump(2)
+ *   + base(8) + radix(24, the last 4 padding)
+ *
+ * base and radix place the element's states in the state numbering and are
+ * set by RPRStateBases() once the rest of the pattern is final.
  *
  * reserved is padding and is not serialized: the round trip drops it.
- * _outRPRPattern() writes the other seven fields and _readRPRPattern() zeroes
- * this one, so that format string is the whole of what crosses.
- * _copyRPRPattern() memcpy()s the struct and therefore carries all eight.  A
- * field that takes this byte over has to join the seven first.
+ * _outRPRPattern() writes the other fields and _readRPRPattern() zeroes this
+ * one, so that format string is the whole of what crosses.
+ * _copyRPRPattern() memcpy()s the struct and therefore carries all of it.  A
+ * field that takes this byte over has to join the others first.
  */
 typedef struct RPRPatternElement
 {
@@ -1282,6 +1298,8 @@ typedef struct RPRPatternElement
 	RPRElemIdx	next;			/* next element index */
 	RPRElemIdx	jump;			/* ALT/SEP branch link; BEGIN: its END; END:
 								 * loop-back to first child */
+	int64		base;			/* first state number of the element */
+	RPRDivisor	radix;			/* RPRElemRadix() */
 } RPRPatternElement;
 
 /*
@@ -1306,10 +1324,22 @@ typedef struct RPRPattern
 	int			numVars;		/* number of pattern variables */
 	char	  **varNames;		/* array of variable names (DEFINE order
 								 * first) */
-	RPRDepth	maxDepth;		/* deepest group nesting depth plus one, i.e.
-								 * the length of a state's counts[] */
 	int			numElements;	/* number of elements */
 	RPRPatternElement *elements;	/* array of pattern elements */
+
+	/*
+	 * A state is numbered by its element and the counts of the element and
+	 * its enclosing groups; see RPRStateBases().  numStates is the size of
+	 * that numbering, checked against overflow when the pattern is built.
+	 */
+	int64		numStates;		/* number of distinct NFA states */
+
+	/*
+	 * Contexts started at different rows may share equal states: SKIP PAST
+	 * LAST ROW, a frame running to the partition end, and no DEFINE that
+	 * reads the match start.
+	 */
+	bool		isMergeable;
 } RPRPattern;
 
 /* ----------------

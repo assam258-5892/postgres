@@ -172,7 +172,6 @@ _copyRPRPattern(const RPRPattern *from)
 	RPRPattern *newnode = makeNode(RPRPattern);
 
 	COPY_SCALAR_FIELD(numVars);
-	COPY_SCALAR_FIELD(maxDepth);
 	COPY_SCALAR_FIELD(numElements);
 
 	/* Deep copy the varNames array (DEFINE clause is required) */
@@ -184,12 +183,15 @@ _copyRPRPattern(const RPRPattern *from)
 	/*
 	 * Deep copy the elements array (always has at least one element + FIN).
 	 * This carries the whole struct, reserved byte included, where out/read
-	 * carry seven fields and zero that byte -- see RPRPatternElement.
+	 * zero that byte -- see RPRPatternElement.
 	 */
 	Assert(from->numElements >= 2);
 	newnode->elements = palloc_array(RPRPatternElement, from->numElements);
 	memcpy(newnode->elements, from->elements,
 		   from->numElements * sizeof(RPRPatternElement));
+
+	COPY_SCALAR_FIELD(numStates);
+	COPY_SCALAR_FIELD(isMergeable);
 
 	return newnode;
 }

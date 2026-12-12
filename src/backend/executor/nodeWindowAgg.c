@@ -1619,6 +1619,7 @@ release_partition(WindowAggState *winstate)
 	winstate->nfaLastProcessedRow = -1;
 	winstate->nfaStatesActive = 0;
 	winstate->nfaContextsActive = 0;
+	winstate->nfaStepRow = PG_INT64_MIN;
 
 	/* Invalidate the nav slot position cache for the new partition. */
 	winstate->nav_slot_pos = -1;
@@ -3121,8 +3122,7 @@ ExecInitWindowAgg(WindowAgg *node, EState *estate, int eflags)
 		winstate->nfaContextTail = NULL;
 		winstate->nfaContextFree = NULL;
 		winstate->nfaStateFree = NULL;
-		winstate->nfaStateSize = offsetof(RPRNFAState, counts) +
-			sizeof(int32) * node->rpPattern->maxDepth;
+		ExecRPRInitStates(winstate);
 
 		/*
 		 * Allocate the per-row varMatched cache.  varNames are built in
@@ -3161,6 +3161,7 @@ ExecInitWindowAgg(WindowAgg *node, EState *estate, int eflags)
 		winstate->nfaContextsSkipped = 0;
 		winstate->nfaContextsPruned = 0;
 		winstate->nfaMaybeDead = false;
+		winstate->nfaContextsMerged = 0;
 		winstate->nfaMatchesSucceeded = 0;
 		winstate->nfaMatchesFailed = 0;
 

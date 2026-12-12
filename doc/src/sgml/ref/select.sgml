@@ -1188,6 +1188,11 @@ DEFINE <replaceable class="parameter">definition_variable_name</replaceable> AS 
     for each alternation plus one for each of its alternatives, and one
     more for the pattern as a whole.  A larger pattern is rejected with
     an error.
+    Nested quantifiers have a limit of their own: each nested group
+    multiplies the number of repetition counts to keep track of, and a
+    pattern that needs more than 2<superscript>63</superscript>-1
+    combinations is rejected.  Only very large bounds nested several deep,
+    or some sixty nested quantified groups, reach it.
    </para>
 
    <para>

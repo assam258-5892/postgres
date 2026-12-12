@@ -558,13 +558,27 @@ _readExtensibleNode(ReadNodeContext *ctx)
 	READ_DONE();
 }
 
+/* What outRPRDivisor() wrote */
+static void
+readRPRDivisor(ReadNodeContext *ctx, RPRDivisor *div)
+{
+	const char *token;
+	int			length;
+
+	token = pg_strtok(ctx, &length);
+	div->d = strtoi64(token, NULL, 10);
+	token = pg_strtok(ctx, &length);
+	div->magic = strtou64(token, NULL, 10);
+	token = pg_strtok(ctx, &length);
+	div->shift = atoi(token);
+}
+
 static RPRPattern *
 _readRPRPattern(ReadNodeContext *ctx)
 {
 	READ_LOCALS(RPRPattern);
 
 	READ_INT_FIELD(numVars);
-	READ_INT_FIELD(maxDepth);
 	READ_INT_FIELD(numElements);
 
 	/*
@@ -609,7 +623,7 @@ _readRPRPattern(ReadNodeContext *ctx)
 					jump;
 		unsigned int flags;		/* written with %u, unlike the others */
 
-		/* Parse "(varId depth flags min max next jump)" */
+		/* Parse "(varId depth flags min max next jump base radix)" */
 		token = pg_strtok(ctx, &length);
 		varId = atoi(token);
 		token = pg_strtok(ctx, &length);
@@ -624,6 +638,9 @@ _readRPRPattern(ReadNodeContext *ctx)
 		next = atoi(token);
 		token = pg_strtok(ctx, &length);
 		jump = atoi(token);
+		token = pg_strtok(ctx, &length);
+		elem->base = strtoi64(token, NULL, 10);
+		readRPRDivisor(ctx, &elem->radix);
 		token = pg_strtok(ctx, &length);	/* get ')' */
 		if (token == NULL || token[0] != ')')
 			elog(ERROR, "unterminated element in RPRPattern");
@@ -644,6 +661,9 @@ _readRPRPattern(ReadNodeContext *ctx)
 				elog(ERROR, "unexpected end of RPRPattern elements");
 		}
 	}
+
+	READ_INT64_FIELD(numStates);
+	READ_BOOL_FIELD(isMergeable);
 
 	READ_DONE();
 }

@@ -78,10 +78,16 @@ nfa_mark_group_entered(WindowAggState *winstate, RPRPatternElement *begin)
 static RPRNFAState *nfa_state_make(WindowAggState *winstate);
 static void nfa_state_free(WindowAggState *winstate, RPRNFAState *state);
 static void nfa_state_free_list(WindowAggState *winstate, RPRNFAState *list);
-static RPRNFAState *nfa_state_clone(WindowAggState *winstate, int16 elemIdx,
-									int32 *counts);
-static bool nfa_states_equal(WindowAggState *winstate, RPRNFAState *s1,
-							 RPRNFAState *s2);
+static RPRNFAState *nfa_state_clone(WindowAggState *winstate,
+									RPRNFAState *src);
+static int32 nfa_state_count(WindowAggState *winstate, RPRNFAState *state);
+static void nfa_state_set_count(WindowAggState *winstate, RPRNFAState *state,
+								int32 count);
+static void nfa_state_move(WindowAggState *winstate, RPRNFAState *state,
+						   int16 targetIdx);
+static void nfa_set_init(RPRStateSet *set, int64 numStates, int ways);
+static void nfa_set_clear(RPRStateSet *set, int way);
+static void nfa_sets_begin(WindowAggState *winstate, int64 currentPos);
 static void nfa_append_state_unique(WindowAggState *winstate,
 									RPRNFAContext *ctx, RPRNFAState *state);
 static void nfa_add_matched_state(WindowAggState *winstate, RPRNFAContext *ctx,
@@ -150,11 +156,11 @@ nfa_state_make(WindowAggState *winstate)
 	else
 	{
 		/* Allocate in partition context for proper lifetime */
-		state = MemoryContextAlloc(winstate->partcontext, winstate->nfaStateSize);
+		state = MemoryContextAlloc(winstate->partcontext, sizeof(RPRNFAState));
 	}
 
-	/* Initialize entire state to zero */
-	memset(state, 0, winstate->nfaStateSize);
+	/* Zero is element 0 with every count at zero, since its base is 0 */
+	memset(state, 0, sizeof(RPRNFAState));
 
 	/* Update statistics */
 	winstate->nfaStatesActive++;
@@ -203,110 +209,457 @@ nfa_state_free_list(WindowAggState *winstate, RPRNFAState *list)
 /*
  * nfa_state_clone
  *
- * Clone a state from the given elemIdx and counts.
+ * Copy src: same element, same counts.  Callers move the copy from there.
  *
  * Caller is responsible for linking the returned state.
  */
 static RPRNFAState *
-nfa_state_clone(WindowAggState *winstate, int16 elemIdx,
-				int32 *counts)
+nfa_state_clone(WindowAggState *winstate, RPRNFAState *src)
 {
-	RPRPattern *pattern = winstate->rpPattern;
-	int			maxDepth = pattern->maxDepth;
 	RPRNFAState *state = nfa_state_make(winstate);
 
-	state->elemIdx = elemIdx;
-	/* Every reachable caller passes a live state's counts; maxDepth >= 1. */
-	Assert(counts != NULL && maxDepth > 0);
-	memcpy(state->counts, counts, sizeof(int32) * maxDepth);
+	state->elemIdx = src->elemIdx;
+	state->stateNo = src->stateNo;
 
 	return state;
 }
 
 /*
+ * nfa_div
+ *
+ * n / div->d for 0 <= n < 2^63, by multiplying with the reciprocal computed
+ * in RPRDivisorInit().
+ */
+static inline int64
+nfa_div(const RPRDivisor *div, int64 n)
+{
+	Assert(n >= 0);
+#ifdef HAVE_INT128
+	if (div->d == 1)
+		return n;
+	return (int64) ((uint64) (((uint128) (uint64) n * div->magic) >> 64) >>
+					div->shift);
+#else
+	return n / div->d;
+#endif
+}
+
+/*
+ * nfa_state_count
+ *
+ * The state's own count: the count of its VAR, or of the group whose BEGIN
+ * or END it sits on.  It is the least significant digit of the state's
+ * number within its element's block (see RPRStateBases()).
+ */
+static int32
+nfa_state_count(WindowAggState *winstate, RPRNFAState *state)
+{
+	RPRPatternElement *elem = &winstate->rpPattern->elements[state->elemIdx];
+	int64		n = state->stateNo - elem->base;
+
+	return (int32) (n - nfa_div(&elem->radix, n) * elem->radix.d);
+}
+
+/*
+ * nfa_state_set_count
+ *
+ * Replace the state's own count.
+ */
+static void
+nfa_state_set_count(WindowAggState *winstate, RPRNFAState *state, int32 count)
+{
+	Assert(count >= 0 &&
+		   count < winstate->rpPattern->elements[state->elemIdx].radix.d);
+	state->stateNo += count - nfa_state_count(winstate, state);
+}
+
+/*
+ * nfa_state_move
+ *
+ * Put the state on targetIdx, carrying the enclosing groups' counts over.
+ *
+ * Only a group adds a level, so the target is one level in (a group's body,
+ * entered from its BEGIN or looped back to from its END), on the same level,
+ * or one level out (the END closing the source's group).  Going in, the
+ * source's own count, the group's, becomes the innermost enclosing count and
+ * the target's own starts at zero.  On the same level the source's own count
+ * is dropped and the target's starts at zero.  Going out, the source's own
+ * count is dropped and the group's count becomes the END's own.
+ */
+static void
+nfa_state_move(WindowAggState *winstate, RPRNFAState *state, int16 targetIdx)
+{
+	RPRPatternElement *elements = winstate->rpPattern->elements;
+	RPRPatternElement *src = &elements[state->elemIdx];
+	RPRPatternElement *dst = &elements[targetIdx];
+	int64		n = state->stateNo - src->base;
+
+	if (dst->depth == src->depth + 1)
+	{
+		Assert(RPRElemIsBegin(src) || RPRElemIsEnd(src));
+		n *= dst->radix.d;
+	}
+	else if (dst->depth == src->depth)
+		n = nfa_div(&src->radix, n) * dst->radix.d;
+	else
+	{
+		Assert(dst->depth + 1 == src->depth && RPRElemIsEnd(dst));
+		n = nfa_div(&src->radix, n);
+	}
+
+	state->elemIdx = targetIdx;
+	state->stateNo = dst->base + n;
+}
+
+/*
  * nfa_state_exit_to
  *
- * Move state out of the construct owning depth and onto targetIdx, then
+ * Move state out of its construct and onto targetIdx, then
  * return the target element.  Callers route from there.
  *
  * Centralizes two conventions whose violations are silent:
  *
- * - Count-clear: zero the exited depth slot so the next occupant enters at
- *   zero (asserted on entry by nfa_advance_begin/nfa_route_to_elem).
+ * - Count-clear: the exited construct's count does not travel with the
+ *   state, so the next occupant of that level enters at zero (asserted on
+ *   entry by nfa_advance_begin/nfa_route_to_elem).
  * - Arrival increment: landing on an END completes one iteration (the count
  *   stops growing where RPRCountIncrement() says).
  */
 static RPRPatternElement *
-nfa_state_exit_to(WindowAggState *winstate, RPRNFAState *state, int depth,
+nfa_state_exit_to(WindowAggState *winstate, RPRNFAState *state,
 				  int16 targetIdx)
 {
 	RPRPattern *pattern = winstate->rpPattern;
 	RPRPatternElement *targetElem;
 
-	state->counts[depth] = 0;
-	state->elemIdx = targetIdx;
+	nfa_state_move(winstate, state, targetIdx);
 	targetElem = &pattern->elements[targetIdx];
 
 	if (RPRElemIsEnd(targetElem))
 	{
-		RPRCountIncrement(targetElem, state->counts[targetElem->depth]);
-		Assert(RPRElemWithinMax(targetElem, state->counts[targetElem->depth]));
+		int32		count = nfa_state_count(winstate, state);
+
+		RPRCountIncrement(targetElem, count);
+		Assert(RPRElemWithinMax(targetElem, count));
+		nfa_state_set_count(winstate, state, count);
 	}
 
 	return targetElem;
 }
 
 /*
- * nfa_states_equal
+ * State sets
  *
- * Check if two states are equivalent (same elemIdx and counts).
+ * Two states are equal exactly when their numbers are: the number covers the
+ * element and the counts of the element and its enclosing groups, and
+ * nothing else, since a construct's count leaves the number when the state
+ * exits it.  That is nearly as fine as the future it stands for because of
+ * where RPRCountIncrement() stops counting.  An unbounded quantifier's count
+ * stops at Max(min, 1): RPRElemCanLoop() holds for every count and
+ * RPRElemCanExit() for every count >= min, so two states that differ only
+ * above min behave identically from here on, and the clamp makes them equal.
+ * The floor of 1 keeps count 0 apart from count 1 for a min-0 quantifier; no
+ * reader decides on that difference.  Every reader of a count that decides
+ * something is unaffected by the clamp: RPRElemCanLoop/CanExit (constant above
+ * min, and the clamp never lowers a count below min), the cycle guard in
+ * nfa_advance_state() (CanExit, and below min counts still advance one by
+ * one), the count-clear asserts (read 0 only), and the RPRElemWithinMax()
+ * asserts (always true for an unbounded element).  Without the clamp a
+ * diverging unbounded pattern that never reaches FIN, (A{2,} B)+ C with C
+ * never true for instance, keeps O(n^2) states that differ only above min.
+ *
+ * A set keeps a bitmap leaf of exactly one cache line per RPR_SET_LEAF_STATES
+ * consecutive numbers.  When one leaf covers the numbering, the set is that
+ * leaf.  Otherwise leaves hang off arrays of up to RPR_SET_FANOUT entries:
+ * one array while the leaves number at most RPR_SET_FANOUT, a second level
+ * of arrays beyond that, and so on.  The top array has only as many entries
+ * as the numbering needs; arrays below it and leaves are allocated when
+ * first reached.  A set remembers the lowest-array entries it filled: it is
+ * cleared by unhooking those leaves onto a free list, from which they are
+ * taken again, wiped, as entries are filled.  An array below the top left
+ * with no entry in use is unhooked onto a free list as well, so the arrays
+ * kept follow the states held at once, not the numbers passed through.
  */
-static bool
-nfa_states_equal(WindowAggState *winstate, RPRNFAState *s1, RPRNFAState *s2)
+#define RPR_SET_LEAF_STATES	(PG_CACHE_LINE_SIZE * BITS_PER_BYTE)
+#define RPR_SET_LEAF_WORDS	(RPR_SET_LEAF_STATES / BITS_PER_BITMAPWORD)
+#define RPR_SET_FANOUT_BITS	10
+#define RPR_SET_FANOUT		(1 << RPR_SET_FANOUT_BITS)
+
+/* The ways of nfaSeen */
+#define RPR_SEEN_CTX		0	/* reached by the advancing context */
+#define RPR_SEEN_STEP		1	/* parked on this row by any context */
+
+typedef union RPRSetLeaf
 {
-	RPRPattern *pattern = winstate->rpPattern;
-	RPRPatternElement *elem;
-	int			compareDepth;
+	bitmapword	bits[RPR_SET_LEAF_WORDS];
+	union RPRSetLeaf *nextFree;
+} RPRSetLeaf;
 
-	if (s1->elemIdx != s2->elemIdx)
-		return false;
+/* An array; nused lets one below the top be reused once it is empty */
+typedef struct RPRSetArray
+{
+	struct RPRSetArray *parent; /* array above, or the next free array */
+	void	  **slot;			/* entry of parent holding it, NULL at the top */
+	int			nused;			/* entries that are not NULL */
+	void	   *entries[FLEXIBLE_ARRAY_MEMBER];
+} RPRSetArray;
 
-	/*
-	 * Compare counts up to current element's depth.  Two states sharing
-	 * elemIdx are equivalent iff every enclosing-or-current depth count
-	 * matches.
-	 *
-	 * The +1 is the slot arithmetic: comparing through depth N requires
-	 * counts[0..N], i.e., N+1 entries.  Deeper slots (counts[d] with d >
-	 * elem->depth) are excluded because they hold scratch state from inner
-	 * groups.  Per the count-clear policy such a slot is zeroed when its
-	 * owning element exits (see nfa_advance_var), so it must not participate
-	 * in equivalence judgment.
-	 *
-	 * The comparison is nearly as fine as the future it stands for because of
-	 * where RPRCountIncrement() stops counting.  An unbounded quantifier's
-	 * count stops at Max(min, 1): RPRElemCanLoop() holds for every count and
-	 * RPRElemCanExit() for every count >= min, so two states that differ only
-	 * above min behave identically from here on, and the clamp makes them
-	 * compare equal.  The floor of 1 keeps count 0 apart from count 1 for a
-	 * min-0 quantifier; no reader decides on that difference.  Every reader
-	 * of counts[] that decides something is unaffected by the clamp:
-	 * RPRElemCanLoop/CanExit (constant above min, and the clamp never lowers
-	 * a count below min), the cycle guard in nfa_advance_state() (CanExit,
-	 * and below min counts still advance one by one), the count-clear asserts
-	 * (read 0 only), and the RPRElemWithinMax() asserts (always true for an
-	 * unbounded element).  Without the clamp a diverging unbounded pattern
-	 * that never reaches FIN, (A{2,} B)+ C with C never true for instance,
-	 * keeps O(n^2) states that differ only above min, each rechecked by the
-	 * linear scan of nfa_append_state_unique().
-	 */
-	elem = &pattern->elements[s1->elemIdx];
-	compareDepth = elem->depth + 1;
+/* A lowest-array entry a way filled, and the array it is in */
+typedef struct RPRSetTouched
+{
+	RPRSetLeaf **slot;
+	RPRSetArray *array;
+} RPRSetTouched;
 
-	if (memcmp(s1->counts, s2->counts, sizeof(int32) * compareDepth) != 0)
-		return false;
+#define RPR_SET_ARRAY_SIZE(n) \
+	(offsetof(RPRSetArray, entries) + sizeof(void *) * (n))
 
-	return true;
+/* An empty leaf, from the free list if it has one */
+static RPRSetLeaf *
+nfa_set_get_leaf(RPRStateSet *set)
+{
+	RPRSetLeaf *leaf = (RPRSetLeaf *) set->freeLeaves;
+
+	if (leaf != NULL)
+		set->freeLeaves = leaf->nextFree;
+	else
+		leaf = MemoryContextAllocAligned(set->cxt, sizeof(RPRSetLeaf),
+										 PG_CACHE_LINE_SIZE, 0);
+	memset(leaf, 0, sizeof(RPRSetLeaf));
+	return leaf;
+}
+
+/*
+ * Hook an empty array below the top into slot of parent.  One from the free
+ * list has every entry NULL already.  Every such array has room for a lowest
+ * array's entries, so that one free list serves all levels.
+ */
+static RPRSetArray *
+nfa_set_get_array(RPRStateSet *set, RPRSetArray *parent, void **slot)
+{
+	RPRSetArray *array = (RPRSetArray *) set->freeArrays;
+
+	if (array != NULL)
+		set->freeArrays = array->parent;
+	else
+		array = MemoryContextAllocZero(set->cxt,
+									   RPR_SET_ARRAY_SIZE(set->ways *
+														  RPR_SET_FANOUT));
+	Assert(array->nused == 0);
+	array->parent = parent;
+	array->slot = slot;
+	parent->nused++;
+	*slot = array;
+	return array;
+}
+
+/*
+ * Give up one entry of array.  An array below the top left empty goes to the
+ * free list, which gives up its parent's entry in turn.
+ */
+static inline void
+nfa_set_release_entry(RPRStateSet *set, RPRSetArray *array)
+{
+	while (--array->nused == 0 && array->slot != NULL)
+	{
+		RPRSetArray *parent = array->parent;
+
+		*array->slot = NULL;
+		array->parent = (RPRSetArray *) set->freeArrays;
+		set->freeArrays = array;
+		array = parent;
+	}
+}
+
+/*
+ * nfa_set_init
+ *
+ * Set up ways empty sets for state numbers 0 .. numStates - 1.  The sets
+ * share the arrays: an entry of a lowest array holds one leaf pointer per
+ * way, so one walk finds a number in all of them.
+ */
+static void
+nfa_set_init(RPRStateSet *set, int64 numStates, int ways)
+{
+	uint64		units = (uint64) (numStates - 1) / RPR_SET_LEAF_STATES + 1;
+
+	Assert(ways >= 1 && ways <= RPR_SET_MAX_WAYS);
+	set->ways = ways;
+
+	set->cxt = AllocSetContextCreate(CurrentMemoryContext, "RPR state set",
+									 ALLOCSET_DEFAULT_SIZES);
+	set->levels = 0;
+	set->topEntries = 0;
+	set->freeLeaves = NULL;
+	set->freeArrays = NULL;
+	for (int w = 0; w < RPR_SET_MAX_WAYS; w++)
+	{
+		set->ntouched[w] = 0;
+		set->maxtouched[w] = 0;
+		set->touched[w] = NULL;
+		set->rootDirty[w] = false;
+	}
+
+	/* Each level of arrays divides the leaves among RPR_SET_FANOUT entries */
+	while (units > 1)
+	{
+		set->topEntries = (int) Min(units, RPR_SET_FANOUT);
+		units = (units - 1) / RPR_SET_FANOUT + 1;
+		set->levels++;
+	}
+
+	if (set->levels == 0)
+	{
+		RPRSetLeaf **root = MemoryContextAlloc(set->cxt,
+											   sizeof(RPRSetLeaf *) * ways);
+
+		for (int w = 0; w < ways; w++)
+			root[w] = nfa_set_get_leaf(set);
+		set->root = root;
+	}
+	else
+	{
+		set->root = MemoryContextAllocZero(set->cxt,
+										   RPR_SET_ARRAY_SIZE((set->levels == 1 ? ways : 1) *
+															  set->topEntries));
+		for (int w = 0; w < ways; w++)
+		{
+			set->maxtouched[w] = 64;
+			set->touched[w] = MemoryContextAlloc(set->cxt,
+												 sizeof(RPRSetTouched) *
+												 set->maxtouched[w]);
+		}
+	}
+}
+
+/*
+ * nfa_set_clear
+ *
+ * Empty one way: wipe its only leaf, or move the leaves filled in since the
+ * last clear to the free list, and with them the arrays that leaves empty.
+ */
+static void
+nfa_set_clear(RPRStateSet *set, int way)
+{
+	if (set->levels == 0)
+	{
+		if (set->rootDirty[way])
+		{
+			memset(((RPRSetLeaf **) set->root)[way], 0, sizeof(RPRSetLeaf));
+			set->rootDirty[way] = false;
+		}
+		return;
+	}
+
+	for (int i = 0; i < set->ntouched[way]; i++)
+	{
+		RPRSetTouched *touched = &set->touched[way][i];
+
+		(*touched->slot)->nextFree = (RPRSetLeaf *) set->freeLeaves;
+		set->freeLeaves = *touched->slot;
+		*touched->slot = NULL;
+		nfa_set_release_entry(set, touched->array);
+	}
+	set->ntouched[way] = 0;
+}
+
+/*
+ * nfa_set_entry
+ *
+ * The lowest-array entry holding n, its leaf pointers one per way.  *array is
+ * set to the lowest array, or to NULL when the set is one leaf.
+ */
+static inline RPRSetLeaf **
+nfa_set_entry(RPRStateSet *set, int64 n, RPRSetArray **array)
+{
+	uint64		unit = (uint64) n / RPR_SET_LEAF_STATES;
+	RPRSetArray *node;
+
+	*array = NULL;
+	if (set->levels == 0)
+		return (RPRSetLeaf **) set->root;
+
+	/* Walk the upper arrays, hooking in those missing */
+	node = (RPRSetArray *) set->root;
+	for (int level = set->levels; level > 1; level--)
+	{
+		int			shift = RPR_SET_FANOUT_BITS * (level - 1);
+		void	  **child = &node->entries[unit >> shift];
+
+		unit &= ((uint64) 1 << shift) - 1;
+		if (*child == NULL)
+			(void) nfa_set_get_array(set, node, child);
+		node = (RPRSetArray *) *child;
+	}
+
+	*array = node;
+	return (RPRSetLeaf **) &node->entries[unit * set->ways];
+}
+
+/*
+ * nfa_set_test_and_add
+ *
+ * Add n, found at entry of array, to one way, and report whether it was
+ * there already.
+ */
+static inline bool
+nfa_set_test_and_add(RPRStateSet *set, RPRSetArray *array,
+					 RPRSetLeaf **entry, int way, int64 n)
+{
+	int			bit = (int) ((uint64) n % RPR_SET_LEAF_STATES);
+	RPRSetLeaf *leaf;
+	bitmapword	mask;
+
+	if (set->levels == 0)
+		set->rootDirty[way] = true;
+	else if (entry[way] == NULL)
+	{
+		if (set->ntouched[way] == set->maxtouched[way])
+		{
+			set->maxtouched[way] *= 2;
+			set->touched[way] = repalloc(set->touched[way],
+										 sizeof(RPRSetTouched) *
+										 set->maxtouched[way]);
+		}
+		set->touched[way][set->ntouched[way]].slot = &entry[way];
+		set->touched[way][set->ntouched[way]++].array = array;
+		array->nused++;
+		entry[way] = nfa_set_get_leaf(set);
+	}
+	leaf = entry[way];
+
+	mask = (bitmapword) 1 << BITNUM(bit);
+	if (leaf->bits[WORDNUM(bit)] & mask)
+		return true;
+	leaf->bits[WORDNUM(bit)] |= mask;
+	return false;
+}
+
+/*
+ * nfa_sets_begin
+ *
+ * Start the sets for the context about to advance.
+ *
+ * The context way of nfaSeen holds the states this context has parked in
+ * this advance.  When the pattern is mergeable, the step way also spans the
+ * contexts advanced earlier on the same row, oldest first, so a state an
+ * older context already parked is dropped from the newer one: equal states
+ * have equal futures under the conditions isMergeable stands for.  Anything
+ * else starts the step way afresh.
+ */
+static void
+nfa_sets_begin(WindowAggState *winstate, int64 currentPos)
+{
+	nfa_set_clear(&winstate->nfaSeen, RPR_SEEN_CTX);
+
+	if (!winstate->rpPattern->isMergeable)
+		return;
+
+	if (winstate->nfaStepRow != currentPos)
+	{
+		nfa_set_clear(&winstate->nfaSeen, RPR_SEEN_STEP);
+		winstate->nfaStepRow = currentPos;
+	}
 }
 
 /*
@@ -321,8 +674,9 @@ static void
 nfa_append_state_unique(WindowAggState *winstate, RPRNFAContext *ctx,
 						RPRNFAState *state)
 {
-	RPRNFAState *s;
-	RPRNFAState *tail = NULL;
+	RPRSetArray *array;
+	RPRSetLeaf **entry;
+	bool		duplicate = false;
 
 	/*
 	 * Nothing is parked once this advance has recorded: a state kept here
@@ -331,30 +685,38 @@ nfa_append_state_unique(WindowAggState *winstate, RPRNFAContext *ctx,
 	 */
 	Assert(!ctx->matchUpdated);
 
-	/* Check for duplicate and find tail */
-	for (s = ctx->states; s != NULL; s = s->next)
+	/*
+	 * A state this context reached first outranks this one, and so does one
+	 * an older context parked on this row.  A state found only in the step
+	 * set is one of the latter.
+	 */
+	entry = nfa_set_entry(&winstate->nfaSeen, state->stateNo, &array);
+	if (nfa_set_test_and_add(&winstate->nfaSeen, array, entry, RPR_SEEN_CTX,
+							 state->stateNo))
+		duplicate = true;
+	else if (winstate->rpPattern->isMergeable &&
+			 nfa_set_test_and_add(&winstate->nfaSeen, array, entry,
+								  RPR_SEEN_STEP, state->stateNo))
 	{
-		CHECK_FOR_INTERRUPTS();
+		duplicate = true;
+		ctx->lostToOlder = true;
+	}
 
-		if (nfa_states_equal(winstate, s, state))
-		{
-			/*
-			 * Duplicate found - existing has better lexical order, discard
-			 * new
-			 */
-			nfa_state_free(winstate, state);
-			winstate->nfaStatesMerged++;
-			return;
-		}
-		tail = s;
+	if (duplicate)
+	{
+		/* The existing state has better lexical order; discard the new one */
+		nfa_state_free(winstate, state);
+		winstate->nfaStatesMerged++;
+		return;
 	}
 
 	/* No duplicate, add at end */
 	state->next = NULL;
-	if (tail == NULL)
+	if (winstate->nfaStatesTail == NULL)
 		ctx->states = state;
 	else
-		tail->next = state;
+		winstate->nfaStatesTail->next = state;
+	winstate->nfaStatesTail = state;
 }
 
 /*
@@ -418,6 +780,7 @@ nfa_context_make(WindowAggState *winstate)
 	ctx->lastProcessedRow = -1;
 	ctx->matchedState = NULL;
 	ctx->matchUpdated = false;
+	ctx->lostToOlder = false;
 
 	/* Update statistics */
 	winstate->nfaContextsActive++;
@@ -611,7 +974,6 @@ nfa_match(WindowAggState *winstate, RPRNFAContext *ctx, RPRVarMatch *varMatched,
 	for (state = ctx->states; state != NULL; state = nextState)
 	{
 		RPRPatternElement *elem = &elements[state->elemIdx];
-		int			depth;
 		int32		count;
 
 		CHECK_FOR_INTERRUPTS();
@@ -637,19 +999,18 @@ nfa_match(WindowAggState *winstate, RPRNFAContext *ctx, RPRVarMatch *varMatched,
 
 		prevPtr = &state->next;
 
-		depth = elem->depth;
-		count = state->counts[depth];
+		count = nfa_state_count(winstate, state);
 
 		/*
 		 * Count the match.  An unbounded VAR's count stops at Max(min, 1),
-		 * past which the value no longer matters; see nfa_states_equal().
+		 * past which the value no longer matters; see "State sets".
 		 */
 		RPRCountIncrement(elem, count);
 
 		/* Max constraint should not be exceeded */
 		Assert(RPRElemWithinMax(elem, count));
 
-		state->counts[depth] = count;
+		nfa_state_set_count(winstate, state, count);
 	}
 	if (ctx->states == NULL && ctx->matchedState == NULL)
 		winstate->nfaMaybeDead = true;
@@ -676,13 +1037,13 @@ nfa_route_to_elem(WindowAggState *winstate, RPRNFAContext *ctx,
 		 * so a nonzero count here would be a leak from an earlier element
 		 * (see nfa_advance_var / nfa_advance_end exit handling).
 		 */
-		Assert(state->counts[targetElem->depth] == 0);
+		Assert(state->elemIdx == targetElem - winstate->rpPattern->elements);
+		Assert(nfa_state_count(winstate, state) == 0);
 
 		/* Create skip state before add_unique, which may free state */
 		if (RPRElemCanSkip(targetElem))
 		{
-			skipState = nfa_state_clone(winstate, targetElem->next,
-										state->counts);
+			skipState = nfa_state_clone(winstate, state);
 
 			/*
 			 * When the skip lands directly on an outer END, increment its
@@ -691,8 +1052,7 @@ nfa_route_to_elem(WindowAggState *winstate, RPRNFAContext *ctx,
 			 * group's min check and the cycle guard's below-min fall-through
 			 * both read.
 			 */
-			nfa_state_exit_to(winstate, skipState, targetElem->depth,
-							  targetElem->next);
+			nfa_state_exit_to(winstate, skipState, targetElem->next);
 		}
 
 		if (skipState != NULL && RPRElemIsReluctant(targetElem))
@@ -755,8 +1115,8 @@ nfa_advance_alt(WindowAggState *winstate, RPRNFAContext *ctx,
 		RPRNFAState *newState;
 
 		/* Create independent state at this branch's content */
-		newState = nfa_state_clone(winstate, branchStart,
-								   state->counts);
+		newState = nfa_state_clone(winstate, state);
+		nfa_state_move(winstate, newState, branchStart);
 
 		/* Recursively process this branch before the next */
 		nfa_advance_state(winstate, ctx, newState, currentPos);
@@ -818,19 +1178,18 @@ nfa_advance_begin(WindowAggState *winstate, RPRNFAContext *ctx,
 	 * is already zero here.  BEGIN is only visited at initial group entry,
 	 * and the previous occupant of this depth slot cleared it on exit.
 	 */
-	Assert(state->counts[elem->depth] == 0);
+	Assert(nfa_state_count(winstate, state) == 0);
 
 	/* Optional group: create skip path (but don't route yet) */
 	if (RPRElemCanSkip(elem))
 	{
-		skipState = nfa_state_clone(winstate, skipIdx,
-									state->counts);
+		skipState = nfa_state_clone(winstate, state);
 
 		/*
 		 * As in nfa_route_to_elem, a skip that lands directly on an outer END
 		 * still counts as an iteration of that END's group.
 		 */
-		nfa_state_exit_to(winstate, skipState, elem->depth, skipIdx);
+		nfa_state_exit_to(winstate, skipState, skipIdx);
 	}
 
 	if (skipState != NULL && RPRElemIsReluctant(elem))
@@ -847,7 +1206,7 @@ nfa_advance_begin(WindowAggState *winstate, RPRNFAContext *ctx,
 		}
 
 		nfa_mark_group_entered(winstate, elem);
-		state->elemIdx = elem->next;
+		nfa_state_move(winstate, state, elem->next);
 		nfa_route_to_elem(winstate, ctx, state,
 						  &elements[state->elemIdx], currentPos);
 	}
@@ -860,7 +1219,7 @@ nfa_advance_begin(WindowAggState *winstate, RPRNFAContext *ctx,
 		 * skip-path action is suppressed by the guard below.
 		 */
 		nfa_mark_group_entered(winstate, elem);
-		state->elemIdx = elem->next;
+		nfa_state_move(winstate, state, elem->next);
 		nfa_route_to_elem(winstate, ctx, state,
 						  &elements[state->elemIdx], currentPos);
 
@@ -893,8 +1252,7 @@ nfa_advance_end(WindowAggState *winstate, RPRNFAContext *ctx,
 {
 	RPRPattern *pattern = winstate->rpPattern;
 	RPRPatternElement *elements = pattern->elements;
-	int			depth = elem->depth;
-	int32		count = state->counts[depth];
+	int32		count = nfa_state_count(winstate, state);
 
 	if (!RPRElemCanExit(elem, count))
 	{
@@ -925,17 +1283,15 @@ nfa_advance_end(WindowAggState *winstate, RPRNFAContext *ctx,
 		 */
 		if (RPRElemCanEmptyLoop(elem))
 		{
-			ffState = nfa_state_clone(winstate, state->elemIdx,
-									  state->counts);
-			nextElem = nfa_state_exit_to(winstate, ffState, depth,
-										 elem->next);
+			ffState = nfa_state_clone(winstate, state);
+			nextElem = nfa_state_exit_to(winstate, ffState, elem->next);
 		}
 
 		/*
 		 * Prepare the loop-back state.  Visited marks are deliberately left
 		 * in place; see the cycle guard in nfa_advance_state.
 		 */
-		state->elemIdx = elem->jump;
+		nfa_state_move(winstate, state, elem->jump);
 		jumpElem = &elements[state->elemIdx];
 
 		if (ffState != NULL && RPRElemIsEmptyPreferred(elem))
@@ -979,7 +1335,7 @@ nfa_advance_end(WindowAggState *winstate, RPRNFAContext *ctx,
 		/* Must exit: reached max iterations. */
 		RPRPatternElement *nextElem;
 
-		nextElem = nfa_state_exit_to(winstate, state, depth, elem->next);
+		nextElem = nfa_state_exit_to(winstate, state, elem->next);
 
 		nfa_route_to_elem(winstate, ctx, state, nextElem, currentPos);
 	}
@@ -998,12 +1354,11 @@ nfa_advance_end(WindowAggState *winstate, RPRNFAContext *ctx,
 		 * Create exit state first (need original counts before modifying
 		 * state)
 		 */
-		exitState = nfa_state_clone(winstate, elem->next,
-									state->counts);
-		nextElem = nfa_state_exit_to(winstate, exitState, depth, elem->next);
+		exitState = nfa_state_clone(winstate, state);
+		nextElem = nfa_state_exit_to(winstate, exitState, elem->next);
 
 		/* Prepare loop state */
-		state->elemIdx = elem->jump;
+		nfa_state_move(winstate, state, elem->jump);
 		jumpElem = &elements[state->elemIdx];
 
 		if (RPRElemIsReluctant(elem))
@@ -1054,8 +1409,7 @@ nfa_advance_var(WindowAggState *winstate, RPRNFAContext *ctx,
 				RPRNFAState *state, RPRPatternElement *elem,
 				int64 currentPos)
 {
-	int			depth = elem->depth;
-	int32		count = state->counts[depth];
+	int32		count = nfa_state_count(winstate, state);
 
 	Assert(RPRElemCanLoop(elem, count) || RPRElemCanExit(elem, count));
 
@@ -1079,10 +1433,8 @@ nfa_advance_var(WindowAggState *winstate, RPRNFAContext *ctx,
 		if (RPRElemIsReluctant(elem))
 		{
 			/* Clone for exit, original stays for loop */
-			cloneState = nfa_state_clone(winstate, elem->next,
-										 state->counts);
-			nextElem = nfa_state_exit_to(winstate, cloneState, depth,
-										 elem->next);
+			cloneState = nfa_state_clone(winstate, state);
+			nextElem = nfa_state_exit_to(winstate, cloneState, elem->next);
 
 			/* Exit first (preferred for reluctant) */
 			nfa_route_to_elem(winstate, ctx, cloneState, nextElem,
@@ -1101,14 +1453,13 @@ nfa_advance_var(WindowAggState *winstate, RPRNFAContext *ctx,
 		else
 		{
 			/* Clone for loop, original used for exit */
-			cloneState = nfa_state_clone(winstate, state->elemIdx,
-										 state->counts);
+			cloneState = nfa_state_clone(winstate, state);
 
 			/* Loop first (preferred for greedy) */
 			nfa_append_state_unique(winstate, ctx, cloneState);
 
 			/* Exit second: nfa_match handles only deterministic exits */
-			nextElem = nfa_state_exit_to(winstate, state, depth, elem->next);
+			nextElem = nfa_state_exit_to(winstate, state, elem->next);
 
 			nfa_route_to_elem(winstate, ctx, state, nextElem,
 							  currentPos);
@@ -1119,7 +1470,7 @@ nfa_advance_var(WindowAggState *winstate, RPRNFAContext *ctx,
 		/*
 		 * Below the minimum, so exiting is illegal and matching this VAR
 		 * again on the next row is the only legal continuation.  The advance
-		 * phase only decides where the state goes next, and counts[depth]
+		 * phase only decides where the state goes next, and the state's count
 		 * already holds this VAR's matches so far: a state that matched on
 		 * this row had it incremented in the match phase, and one that has
 		 * matched nothing yet -- the initial state of a new context, or a
@@ -1139,7 +1490,7 @@ nfa_advance_var(WindowAggState *winstate, RPRNFAContext *ctx,
 		/* Exit only: advance to next element */
 		RPRPatternElement *nextElem;
 
-		nextElem = nfa_state_exit_to(winstate, state, depth, elem->next);
+		nextElem = nfa_state_exit_to(winstate, state, elem->next);
 
 		nfa_route_to_elem(winstate, ctx, state, nextElem, currentPos);
 	}
@@ -1185,7 +1536,7 @@ nfa_advance_state(WindowAggState *winstate, RPRNFAContext *ctx,
 
 		Assert(RPRElemIsEnd(hitElem) && RPRElemCanEmptyLoop(hitElem));
 
-		if (RPRElemCanExit(hitElem, state->counts[hitElem->depth]))
+		if (RPRElemCanExit(hitElem, nfa_state_count(winstate, state)))
 		{
 			RPRPatternElement *nextElem;
 
@@ -1201,8 +1552,7 @@ nfa_advance_state(WindowAggState *winstate, RPRNFAContext *ctx,
 			 * (SQL/RPR follows Perl here).
 			 */
 
-			nextElem = nfa_state_exit_to(winstate, state, hitElem->depth,
-										 hitElem->next);
+			nextElem = nfa_state_exit_to(winstate, state, hitElem->next);
 
 			nfa_route_to_elem(winstate, ctx, state, nextElem, currentPos);
 			return;
@@ -1279,6 +1629,9 @@ nfa_advance(WindowAggState *winstate, RPRNFAContext *ctx, int64 currentPos)
 
 	ctx->states = NULL;			/* Will rebuild */
 	ctx->matchUpdated = false;
+	ctx->lostToOlder = false;
+	winstate->nfaStatesTail = NULL;
+	nfa_sets_begin(winstate, currentPos);
 
 	/* Process each state in lexical order (DFS order from previous advance) */
 	while (states != NULL)
@@ -1379,6 +1732,23 @@ nfa_invalidate_dependent_vars(WindowAggState *winstate, RPRNFAContext *ctx,
  ***********************************************************************/
 
 /*
+ * ExecRPRInitStates
+ *
+ * Set up the sets that detect states already reached.
+ */
+void
+ExecRPRInitStates(WindowAggState *winstate)
+{
+	RPRPattern *pattern = winstate->rpPattern;
+
+	/* The step way is used only when the pattern is mergeable */
+	nfa_set_init(&winstate->nfaSeen, pattern->numStates,
+				 pattern->isMergeable ? 2 : 1);
+	winstate->nfaStepRow = PG_INT64_MIN;
+	winstate->nfaStatesTail = NULL;
+}
+
+/*
  * ExecRPRStartContext
  *
  * Start a new match context at given position.
@@ -1441,8 +1811,15 @@ ExecRPRFreeContext(WindowAggState *winstate, RPRNFAContext *ctx)
 	/* Update statistics */
 	winstate->nfaContextsActive--;
 
+	/*
+	 * Its states may stand in the current set for a newer context to merge
+	 * into; once they are gone, the set must be built afresh.
+	 */
 	if (ctx->states != NULL)
+	{
 		nfa_state_free_list(winstate, ctx->states);
+		winstate->nfaStepRow = PG_INT64_MIN;
+	}
 	if (ctx->matchedState != NULL)
 		nfa_state_free(winstate, ctx->matchedState);
 
@@ -1453,6 +1830,7 @@ ExecRPRFreeContext(WindowAggState *winstate, RPRNFAContext *ctx)
 	ctx->lastProcessedRow = -1;
 	ctx->matchedState = NULL;
 	ctx->matchUpdated = false;
+	ctx->lostToOlder = false;
 	winstate->nfaContextFree = ctx;
 }
 
@@ -1583,15 +1961,32 @@ ExecRPRProcessRow(WindowAggState *winstate, int64 currentPos)
 	 * Phase 2: Advance all contexts (divergence).  Create new states
 	 * (loop/exit) from surviving matched states.
 	 */
-	for (RPRNFAContext *ctx = winstate->nfaContext; ctx != NULL; ctx = ctx->next)
+	for (RPRNFAContext *ctx = winstate->nfaContext, *next; ctx != NULL; ctx = next)
 	{
 		if (ctx->states == NULL)
+		{
+			next = ctx->next;
 			continue;
+		}
 
 		nfa_advance(winstate, ctx, currentPos);
 
 		if (ctx->matchUpdated && winstate->rpSkipTo == ST_PAST_LAST_ROW)
 			nfa_prune_skipped_contexts(winstate, ctx);
+
+		next = ctx->next;
+
+		/*
+		 * A context whose states all went to older contexts, with no match of
+		 * its own, has nothing left that an older context will not decide.
+		 */
+		if (ctx->states == NULL && ctx->matchedState == NULL &&
+			ctx->lostToOlder)
+		{
+			Assert(ctx != winstate->nfaContext);
+			ExecRPRFreeContext(winstate, ctx);
+			winstate->nfaContextsMerged++;
+		}
 	}
 }
 

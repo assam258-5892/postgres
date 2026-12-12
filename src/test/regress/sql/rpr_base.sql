@@ -7205,22 +7205,45 @@ SELECT format($$SELECT COUNT(*) OVER w FROM rpr_errors
 \set ECHO all
 
 -- Pattern nesting-depth boundary: 254 levels are accepted, 255 rejected.
--- The depth is checked at parse time on the pattern as written, before any
--- optimization.
+-- The depth is checked at parse time on the pattern as written, before the
+-- optimizer folds these groups into A+.
 -- ECHO is silenced so the generated deeply nested patterns do not flood the
 -- expected output.
---   254 nested GROUP{3,7}? -> depth 254 = maximum, accepted.
---   255 nested GROUP{3,7}? -> depth 255 > maximum, rejected.
 \set ECHO none
 SELECT format($$SELECT id, val, COUNT(*) OVER w FROM rpr_errors
   WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-  PATTERN (%sA{3,7}?%s) DEFINE A AS val > 0)$$,
-  repeat('(', 254), repeat('){3,7}?', 254)) \gexec
+  PATTERN (%sA+%s) DEFINE A AS val > 0)$$,
+  repeat('(', 254), repeat(')+', 254)) \gexec
 SELECT format($$SELECT id, val, COUNT(*) OVER w FROM rpr_errors
   WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-  PATTERN (%sA{3,7}?%s) DEFINE A AS val > 0)$$,
-  repeat('(', 255), repeat('){3,7}?', 255)) \gexec
+  PATTERN (%sA+%s) DEFINE A AS val > 0)$$,
+  repeat('(', 255), repeat(')+', 255)) \gexec
 \set ECHO all
+
+-- State numbering boundary: bounds yielding at most 2^63-1 states are accepted
+-- and run (state numbers exceed 2^32); one more iteration is rejected.
+SELECT count(*) OVER w
+FROM (VALUES
+    (1),
+    (2),
+    (3),
+    (4)) AS t(id)
+WINDOW w AS (
+    ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    PATTERN ((((A B){1,1154106} C){1,1154106} D){1,1154106})
+    DEFINE A AS true, B AS true, C AS true, D AS true
+);
+SELECT count(*) OVER w
+FROM (VALUES
+    (1),
+    (2),
+    (3),
+    (4)) AS t(id)
+WINDOW w AS (
+    ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    PATTERN ((((A B){1,1154107} C){1,1154107} D){1,1154107})
+    DEFINE A AS true, B AS true, C AS true, D AS true
+);
 
 -- Redundant parentheses count: 254 are accepted, a view with 255 is rejected.
 \set ECHO none
@@ -7266,14 +7289,14 @@ SELECT format($$SELECT id, count(*) OVER w
     (2, 2)) AS t(id, v)
   WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
   PATTERN (%s(A | B) (A | B)%s) DEFINE A AS v = 1, B AS v = 2)$$,
-  repeat('(', 253), repeat('){2,3}', 253)) \gexec
+  repeat('(', 253), repeat(')+', 253)) \gexec
 SELECT format($$SELECT id, count(*) OVER w
   FROM (VALUES
     (1, 1),
     (2, 2)) AS t(id, v)
   WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
   PATTERN (%s(A | B) (A | B)%s) DEFINE A AS v = 1, B AS v = 2)$$,
-  repeat('(', 254), repeat('){2,3}', 254)) \gexec
+  repeat('(', 254), repeat(')+', 254)) \gexec
 \set ECHO all
 
 DROP TABLE rpr_errors;

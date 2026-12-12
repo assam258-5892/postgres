@@ -718,13 +718,20 @@ _outA_Const(StringInfo str, const A_Const *node)
 	WRITE_LOCATION_FIELD(location);
 }
 
+/* The numbers of an RPRDivisor, each after a space */
+static void
+outRPRDivisor(StringInfo str, const RPRDivisor *div)
+{
+	appendStringInfo(str, " " INT64_FORMAT " " UINT64_FORMAT " %d",
+					 div->d, div->magic, div->shift);
+}
+
 static void
 _outRPRPattern(StringInfo str, const RPRPattern *node)
 {
 	WRITE_NODE_TYPE("RPRPATTERN");
 
 	WRITE_INT_FIELD(numVars);
-	WRITE_INT_FIELD(maxDepth);
 	WRITE_INT_FIELD(numElements);
 
 	/*
@@ -745,8 +752,8 @@ _outRPRPattern(StringInfo str, const RPRPattern *node)
 
 	/*
 	 * Write elements array (makeRPRPattern guarantees numElements >= 2).
-	 * Seven fields go out; the reserved byte is padding and stays behind --
-	 * see RPRPatternElement in plannodes.h.
+	 * Every field goes out but the reserved byte, which is padding and stays
+	 * behind -- see RPRPatternElement in plannodes.h.
 	 */
 	appendStringInfoString(str, " :elements");
 	Assert(node->numElements > 0 && node->elements != NULL);
@@ -755,15 +762,21 @@ _outRPRPattern(StringInfo str, const RPRPattern *node)
 	{
 		const RPRPatternElement *elem = &node->elements[i];
 
-		appendStringInfo(str, "(%d %d %u %d %d %d %d)",
+		appendStringInfo(str, "(%d %d %u %d %d %d %d " INT64_FORMAT,
 						 (int) elem->varId,
 						 (int) elem->depth,
 						 (unsigned) elem->flags,
 						 (int) elem->min,
 						 (int) elem->max,
 						 (int) elem->next,
-						 (int) elem->jump);
+						 (int) elem->jump,
+						 elem->base);
+		outRPRDivisor(str, &elem->radix);
+		appendStringInfoChar(str, ')');
 	}
+
+	WRITE_INT64_FIELD(numStates);
+	WRITE_BOOL_FIELD(isMergeable);
 }
 
 

@@ -16,6 +16,9 @@
 
 #include "nodes/execnodes.h"
 
+/* NFA initialization */
+extern void ExecRPRInitStates(WindowAggState *winstate);
+
 /* NFA context management */
 extern RPRNFAContext *ExecRPRStartContext(WindowAggState *winstate,
 										  int64 startPos);

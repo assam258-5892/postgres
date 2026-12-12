@@ -678,6 +678,20 @@ FROM stock
    </para>
 
    <para>
+    To mitigate the O(n<superscript>2</superscript>) complexity described
+    above, <productname>PostgreSQL</productname> merges matching contexts
+    that have reached the same point of the pattern.  When the window uses
+    <literal>AFTER MATCH SKIP PAST LAST ROW</literal>, its frame runs to the
+    end of the partition, and no <literal>DEFINE</literal> condition depends
+    on where the match started, a context started on a later row drops every
+    state (a point of the pattern where it waits for the next row) that an
+    earlier context already holds.  Any match found from there would start
+    inside the earlier context's match, and so would be skipped.  A context
+    left with nothing of its own is discarded.
+    <command>EXPLAIN ANALYZE</command> reports such contexts as merged.
+   </para>
+
+   <para>
     When a query involves multiple window functions, it is possible to write
     out each one with a separate <literal>OVER</literal> clause, but this is
     duplicative and error-prone if the same windowing behavior is wanted

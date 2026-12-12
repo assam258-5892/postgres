@@ -3860,6 +3860,8 @@ show_rpr_nfa_stats(WindowAggState *winstate, ExplainState *es)
 		ExplainPropertyInteger("NFA Contexts Total", NULL, winstate->nfaContextsTotalCreated, es);
 		ExplainPropertyInteger("NFA Contexts Skipped", NULL, winstate->nfaContextsSkipped, es);
 		ExplainPropertyInteger("NFA Contexts Pruned", NULL, winstate->nfaContextsPruned, es);
+		if (winstate->nfaContextsMerged > 0)
+			ExplainPropertyInteger("NFA Contexts Merged", NULL, winstate->nfaContextsMerged, es);
 
 		/* Match/mismatch counts and length statistics */
 		ExplainPropertyInteger("NFA Matched", NULL, winstate->nfaMatchesSucceeded, es);
@@ -3902,10 +3904,14 @@ show_rpr_nfa_stats(WindowAggState *winstate, ExplainState *es)
 						 winstate->nfaStatesMerged);
 		ExplainIndentText(es);
 		appendStringInfo(es->str,
-						 "NFA Contexts: " INT64_FORMAT " peak, " INT64_FORMAT " total, " INT64_FORMAT " pruned\n",
+						 "NFA Contexts: " INT64_FORMAT " peak, " INT64_FORMAT " total, " INT64_FORMAT " pruned",
 						 winstate->nfaContextsMax,
 						 winstate->nfaContextsTotalCreated,
 						 winstate->nfaContextsPruned);
+		if (winstate->nfaContextsMerged > 0)
+			appendStringInfo(es->str, ", " INT64_FORMAT " merged",
+							 winstate->nfaContextsMerged);
+		appendStringInfoChar(es->str, '\n');
 
 		/* Match/mismatch counts with length min/max/avg */
 		ExplainIndentText(es);

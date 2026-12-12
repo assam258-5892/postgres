@@ -2613,7 +2613,8 @@ define_metadata_walker(Node *node, DefineMetadataContext *ctx)
  * indices whose navigation reaches match_start: those containing FIRST or a
  * compound PREV_FIRST/NEXT_FIRST, or a LAST that carries an offset of its
  * own, whether plain or inside a compound PREV_LAST/NEXT_LAST.  Such
- * variables require per-context re-evaluation during NFA processing.
+ * variables require per-context re-evaluation during NFA processing, and
+ * their presence keeps states from being merged across contexts.
  *
  * The same walk assigns RPRNavExpr.navno in visit order, which is the order
  * the executor builds WindowAggState.rprNavOffsets in.

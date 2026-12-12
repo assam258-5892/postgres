@@ -12181,23 +12181,55 @@ LINE 3: ...V231 V232 V233 V234 V235 V236 V237 V238 V239 V240 V241) DEFI...
                                                              ^
 DETAIL:  The maximum number of row pattern variables is 240.
 -- Pattern nesting-depth boundary: 254 levels are accepted, 255 rejected.
--- The depth is checked at parse time on the pattern as written, before any
--- optimization.
+-- The depth is checked at parse time on the pattern as written, before the
+-- optimizer folds these groups into A+.
 -- ECHO is silenced so the generated deeply nested patterns do not flood the
 -- expected output.
---   254 nested GROUP{3,7}? -> depth 254 = maximum, accepted.
---   255 nested GROUP{3,7}? -> depth 255 > maximum, rejected.
 \set ECHO none
  id | val | count 
 ----+-----+-------
-  1 |  10 |     0
+  1 |  10 |     2
   2 |  20 |     0
 (2 rows)
 
 ERROR:  pattern nesting too deep
-LINE 3: ...((((((((((((((((((((((((((((((((((((((((((((((((((A{3,7}?){3...
+LINE 3: ...((((((((((((((((((((((((((((((((((((((((((((((((((A+)+)+)+)+...
                                                              ^
 DETAIL:  Pattern nesting depth 255 exceeds maximum 254.
+-- State numbering boundary: bounds yielding at most 2^63-1 states are accepted
+-- and run (state numbers exceed 2^32); one more iteration is rejected.
+SELECT count(*) OVER w
+FROM (VALUES
+    (1),
+    (2),
+    (3),
+    (4)) AS t(id)
+WINDOW w AS (
+    ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    PATTERN ((((A B){1,1154106} C){1,1154106} D){1,1154106})
+    DEFINE A AS true, B AS true, C AS true, D AS true
+);
+ count 
+-------
+     4
+     0
+     0
+     0
+(4 rows)
+
+SELECT count(*) OVER w
+FROM (VALUES
+    (1),
+    (2),
+    (3),
+    (4)) AS t(id)
+WINDOW w AS (
+    ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    PATTERN ((((A B){1,1154107} C){1,1154107} D){1,1154107})
+    DEFINE A AS true, B AS true, C AS true, D AS true
+);
+ERROR:  pattern too complex
+DETAIL:  The quantifier bounds of the pattern yield more than 9223372036854775807 states.
 -- Redundant parentheses count: 254 are accepted, a view with 255 is rejected.
 \set ECHO none
                                           QUERY PLAN                                           
@@ -12234,7 +12266,7 @@ DETAIL:  Pattern nesting depth 255 exceeds maximum 254.
 \set ECHO none
  id | count 
 ----+-------
-  1 |     0
+  1 |     2
   2 |     0
 (2 rows)
 

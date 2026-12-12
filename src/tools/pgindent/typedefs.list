@@ -2517,6 +2517,7 @@ RI_QueryHashEntry
 RI_QueryKey
 RPCommonSyntax
 RPRDepth
+RPRDivisor
 RPRElemFlags
 RPRElemIdx
 RPRNFAContext
@@ -2531,6 +2532,10 @@ RPRPatternElement
 RPRPatternNode
 RPRPatternNodeType
 RPRQuantity
+RPRSetArray
+RPRSetLeaf
+RPRSetTouched
+RPRStateSet
 RPRVarId
 RPRVarMatch
 RPSkipTo
