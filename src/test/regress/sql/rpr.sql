@@ -2172,14 +2172,14 @@ WINDOW w AS (
  DEFINE A AS id < 10
 );
 
--- Limited frame with absorption test
-WITH frame_absorb_test AS (
+-- Limited frame with an unbounded pattern
+WITH frame_limit_test AS (
  SELECT * FROM (VALUES
   (0, 'A'), (1, 'A'), (2, 'A'), (3, 'B')
  ) AS t(id, flag)
 )
 SELECT id, flag, first_value(id) OVER w AS match_start, last_value(id) OVER w AS match_end
-FROM frame_absorb_test
+FROM frame_limit_test
 WINDOW w AS (
  ORDER BY id
  ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING

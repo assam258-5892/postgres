@@ -191,8 +191,6 @@ _copyRPRPattern(const RPRPattern *from)
 	memcpy(newnode->elements, from->elements,
 		   from->numElements * sizeof(RPRPatternElement));
 
-	COPY_SCALAR_FIELD(isAbsorbable);
-
 	return newnode;
 }
 

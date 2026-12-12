@@ -79,7 +79,7 @@ static RPRNFAState *nfa_state_make(WindowAggState *winstate);
 static void nfa_state_free(WindowAggState *winstate, RPRNFAState *state);
 static void nfa_state_free_list(WindowAggState *winstate, RPRNFAState *list);
 static RPRNFAState *nfa_state_clone(WindowAggState *winstate, int16 elemIdx,
-									int32 *counts, bool sourceAbsorbable);
+									int32 *counts);
 static bool nfa_states_equal(WindowAggState *winstate, RPRNFAState *s1,
 							 RPRNFAState *s2);
 static void nfa_append_state_unique(WindowAggState *winstate,
@@ -92,13 +92,7 @@ static void nfa_unlink_context(WindowAggState *winstate, RPRNFAContext *ctx);
 
 static void nfa_update_length_stats(int64 count, NFALengthStats *stats, int64 newLen);
 static void nfa_record_context_skipped(WindowAggState *winstate, int64 skippedLen);
-static void nfa_record_context_absorbed(WindowAggState *winstate, int64 absorbedLen);
 
-static void nfa_update_absorption_flags(WindowAggState *winstate);
-static bool nfa_states_covered(RPRPattern *pattern, RPRNFAContext *older,
-							   RPRNFAContext *newer);
-static void nfa_try_absorb_context(WindowAggState *winstate, RPRNFAContext *ctx);
-static void nfa_absorb_contexts(WindowAggState *winstate);
 static void nfa_prune_skipped_contexts(WindowAggState *winstate,
 									   RPRNFAContext *ctx);
 
@@ -131,12 +125,9 @@ static void nfa_invalidate_dependent_vars(WindowAggState *winstate,
 										  int64 currentPos);
 
 /*
- * The engine runs three phases per row: match (evaluate VARs, prune dead
- * states), absorb (drop contexts an older context already covers), advance
- * (expand epsilon transitions until states park on VARs).  Per-element
- * advance behaviour, the absorption argument and the dual-flag contract are
- * documented in README.rpr chapters IX and X and in the RPRNFAContext
- * comment in nodes/execnodes.h.
+ * The engine runs two phases per row: match (evaluate VARs, prune dead
+ * states) and advance (expand epsilon transitions until states park on
+ * VARs).  Per-element advance behaviour is documented in README.rpr.
  */
 
 /*
@@ -213,31 +204,21 @@ nfa_state_free_list(WindowAggState *winstate, RPRNFAState *list)
  * nfa_state_clone
  *
  * Clone a state from the given elemIdx and counts.
- * isAbsorbable is computed immediately: inherited AND new element's flag.
- * Monotonic property: once false, stays false through all transitions.
  *
  * Caller is responsible for linking the returned state.
  */
 static RPRNFAState *
 nfa_state_clone(WindowAggState *winstate, int16 elemIdx,
-				int32 *counts, bool sourceAbsorbable)
+				int32 *counts)
 {
 	RPRPattern *pattern = winstate->rpPattern;
 	int			maxDepth = pattern->maxDepth;
 	RPRNFAState *state = nfa_state_make(winstate);
-	RPRPatternElement *elem = &pattern->elements[elemIdx];
 
 	state->elemIdx = elemIdx;
 	/* Every reachable caller passes a live state's counts; maxDepth >= 1. */
 	Assert(counts != NULL && maxDepth > 0);
 	memcpy(state->counts, counts, sizeof(int32) * maxDepth);
-
-	/*
-	 * Compute isAbsorbable immediately at transition time. isAbsorbable =
-	 * sourceAbsorbable && (elem->flags & ABSORBABLE_BRANCH) Monotonic: once
-	 * false, stays false (can't re-enter absorbable region).
-	 */
-	state->isAbsorbable = sourceAbsorbable && RPRElemIsAbsorbableBranch(elem);
 
 	return state;
 }
@@ -248,14 +229,12 @@ nfa_state_clone(WindowAggState *winstate, int16 elemIdx,
  * Move state out of the construct owning depth and onto targetIdx, then
  * return the target element.  Callers route from there.
  *
- * Centralizes three conventions whose violations are silent:
+ * Centralizes two conventions whose violations are silent:
  *
  * - Count-clear: zero the exited depth slot so the next occupant enters at
  *   zero (asserted on entry by nfa_advance_begin/nfa_route_to_elem).
  * - Arrival increment: landing on an END completes one iteration (the count
  *   stops growing where RPRCountIncrement() says).
- * - isAbsorbable is recomputed against the target and is monotonic.
- *   Reapplying it is idempotent, so clone and in-place callers share this path.
  */
 static RPRPatternElement *
 nfa_state_exit_to(WindowAggState *winstate, RPRNFAState *state, int depth,
@@ -267,9 +246,6 @@ nfa_state_exit_to(WindowAggState *winstate, RPRNFAState *state, int depth,
 	state->counts[depth] = 0;
 	state->elemIdx = targetIdx;
 	targetElem = &pattern->elements[targetIdx];
-
-	state->isAbsorbable = state->isAbsorbable &&
-		RPRElemIsAbsorbableBranch(targetElem);
 
 	if (RPRElemIsEnd(targetElem))
 	{
@@ -304,43 +280,31 @@ nfa_states_equal(WindowAggState *winstate, RPRNFAState *s1, RPRNFAState *s2)
 	 * counts[0..N], i.e., N+1 entries.  Deeper slots (counts[d] with d >
 	 * elem->depth) are excluded because they hold scratch state from inner
 	 * groups.  Per the count-clear policy such a slot is zeroed when its
-	 * owning element exits (see nfa_advance_var and the inline fast path in
-	 * nfa_match), so it must not participate in equivalence judgment.
+	 * owning element exits (see nfa_advance_var), so it must not participate
+	 * in equivalence judgment.
 	 *
 	 * The comparison is nearly as fine as the future it stands for because of
 	 * where RPRCountIncrement() stops counting.  An unbounded quantifier's
 	 * count stops at Max(min, 1): RPRElemCanLoop() holds for every count and
 	 * RPRElemCanExit() for every count >= min, so two states that differ only
 	 * above min behave identically from here on, and the clamp makes them
-	 * compare equal.  The one exception is the floor of 1, which keeps count
-	 * 0 apart from count 1 for a min-0 quantifier so that isAbsorbable stays
-	 * a function of the counts (asserted below).  Every reader of counts[]
-	 * that decides something is unaffected by the clamp:
+	 * compare equal.  The floor of 1 keeps count 0 apart from count 1 for a
+	 * min-0 quantifier; no reader decides on that difference.  Every reader
+	 * of counts[] that decides something is unaffected by the clamp:
 	 * RPRElemCanLoop/CanExit (constant above min, and the clamp never lowers
 	 * a count below min), the cycle guard in nfa_advance_state() (CanExit,
-	 * and below min counts still advance one by one), nfa_match()'s inline
-	 * exit chain (needs count >= max, which an unbounded element never
-	 * satisfies; the ABSORBABLE_BRANCH test keeps it to bounded elements
-	 * anyway), the count-clear asserts (read 0 only), the RPRElemWithinMax()
-	 * asserts (always true for an unbounded element), and
-	 * nfa_states_covered() (it compares counts[depth] alone, with >=, which
-	 * the monotone clamp preserves; the only pairs it newly reports as
-	 * covered differ above min at that depth, where the quantifier's own
-	 * behaviour is the same, and whatever else covering needs is what the
-	 * absorbability analysis establishes, independent of the value).  Without
-	 * the clamp a diverging unbounded pattern that never reaches FIN, (A{2,}
-	 * B)+ C with C never true for instance, keeps O(n^2) states that differ
-	 * only above min, each rechecked by the linear scan of
-	 * nfa_append_state_unique().
+	 * and below min counts still advance one by one), the count-clear asserts
+	 * (read 0 only), and the RPRElemWithinMax() asserts (always true for an
+	 * unbounded element).  Without the clamp a diverging unbounded pattern
+	 * that never reaches FIN, (A{2,} B)+ C with C never true for instance,
+	 * keeps O(n^2) states that differ only above min, each rechecked by the
+	 * linear scan of nfa_append_state_unique().
 	 */
 	elem = &pattern->elements[s1->elemIdx];
 	compareDepth = elem->depth + 1;
 
 	if (memcmp(s1->counts, s2->counts, sizeof(int32) * compareDepth) != 0)
 		return false;
-
-	/* isAbsorbable follows from the element and the counts compared above */
-	Assert(s1->isAbsorbable == s2->isAbsorbable);
 
 	return true;
 }
@@ -455,10 +419,6 @@ nfa_context_make(WindowAggState *winstate)
 	ctx->matchedState = NULL;
 	ctx->matchUpdated = false;
 
-	/* Initialize two-flag absorption design based on pattern */
-	ctx->hasAbsorbableState = winstate->rpPattern->isAbsorbable;
-	ctx->allStatesAbsorbable = winstate->rpPattern->isAbsorbable;
-
 	/* Update statistics */
 	winstate->nfaContextsActive++;
 	winstate->nfaContextsTotalCreated++;
@@ -495,7 +455,7 @@ nfa_unlink_context(WindowAggState *winstate, RPRNFAContext *ctx)
  * nfa_update_length_stats
  *
  * Helper function to update min/max/total length statistics.
- * Called when tracking match/mismatch/absorbed/skipped lengths.
+ * Called when tracking match/mismatch/skipped lengths.
  */
 static void
 nfa_update_length_stats(int64 count, NFALengthStats *stats, int64 newLen)
@@ -525,245 +485,6 @@ nfa_record_context_skipped(WindowAggState *winstate, int64 skippedLen)
 	nfa_update_length_stats(winstate->nfaContextsSkipped,
 							&winstate->nfaSkippedLen,
 							skippedLen);
-}
-
-/*
- * nfa_record_context_absorbed
- *
- * Record an absorbed context in statistics.
- */
-static void
-nfa_record_context_absorbed(WindowAggState *winstate, int64 absorbedLen)
-{
-	winstate->nfaContextsAbsorbed++;
-	nfa_update_length_stats(winstate->nfaContextsAbsorbed,
-							&winstate->nfaAbsorbedLen,
-							absorbedLen);
-}
-
-/*
- * nfa_update_absorption_flags
- *
- * Update every live context's absorption flags after state changes.
- *
- * Two flags control absorption behavior:
- *   hasAbsorbableState: true if context has at least one absorbable state.
- *     This flag is monotonic (true -> false only). Once all absorbable states
- *     die, no new absorbable states can be created through transitions.
- *   allStatesAbsorbable: true if ALL states in context are absorbable and no
- *     match is recorded.  Dynamic (false -> true as non-absorbable states die
- *     off), except that a recorded match pins it false: absorbing would free
- *     a match no absorbing context can reproduce.
- *
- * Optimization: Once hasAbsorbableState becomes false, both flags remain false
- * permanently, so we skip recalculation.
- */
-static void
-nfa_update_absorption_flags(WindowAggState *winstate)
-{
-	if (!winstate->rpPattern->isAbsorbable)
-		return;
-
-	for (RPRNFAContext *ctx = winstate->nfaContext; ctx != NULL; ctx = ctx->next)
-	{
-		bool		hasAbsorbable = false;
-		bool		allAbsorbable = true;
-
-		/*
-		 * Optimization: Once hasAbsorbableState becomes false, it stays
-		 * false. No need to recalculate - both flags remain false
-		 * permanently.
-		 */
-		if (!ctx->hasAbsorbableState)
-		{
-			ctx->allStatesAbsorbable = false;
-			continue;
-		}
-
-		/* No states means no absorbable states */
-		if (ctx->states == NULL)
-		{
-			ctx->hasAbsorbableState = false;
-			ctx->allStatesAbsorbable = false;
-			continue;
-		}
-
-		/*
-		 * Iterate through all states to check absorption status. Uses
-		 * state->isAbsorbable which tracks if state is in absorbable region.
-		 * This is different from RPRElemIsAbsorbable(elem) which checks
-		 * comparison point.
-		 */
-		for (RPRNFAState *state = ctx->states; state != NULL; state = state->next)
-		{
-			CHECK_FOR_INTERRUPTS();
-
-			if (state->isAbsorbable)
-				hasAbsorbable = true;
-			else
-				allAbsorbable = false;
-		}
-
-		/*
-		 * A recorded match makes this context non-absorbable: absorption
-		 * would free the match, which no absorbing context can reproduce.
-		 */
-		if (ctx->matchedState != NULL)
-			allAbsorbable = false;
-
-		ctx->hasAbsorbableState = hasAbsorbable;
-		ctx->allStatesAbsorbable = allAbsorbable;
-	}
-}
-
-/*
- * nfa_states_covered
- *
- * Check if all states in newer context are "covered" by older context.
- *
- * A newer state is covered when older context has an absorbable state at the
- * same pattern element (elemIdx) with count >= newer's count at that depth.
- * The covering state must be absorbable because only absorbable states can
- * guarantee to produce superset matches.
- *
- * If all newer states are covered, newer context's eventual matches will be
- * a subset of older context's matches, making newer redundant.
- */
-static bool
-nfa_states_covered(RPRPattern *pattern, RPRNFAContext *older, RPRNFAContext *newer)
-{
-	RPRNFAState *newerState;
-
-	for (newerState = newer->states; newerState != NULL; newerState = newerState->next)
-	{
-		RPRNFAState *olderState;
-		RPRPatternElement *elem;
-		int			depth;
-		bool		found = false;
-
-		/* All states are absorbable (caller checks allStatesAbsorbable) */
-		elem = &pattern->elements[newerState->elemIdx];
-		depth = elem->depth;
-
-		/*
-		 * Only compare at absorption comparison points (RPR_ELEM_ABSORBABLE).
-		 * Comparison points are where count-dominance guarantees the newer
-		 * context's future matches are a subset of the older's.
-		 */
-		if (!RPRElemIsAbsorbable(elem))
-			return false;
-
-		for (olderState = older->states; olderState != NULL; olderState = olderState->next)
-		{
-			CHECK_FOR_INTERRUPTS();
-
-			/* Covering state must also be absorbable */
-			if (olderState->isAbsorbable &&
-				olderState->elemIdx == newerState->elemIdx &&
-				olderState->counts[depth] >= newerState->counts[depth])
-			{
-				found = true;
-				break;
-			}
-		}
-
-		if (!found)
-			return false;
-	}
-
-	return true;
-}
-
-/*
- * nfa_try_absorb_context
- *
- * Try to absorb ctx (newer) into an older in-progress context.  If one is
- * found, ctx is unlinked and freed here.
- *
- * Absorption requires three conditions:
- *   1. ctx must have all states absorbable (allStatesAbsorbable).
- *      If ctx has any non-absorbable state, it may produce unique matches.
- *   2. older must have at least one absorbable state (hasAbsorbableState).
- *      Without absorbable states, older cannot cover newer's states.
- *   3. All ctx states must be covered by older's absorbable states.
- *      This ensures older will produce all matches that ctx would produce.
- *
- * Context list is ordered by creation time (oldest first via prev chain).
- * Each row creates at most one context, so earlier contexts have smaller
- * matchStartRow values.
- */
-static void
-nfa_try_absorb_context(WindowAggState *winstate, RPRNFAContext *ctx)
-{
-	RPRPattern *pattern = winstate->rpPattern;
-	RPRNFAContext *older;
-
-	/* Early exit: ctx must have all states absorbable */
-	if (!ctx->allStatesAbsorbable)
-		return;
-
-	for (older = ctx->prev; older != NULL; older = older->prev)
-	{
-		CHECK_FOR_INTERRUPTS();
-
-		/*
-		 * By invariant: ctx->prev chain is in creation order (oldest first),
-		 * and each row creates at most one context. So all contexts in this
-		 * chain have matchStartRow < ctx->matchStartRow.
-		 */
-
-		/* Older must also be in-progress */
-		if (older->states == NULL)
-			continue;
-
-		/* Older must have at least one absorbable state */
-		if (!older->hasAbsorbableState)
-			continue;
-
-		/* Check if all newer states are covered by older */
-		if (nfa_states_covered(pattern, older, ctx))
-		{
-			int64		absorbedLen = ctx->lastProcessedRow - ctx->matchStartRow + 1;
-
-			ExecRPRFreeContext(winstate, ctx);
-			nfa_record_context_absorbed(winstate, absorbedLen);
-			return;
-		}
-	}
-}
-
-/*
- * nfa_absorb_contexts
- *
- * Absorb redundant contexts to reduce memory usage and computation.
- *
- * For patterns like A+, newer contexts starting later will produce subset
- * matches of older contexts whose counts are at least as high. By absorbing
- * these redundant contexts early, we avoid duplicate work.
- *
- * Iterates from tail (newest) toward head (oldest) via prev chain.
- * Only in-progress contexts (states != NULL) are candidates for absorption;
- * completed contexts represent valid match results.
- */
-static void
-nfa_absorb_contexts(WindowAggState *winstate)
-{
-	RPRNFAContext *nextCtx;
-
-	if (!winstate->rpPattern->isAbsorbable)
-		return;
-
-	for (RPRNFAContext *ctx = winstate->nfaContextTail; ctx != NULL; ctx = nextCtx)
-	{
-		nextCtx = ctx->prev;
-
-		/*
-		 * Only absorb in-progress contexts; completed contexts are valid
-		 * results
-		 */
-		if (ctx->states != NULL)
-			nfa_try_absorb_context(winstate, ctx);
-	}
 }
 
 /*
@@ -873,18 +594,6 @@ nfa_eval_var_match(WindowAggState *winstate, RPRPatternElement *elem,
  *   - not matched: remove state (exit alternatives already exist from
  *     previous advance when count >= min was satisfied)
  *
- * For VARs that reached max count followed by END:
- *   - Advance through the END-element chain to the absorption
- *     comparison point
- *   - Only the deterministic exit is handled.  An unbounded VAR's count
- *     stops below RPR_QUANTITY_INF, so count >= max alone already excludes
- *     it; the absorbable-region test excludes it as well, since an unbounded
- *     VAR inside a group that still loops does not pass.
- *   - Chains through END elements while count >= max (must-exit path)
- *
- * Non-VAR elements (only an END parked by the chain above) are kept as-is for
- * advance phase.
- *
  * currentPos is unused by the matching logic itself; it is accepted so that
  * every NFA helper carries the row index for debugging.
  */
@@ -941,86 +650,6 @@ nfa_match(WindowAggState *winstate, RPRNFAContext *ctx, RPRVarMatch *varMatched,
 		Assert(RPRElemWithinMax(elem, count));
 
 		state->counts[depth] = count;
-
-		/*
-		 * For VAR at max count with END next, advance through END chain to
-		 * reach the absorption comparison point.  Only deterministic exits
-		 * (count >= max, max finite) are handled; unbounded VARs stay for
-		 * advance phase.
-		 *
-		 * In nested patterns like ((A (B C){2}){2})+, a VAR reaching its max
-		 * triggers an exit cascade: inner END increments inner group count,
-		 * which may itself reach max, requiring an exit to the next outer
-		 * END.  The loop below walks this chain.
-		 *
-		 * ABSORBABLE_BRANCH marks elements inside the absorbable region;
-		 * ABSORBABLE marks the outermost comparison point where
-		 * count-dominance is evaluated.  We chain through BRANCH elements
-		 * until reaching the ABSORBABLE point or an element that can still
-		 * loop (count < max).
-		 */
-		if (RPRElemIsAbsorbableBranch(elem) &&
-			!RPRElemIsAbsorbable(elem) &&
-			count >= elem->max &&
-			RPRElemIsEnd(&elements[elem->next]))
-		{
-			RPRPatternElement *endElem = &elements[elem->next];
-			int			endDepth = endElem->depth;
-			int32		endCount = state->counts[endDepth];
-
-			/* Increment group count */
-			RPRCountIncrement(endElem, endCount);
-			Assert(RPRElemWithinMax(endElem, endCount));
-
-			state->elemIdx = elem->next;
-			state->counts[endDepth] = endCount;
-
-			/*
-			 * Leaf VAR exited (reached max): clear its own count so the next
-			 * occupant enters with zero, as nfa_advance_var does on exit
-			 * (this inline path replaces that exit). depth > endDepth, so
-			 * this leaves the group count just written intact.
-			 */
-			Assert(endDepth < depth);
-			state->counts[depth] = 0;
-
-			/*
-			 * Chain through END elements within the absorbable region
-			 * (ABSORBABLE_BRANCH) until reaching the comparison point
-			 * (ABSORBABLE).  Continue only on must-exit path (count >= max)
-			 * with END next.
-			 */
-			while (RPRElemIsAbsorbableBranch(endElem) &&
-				   !RPRElemIsAbsorbable(endElem) &&
-				   endCount >= endElem->max &&
-				   RPRElemIsEnd(&elements[endElem->next]))
-			{
-				RPRPatternElement *outerEnd = &elements[endElem->next];
-				int			outerDepth = outerEnd->depth;
-				int32		outerCount = state->counts[outerDepth];
-
-				/*
-				 * Exit this intermediate group: clear its own count
-				 * (count-clear policy).  It sits below the absorbable
-				 * comparison point, so it is excluded from the dominance
-				 * comparison; the comparison point where the chain stops
-				 * keeps its count.
-				 */
-				state->counts[endDepth] = 0;
-
-				/* Increment outer group count */
-				RPRCountIncrement(outerEnd, outerCount);
-				Assert(RPRElemWithinMax(outerEnd, outerCount));
-
-				state->elemIdx = endElem->next;
-				state->counts[outerDepth] = outerCount;
-
-				/* Advance to next END in chain */
-				endElem = outerEnd;
-				endDepth = outerDepth;
-				endCount = outerCount;
-			}
-		}
 	}
 	if (ctx->states == NULL && ctx->matchedState == NULL)
 		winstate->nfaMaybeDead = true;
@@ -1045,8 +674,7 @@ nfa_route_to_elem(WindowAggState *winstate, RPRNFAContext *ctx,
 		 * Entry-side check of the count-clear policy: a VAR is always routed
 		 * to with a clean slot.  Each element zeroes its own count on exit,
 		 * so a nonzero count here would be a leak from an earlier element
-		 * (see nfa_advance_var / nfa_advance_end exit handling and the inline
-		 * fast path in nfa_match).
+		 * (see nfa_advance_var / nfa_advance_end exit handling).
 		 */
 		Assert(state->counts[targetElem->depth] == 0);
 
@@ -1054,7 +682,7 @@ nfa_route_to_elem(WindowAggState *winstate, RPRNFAContext *ctx,
 		if (RPRElemCanSkip(targetElem))
 		{
 			skipState = nfa_state_clone(winstate, targetElem->next,
-										state->counts, state->isAbsorbable);
+										state->counts);
 
 			/*
 			 * When the skip lands directly on an outer END, increment its
@@ -1128,7 +756,7 @@ nfa_advance_alt(WindowAggState *winstate, RPRNFAContext *ctx,
 
 		/* Create independent state at this branch's content */
 		newState = nfa_state_clone(winstate, branchStart,
-								   state->counts, state->isAbsorbable);
+								   state->counts);
 
 		/* Recursively process this branch before the next */
 		nfa_advance_state(winstate, ctx, newState, currentPos);
@@ -1196,7 +824,7 @@ nfa_advance_begin(WindowAggState *winstate, RPRNFAContext *ctx,
 	if (RPRElemCanSkip(elem))
 	{
 		skipState = nfa_state_clone(winstate, skipIdx,
-									state->counts, state->isAbsorbable);
+									state->counts);
 
 		/*
 		 * As in nfa_route_to_elem, a skip that lands directly on an outer END
@@ -1298,12 +926,7 @@ nfa_advance_end(WindowAggState *winstate, RPRNFAContext *ctx,
 		if (RPRElemCanEmptyLoop(elem))
 		{
 			ffState = nfa_state_clone(winstate, state->elemIdx,
-									  state->counts, state->isAbsorbable);
-
-			/*
-			 * nfa_state_exit_to()'s isAbsorbable recompute is a no-op here:
-			 * EMPTY_LOOP groups are never in an absorbable region.
-			 */
+									  state->counts);
 			nextElem = nfa_state_exit_to(winstate, ffState, depth,
 										 elem->next);
 		}
@@ -1376,7 +999,7 @@ nfa_advance_end(WindowAggState *winstate, RPRNFAContext *ctx,
 		 * state)
 		 */
 		exitState = nfa_state_clone(winstate, elem->next,
-									state->counts, state->isAbsorbable);
+									state->counts);
 		nextElem = nfa_state_exit_to(winstate, exitState, depth, elem->next);
 
 		/* Prepare loop state */
@@ -1457,7 +1080,7 @@ nfa_advance_var(WindowAggState *winstate, RPRNFAContext *ctx,
 		{
 			/* Clone for exit, original stays for loop */
 			cloneState = nfa_state_clone(winstate, elem->next,
-										 state->counts, state->isAbsorbable);
+										 state->counts);
 			nextElem = nfa_state_exit_to(winstate, cloneState, depth,
 										 elem->next);
 
@@ -1479,7 +1102,7 @@ nfa_advance_var(WindowAggState *winstate, RPRNFAContext *ctx,
 		{
 			/* Clone for loop, original used for exit */
 			cloneState = nfa_state_clone(winstate, state->elemIdx,
-										 state->counts, state->isAbsorbable);
+										 state->counts);
 
 			/* Loop first (preferred for greedy) */
 			nfa_append_state_unique(winstate, ctx, cloneState);
@@ -1759,29 +1382,18 @@ nfa_invalidate_dependent_vars(WindowAggState *winstate, RPRNFAContext *ctx,
  * ExecRPRStartContext
  *
  * Start a new match context at given position.
- * Initializes context, state absorption flags, and performs initial advance
- * to expand epsilon transitions (ALT branches, optional elements).
+ * Initializes the context and performs the initial advance to expand epsilon
+ * transitions (ALT branches, optional elements).
  * Adds context to the tail of winstate->nfaContext list.
  */
 RPRNFAContext *
 ExecRPRStartContext(WindowAggState *winstate, int64 startPos)
 {
 	RPRNFAContext *ctx;
-	RPRPattern *pattern = winstate->rpPattern;
 
 	ctx = nfa_context_make(winstate);
 	ctx->matchStartRow = startPos;
 	ctx->states = nfa_state_make(winstate); /* initial state at elem 0 */
-
-	/*
-	 * The only state so far sits on element 0, and computeAbsorbability()
-	 * marks that element ABSORBABLE_BRANCH exactly when it calls the pattern
-	 * absorbable, so the pattern's flag answers for the state -- as it
-	 * already did for the context flags nfa_context_make() set.
-	 */
-	Assert(RPRElemIsAbsorbableBranch(&pattern->elements[0]) ==
-		   pattern->isAbsorbable);
-	ctx->states->isAbsorbable = pattern->isAbsorbable;
 
 	/*
 	 * Add to tail of active context list (doubly-linked, oldest-first).
@@ -1841,8 +1453,6 @@ ExecRPRFreeContext(WindowAggState *winstate, RPRNFAContext *ctx)
 	ctx->lastProcessedRow = -1;
 	ctx->matchedState = NULL;
 	ctx->matchUpdated = false;
-	ctx->hasAbsorbableState = false;
-	ctx->allStatesAbsorbable = false;
 	winstate->nfaContextFree = ctx;
 }
 
@@ -1888,8 +1498,7 @@ ExecRPRRecordContextFailure(WindowAggState *winstate, int64 failedLen)
  *
  * Process all contexts for one row:
  *   1. Match all contexts (convergence) - evaluate VARs, prune dead states
- *   2. Absorb redundant contexts - ideal timing after convergence
- *   3. Advance all contexts (divergence) - create new states for next row
+ *   2. Advance all contexts (divergence) - create new states for next row
  */
 void
 ExecRPRProcessRow(WindowAggState *winstate, int64 currentPos)
@@ -1971,15 +1580,7 @@ ExecRPRProcessRow(WindowAggState *winstate, int64 currentPos)
 	}
 
 	/*
-	 * Phase 2: Absorb redundant contexts.  After match phase, states have
-	 * converged - ideal for absorption.  First update absorption flags that
-	 * may have changed due to state removal.
-	 */
-	nfa_update_absorption_flags(winstate);
-	nfa_absorb_contexts(winstate);
-
-	/*
-	 * Phase 3: Advance all contexts (divergence).  Create new states
+	 * Phase 2: Advance all contexts (divergence).  Create new states
 	 * (loop/exit) from surviving matched states.
 	 */
 	for (RPRNFAContext *ctx = winstate->nfaContext; ctx != NULL; ctx = ctx->next)

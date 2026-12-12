@@ -3158,7 +3158,6 @@ ExecInitWindowAgg(WindowAgg *node, EState *estate, int eflags)
 		winstate->nfaContextsActive = 0;
 		winstate->nfaContextsMax = 0;
 		winstate->nfaContextsTotalCreated = 0;
-		winstate->nfaContextsAbsorbed = 0;
 		winstate->nfaContextsSkipped = 0;
 		winstate->nfaContextsPruned = 0;
 		winstate->nfaMaybeDead = false;
@@ -4700,8 +4699,7 @@ advance_reduced_frame_nfa(WindowObject winobj, RPRNFAContext *targetCtx)
 		/*--------------------------
 		 * Process all contexts for this row:
 		 *   1. Match all (convergence)
-		 *   2. Absorb redundant
-		 *   3. Advance all (divergence)
+		 *   2. Advance all (divergence)
 		 */
 		ExecRPRProcessRow(winstate, currentPos);
 

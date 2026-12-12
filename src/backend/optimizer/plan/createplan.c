@@ -2528,7 +2528,8 @@ create_minmaxagg_plan(PlannerInfo *root, MinMaxAggPath *best_path)
  * DefineMetadataContext - context for the DEFINE clause walk below.
  *
  * The walk classifies one thing: which DEFINE variables depend on the match
- * start, which is what buildRPRPattern() needs to decide context absorption.
+ * start, which tells whether contexts started at different rows can share
+ * their states.
  * The trim offsets are not plan-time metadata; the executor records them at
  * init (build_define_offsets) and settles their values per scan
  * (resolve_nav_offsets), both in nodeWindowAgg.c.
@@ -2547,10 +2548,9 @@ typedef struct DefineMetadataContext
 /*
  * compute_matchStartDependent
  *
- * per-variable match_start dependency for absorption suppression: outer nav
- * kinds that reach match_start (FIRST, LAST-with-offset, PREV_FIRST,
- * NEXT_FIRST, PREV_LAST/NEXT_LAST-with-offset) add curVarIdx to
- * matchStartDependent.
+ * per-variable match_start dependency: outer nav kinds that reach match_start
+ * (FIRST, LAST-with-offset, PREV_FIRST, NEXT_FIRST,
+ * PREV_LAST/NEXT_LAST-with-offset) add curVarIdx to matchStartDependent.
  *
  * Classification uses only the outer nav kind: parser nesting restrictions
  * prevent FIRST/LAST inside a PREV/NEXT value subexpression.
@@ -2613,8 +2613,7 @@ define_metadata_walker(Node *node, DefineMetadataContext *ctx)
  * indices whose navigation reaches match_start: those containing FIRST or a
  * compound PREV_FIRST/NEXT_FIRST, or a LAST that carries an offset of its
  * own, whether plain or inside a compound PREV_LAST/NEXT_LAST.  Such
- * variables require per-context re-evaluation during NFA processing, and
- * their presence disqualifies the pattern from context absorption.
+ * variables require per-context re-evaluation during NFA processing.
  *
  * The same walk assigns RPRNavExpr.navno in visit order, which is the order
  * the executor builds WindowAggState.rprNavOffsets in.
@@ -2723,9 +2722,9 @@ create_windowagg_plan(PlannerInfo *root, WindowAggPath *best_path)
 	if (wc->rpPattern)
 	{
 		/*
-		 * Classify which DEFINE variables depend on match_start (for
-		 * absorption suppression in buildRPRPattern).  Nav offsets for
-		 * tuplestore trim are built at executor init and resolved per scan.
+		 * Classify which DEFINE variables depend on match_start (passed to
+		 * buildRPRPattern).  Nav offsets for tuplestore trim are built at
+		 * executor init and resolved per scan.
 		 */
 		compute_define_metadata(wc->defineClause, &matchStartDependent);
 

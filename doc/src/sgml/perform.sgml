@@ -704,17 +704,13 @@ FROM tenk1 t1 WHERE t1.ten = (SELECT (random() * 10)::integer);
 
    <para>
     When examining query plans for Row Pattern Recognition with
-    <command>EXPLAIN</command>, the <literal>Pattern</literal> line may
-    carry absorption markers.  They report an analysis the planner has
-    already made, not an opportunity left open.  A number sign
-    <literal>#</literal> marks the comparison point of an absorption, which
-    is always an element carrying an unbounded quantifier, and a tilde
-    <literal>~</literal> marks an element that lies within the absorbable
-    region.  Neither marker requires an alternation to be present.
-    For example, using the <structname>stock</structname>
+    <command>EXPLAIN</command>, the <literal>Pattern</literal> line shows
+    the pattern as the planner compiled it, after simplifications such as
+    merging consecutive variables, so it can differ from the pattern the
+    query wrote.  For example, using the <structname>stock</structname>
     table from <xref linkend="tutorial-window"/>, a query that looks for
     repeated up-then-down movements reports its pattern as
-    <literal>(up~ down~)+#</literal>:
+    <literal>(up down)+</literal>:
 
 <screen>
 EXPLAIN (COSTS OFF)
@@ -735,17 +731,12 @@ WINDOW w AS (
 -------------------------------------------------------------------&zwsp;------------------------------------
  WindowAgg
    Window: w AS (PARTITION BY company ORDER BY tdate ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (up~ down~)+#
+   Pattern: (up down)+
    Nav Mark Lookback: 1
    -&gt;  Sort
          Sort Key: company, tdate
          -&gt;  Seq Scan on stock
 </screen>
-
-    Here the tildes mark <literal>up</literal> and
-    <literal>down</literal> as lying within the absorbable region, while
-    the trailing number sign marks the repeated group as the comparison
-    point.
    </para>
 
    <para>
@@ -780,18 +771,7 @@ WINDOW w AS (
    <para>
     Neither the <literal>AFTER MATCH SKIP</literal> nor the
     <literal>INITIAL</literal> subclause is printed.  Nothing is lost for
-    <literal>INITIAL</literal>, which is the only mode currently supported,
-    but <literal>AFTER MATCH SKIP</literal> still shows through: absorption
-    is analyzed only under <literal>SKIP PAST LAST ROW</literal>, so the
-    same pattern prints with the <literal>#</literal> and
-    <literal>~</literal> markers in that mode and without them in the
-    others.
-    The markers are also left out when the frame ends at
-    <literal><replaceable>offset</replaceable> FOLLOWING</literal> rather
-    than <literal>UNBOUNDED FOLLOWING</literal>, or when a
-    <literal>DEFINE</literal> condition uses <function>FIRST</function>, or
-    <function>LAST</function> with an offset of its own, whether alone or
-    inside <function>PREV</function> or <function>NEXT</function>.
+    <literal>INITIAL</literal>, which is the only mode currently supported.
    </para>
 
   </sect2>

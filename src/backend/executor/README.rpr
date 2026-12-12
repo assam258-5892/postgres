@@ -10,7 +10,7 @@
   This README's scope is the entire process from PATTERN/DEFINE clause
   parsing to NFA runtime execution, together with the contracts the
   feature places on the rest of the planner (Chapter IV) and on the
-  two printers that display it (Chapter XIII).
+  two printers that display it (Chapter XII).
 
   Related code, by the phase each file serves.  A file appears once,
   under the phase where its row pattern work belongs:
@@ -81,7 +81,7 @@ What is a Flat-Array Stream NFA?
   - Flat-Array: Pattern compiled into a flat array,
                 not a graph (Chapter V)
   - Stream:     Rows consumed sequentially in one direction,
-                never revisited (Chapter XIV)
+                never revisited (Chapter XIII)
   - NFA:        Nondeterministic execution where multiple states
                 coexist within a single context (Chapter VII)
 
@@ -200,7 +200,7 @@ following:
       - EXCLUDE option is not allowed
       - The end boundary must be UNBOUNDED FOLLOWING or offset FOLLOWING
         (not CURRENT ROW); the offset's value, even a literal's, is not
-        checked here but at execution (XI-4)
+        checked here but at execution (X-4)
 
   (2) Transcription to WindowClause
       - Copies the rpPattern and rpSkipTo fields
@@ -243,7 +243,7 @@ unbounded spellings store in max.  {n} and {,m} require a bound of at least
 1, as does the upper bound of {n,m}; the lower bound of {n,m} and the bound
 of {n,} may be 0; and {n,m} requires n <= m.  So A{0}, A{,0} and A{0,0} are
 rejected, while A{0,} is another way to write A*.  That cap on the lower
-bound is the only one the grammar imposes, which X-6 revisits as a cost.
+bound is the only one the grammar imposes, which IX-6 revisits as a cost.
 
 Example: PATTERN ((A+ B) | C*)
 
@@ -453,7 +453,7 @@ unqualified call written in function syntax somewhere in a DEFINE condition;
 column syntax and CALL are excluded.  Once the name matches there is no
 fallback to function resolution, so an ordinary function of one of these
 names is reachable only through a schema-qualified call.  That is also why
-the deparser has to force-qualify such a function name (XIII-6).
+the deparser has to force-qualify such a function name (XII-6).
 
 Skipping the lookup does not skip the shared checks.  The recognized name is
 carried through the wrong-kind-of-routine and decoration checks as if it
@@ -720,16 +720,15 @@ Chapter V  Compilation Phase
 V-1. Entry Point
 
   create_windowagg_plan() (createplan.c)
-    +-- buildRPRPattern()           NFA compilation (6 phases)
+    +-- buildRPRPattern()           NFA compilation (5 phases)
 
-V-2. The 6 Phases of buildRPRPattern()
+V-2. The 5 Phases of buildRPRPattern()
 
   Phase 1: parse tree optimization (optimizeRPRPattern)
   Phase 2: Statistics collection (scanRPRPattern)
   Phase 3: Memory allocation (makeRPRPattern)
   Phase 4: NFA element fill (fillRPRPattern)
   Phase 5: Finalization (finalizeRPRPattern)
-  Phase 6: Absorbability analysis (computeAbsorbability)
 
 Phase 2 also rejects a pattern too large for the element array and keeps
 a depth test as a guard.  The depth test is made on entry to each node,
@@ -824,9 +823,7 @@ error.
       nodes with equal(), which treats a reluctant node as unequal to its
       greedy twin.  Without the normalization (A{2}?){3} would stay nested
       where (A{2}){3} collapses to A{6}, and (A{2}? | A{2}) would keep both
-      branches.  The absorbability analysis of V-7 reads the flag as well,
-      on a group's BEGIN and with no bound test, so a fixed-count reluctant
-      group becomes absorbable exactly where its greedy spelling already was.
+      branches.
 
 V-4. Phase 4: NFA Element Array Generation
 
@@ -893,25 +890,10 @@ Element flags (1 byte, bitmask):
         Orders the fast-forward ahead of the loop-back below min,
         where the group's own greed says nothing. (V-6)
 
-  0x08  RPR_ELEM_ABSORBABLE_BRANCH  (VAR, BEGIN, END, ALT)
-        Element lies within an absorbable region.  Used at runtime to
-        track whether the current NFA state is in an absorbable
-        context.  See "V-7. Absorbability Analysis" and
-        "IX-2. Solution: Context Absorption" for more details about
-        absorption.
-
-  0x10  RPR_ELEM_ABSORBABLE         (VAR, END)
-        Absorption comparison point.  Where to compare consecutive
-        iterations for absorption.
-          - Simple unbounded VAR (A+): set on the VAR itself
-          - Unbounded GROUP ((A B)+): set on the END element only
-
   Accessor macros:
     RPRElemIsReluctant(e)        (e)->flags & 0x01
     RPRElemCanEmptyLoop(e)       (e)->flags & 0x02
     RPRElemIsEmptyPreferred(e)   (e)->flags & 0x04
-    RPRElemIsAbsorbableBranch(e) (e)->flags & 0x08
-    RPRElemIsAbsorbable(e)       (e)->flags & 0x10
 
 Roles of next and jump:
 
@@ -1008,7 +990,7 @@ Example: PATTERN ((B C)* | A)   -- GROUP + ALT combined
   final SEP.
 
   BEGIN.jump names the group's END so that entering the group can mark that
-  END visited in one step (see X-6).
+  END visited in one step (see IX-6).
 
 V-5. Reluctant Flag (RPR_ELEM_RELUCTANT)
 
@@ -1041,9 +1023,6 @@ At runtime (nfa_advance), the flag controls Depth-First Search
     Greedy:    primary path = next (enter group), second path = END.next (skip)
     Reluctant: primary path = END.next (skip), second path = next (enter group)
 
-The absorption optimization requires greedy quantifiers. Reluctant
-quantifiers are excluded from absorbability analysis (see V-7).
-
 V-6. Empty Match Flags (RPR_ELEM_EMPTY_LOOP, RPR_ELEM_EMPTY_PREFERRED)
 
 Both flags are set during Phase 4 (fillRPRPatternGroup) on the END element
@@ -1064,7 +1043,7 @@ Both examples keep their BEGIN/END pair through Phase 1.  A single nullable
 child, as in (A?)*, is multiplied away by (g) into A*, and an unquantified
 group is unwrapped by (h), so neither leaves an END to carry the flag.
 
-It marks the END for the cycle detection of X-6, which only ever tests a
+It marks the END for the cycle detection of IX-6, which only ever tests a
 nullable END, and it lets nfa_advance_end offer a fast-forward exit beside
 the loop-back below min, treating the remaining required iterations as
 empty matches.
@@ -1076,73 +1055,7 @@ skip it.  The group's own greed cannot decide this: in ((A? B?){2}) min
 equals max, so the group has no choice of iteration count left to be
 greedy or reluctant about, while the body still prefers to consume rows.
 The flag is what distinguishes ((A? B?){2}) from ((A?? B??){2}).
-(See X-4(c) for detailed runtime behavior.)
-
-V-7. Absorbability Analysis (RPR_ELEM_ABSORBABLE)
-
-Context absorption is an optimization technique that reduces O(n^2) to O(n).
-(Runtime behavior is described in Chapter IX.)
-
-This phase determines whether the pattern has a structure suitable for the
-absorption optimization and sets flags on the relevant elements:
-
-  RPR_ELEM_ABSORBABLE         Absorption comparison point
-  RPR_ELEM_ABSORBABLE_BRANCH  Element within an absorbable region
-
-Eligibility conditions:
-
-  (1) SKIP PAST LAST ROW (not NEXT ROW)
-  (2) Frame end is UNBOUNDED FOLLOWING
-  (3) No DEFINE variable depends on match_start (see IX-3(c))
-
-Structural conditions (isUnboundedStart + computeAbsorbabilityRecursive):
-
-  Case 1: Simple VAR+ (e.g., A+)
-          -> ABSORBABLE | ABSORBABLE_BRANCH set on the VAR
-  Case 2: GROUP+ with fixed-length children (min == max, recursively)
-          e.g., (A B)+, (A B{2})+, ((A (B C){2}){2})+ ->
-          ABSORBABLE_BRANCH on all elements within the group,
-             ABSORBABLE | ABSORBABLE_BRANCH on END
-
-          Why this is safe: when every child has min == max, the group
-          is semantically equivalent to unrolling its body into {1,1}
-          elements.  E.g., (A B{2})+ behaves like (A B B)+.  Each
-          iteration consumes a fixed number of rows, so an earlier
-          context's count always dominates a later one's (monotonicity).
-
-  Case 3: GROUP+ whose body starts with VAR+ (e.g., (A+ B)+)
-          -> Recurses from BEGIN into the body, applying Case 1.
-            ABSORBABLE | ABSORBABLE_BRANCH set on A, and
-            ABSORBABLE_BRANCH on the enclosing BEGIN.
-            B and END get no flags -> absorption stops once past A.
-  Case 4: ALT (e.g., A+ | B+)
-          -> Each branch, reached through the SEP chain, is judged on
-             its own by the cases above.  The ALT gets
-             ABSORBABLE_BRANCH when any branch qualifies; SEPs get no
-             flags.  e.g., A+ | C D (A+ only), ((A+ B) | C) D (A+).
-             (See B-7)
-
-The walk starts at element 0 and descends only through a greedy BEGIN
-or an ALT at the start of a scope, so only the first element of each
-scope can become a comparison point: A B+ gets no flags.  Case 2
-rejects any ALT inside the group, even one whose branches have equal
-length, so (A | B)+ gets no flags although V-3 counts such a body as
-fixed.  The walk then tries the ALT's branches, so (A+ | B)+ still
-flags A+ by Case 1.
-
-A reluctant group disqualifies its whole subtree.  computeAbsorbability-
-Recursive() returns at such a BEGIN, so (A+ B)+? gets no flags at all
-even though A+ itself is greedy: the group prefers its shorter
-alternative, which is the opposite of the ordering absorption relies on.
-
-Absorbability is determined per-element, not per-pattern.
-Absorption comparison is performed only when a state resides at an
-element with the RPR_ELEM_ABSORBABLE flag. Once a state leaves the
-flagged region, absorption is permanently disabled for that state.
-
-Through this mechanism, the runtime guarantees monotonicity:
-"a context that started earlier always subsumes a context that
-started later."
+(See IX-4(c) for detailed runtime behavior.)
 
 Chapter VI  NFA Runtime Data Structures
 ============================================================================
@@ -1155,7 +1068,6 @@ A single NFA state represents "how far the pattern has progressed."
   -----------------------------------------------------------
   elemIdx       Index of the current pattern element
   counts[]      Repetition count per group depth
-  isAbsorbable  Whether the state is in an absorbable region
   next          Next state in the linked list
 
 The size of the counts array is rpPattern->maxDepth (= maximum group
@@ -1191,14 +1103,13 @@ element has to exit there (callers assert RPRElemWithinMax), so it cannot
 overflow.  An unbounded quantifier's count stops at Max(min, 1).  Above min
 neither RPRElemCanLoop() nor RPRElemCanExit() depends on the value, so two
 states that differ only there have the same future; stopping the count
-there makes nfa_states_equal() merge them and the count-dominance test of
-IX-3 read them as equal.  Without the clamp a diverging unbounded pattern
+there makes nfa_states_equal() merge them.  Without the clamp a diverging unbounded pattern
 that never reaches FIN keeps O(n^2) states that differ only above min
 and rechecks each of them in the linear scan of nfa_append_state_unique()
 -- (A{2,} B)+ C with C never true is such a pattern.  The floor of 1 keeps a
 min-0 group's "entered, nothing completed yet" (count 0) apart from
-"completed an iteration" (count 1): the isAbsorbable derivation relies on
-the counts alone to tell those apart.  Every other reader of counts[] that
+"completed an iteration" (count 1), and a VAR that has matched apart from a
+fresh arrival.  Every other reader of counts[] that
 decides something is unaffected by the clamp; the list is in the comment at
 nfa_states_equal().
 
@@ -1219,8 +1130,6 @@ start row."
                         itself is never read)
   matchUpdated          Whether the advance now running already recorded
                         a match (at most one per advance)
-  hasAbsorbableState    Whether this context can absorb other contexts
-  allStatesAbsorbable   Whether this context can be absorbed
   next, prev            Doubly-linked list
 
 Since the NFA is nondeterministic, multiple states can coexist
@@ -1265,9 +1174,8 @@ VI-3. RPR Fields of WindowAggState
   currentPos + 1 after each row, and the on-demand path in
   update_reduced_frame creates one only where none exists.  Other code
   relies on the head holding the smallest matchStartRow: the lookup in
-  update_reduced_frame (VII-1), the tuplestore mark (VII-6), the
-  nav_match_start the head context uses without invalidation (VII-5), and
-  the tail-to-head walk of absorption (IX-5).
+  update_reduced_frame (VII-1), the tuplestore mark (VII-6), and the
+  nav_match_start the head context uses without invalidation (VII-5).
 
 Memory management:
 
@@ -1276,7 +1184,7 @@ Memory management:
   returned to the pool upon deallocation.
   This reduces the overhead of frequent allocation/deallocation.
 
-Chapter VII  NFA Execution: 3-Phase Model
+Chapter VII  NFA Execution: 2-Phase Model
 ============================================================================
 
 VII-1. Entry Point and Overall Flow
@@ -1315,7 +1223,7 @@ Pseudocode of the row processing loop:
           ExecRPRCleanupDeadContexts()      -- clean up after finalization
           break
 
-      ExecRPRProcessRow(currentPos)         -- 3-phase processing
+      ExecRPRProcessRow(currentPos)         -- 2-phase processing
       ExecRPRStartContext(currentPos + 1)   -- pre-create next start point
       ExecRPRCleanupDeadContexts()          -- remove dead contexts
 
@@ -1645,20 +1553,16 @@ in the DEFINE.  Each dimension is reported only when some navigation feeds it
 (hasMaxNav, hasFirstNav), so an empty one prints nothing rather than a reach of
 zero.
 
-VII-7. ExecRPRProcessRow(): 3-Phase Processing
+VII-7. ExecRPRProcessRow(): 2-Phase Processing
 
-NFA processing for a single row is divided into three phases:
+NFA processing for a single row is divided into two phases:
 
   +--------------------------------------------+
   |  Phase 1: MATCH (convergence)              |
   |  Compare the current row against each VAR  |
   |  state. Remove states that fail to match.  |
   |                                            |
-  |  Phase 2: ABSORB (absorption)              |
-  |  Merge duplicate contexts to prevent       |
-  |  state explosion.                          |
-  |                                            |
-  |  Phase 3: ADVANCE (expansion)              |
+  |  Phase 2: ADVANCE (expansion)              |
   |  Expand epsilon transitions to prepare     |
   |  for the next row.                         |
   +--------------------------------------------+
@@ -1666,7 +1570,6 @@ NFA processing for a single row is divided into three phases:
 This ordering is important:
 
   - Match executes first to "consume the current row."
-  - Absorb executes immediately after Match, when states have been updated.
   - Advance executes last to prepare "states waiting for the next row."
 
 Chapter VIII  Phase 1: Match
@@ -1690,193 +1593,10 @@ Match determination (nfa_eval_var_match):
   If varId exceeds the range (variable not defined in DEFINE):
       Unconditionally true (matches all rows)
 
-Immediate advance to the comparison point:
-
-  For a VAR inside an absorbable region -- one carrying
-  RPR_ELEM_ABSORBABLE_BRANCH without being the comparison point itself --
-  that has no iteration left (count >= max) and whose next element is END,
-  the Match phase advances through the END chain immediately.
-  This is necessary for accurate state comparison in Phase 2 (Absorb).
-
-  Example: In PATTERN ((A B)+), A stays where it is when it matches, since
-  its next element is B; when B matches, the state advances through END so
-  that the group count is complete for the absorption comparison with
-  other contexts.
-
-Chapter IX  Phase 2: Absorb (Context Absorption)
+Chapter IX  Phase 2: Advance (Epsilon Transition Expansion)
 ============================================================================
 
-Absorption is the runtime optimization that collapses contexts which
-have converged on identical future behavior.  Two contexts are
-treated as equivalent when one's bookkeeping (elemIdx and per-depth
-iteration counts) is dominated by another's; the younger one is then
-discarded.  The optimization is safe because pattern matching is
-monotonic -- an earlier context's reachable matches always contain a
-later context's.  This is what reduces the naive O(N^2) state count
-to O(N).
-
-IX-1. Problem
-
-In the current implementation, a new context is started for each row
-processed.  Applying PATTERN (A+) to 10 rows produces 10 contexts,
-each of which tracks state independently.
-
-If there are N rows, the total number of states becomes O(N^2):
-
-  Context 1 (started at row 1): can match A up to N times
-  Context 2 (started at row 2): can match A up to N-1 times
-  ...
-  Context N (started at row N): can match A 1 time
-
-IX-2. Solution: Context Absorption
-
-Key observation: a context started earlier contains all matches
-of a later-started context (monotonicity principle).
-
-If Context 1 started at row 1 and matched A 5 times, the state
-where Context 2 (started at row 2) matched A 4 times is already
-contained within Context 1.
-
-Therefore Context 2 can be "absorbed" into Context 1.
-
-Worked example for PATTERN (A+) over 3 rows (each matches A):
-
-  After row 1:
-    Ctx_1 (started row 1): state at A with counts[0] = 1
-
-  After row 2:
-    Ctx_1: state at A with counts[0] = 1 (stays at Max(min, 1) = 1)
-    Ctx_2 (started row 2): state at A with counts[0] = 1
-    -> Same elemIdx; Ctx_1.count (1) >= Ctx_2.count (1), so Ctx_1 covers
-       Ctx_2.
-    -> Ctx_2 absorbed.
-
-  After row 3:
-    Ctx_1: state at A with counts[0] = 1
-    Ctx_3 (started row 3): state at A with counts[0] = 1
-    -> Ctx_1.count (1) >= Ctx_3.count (1), so Ctx_1 covers Ctx_3.
-    -> Ctx_3 absorbed.
-
-Both counts sit at Max(min, 1) = 1 (VI-1); below min, as for A{2,}, the
-earlier count is strictly larger.
-
-Total active contexts stays at O(1) instead of growing with N.
-
-The monotonicity argument covers only a context's future (in-progress)
-matches, not a match it has already recorded (matchedState) -- e.g., one
-on a non-absorbable branch, which an absorbing context cannot reproduce.
-Absorption therefore excludes any context holding a recorded match (see
-nfa_update_absorption_flags()).  This costs no efficiency: SKIP PAST LAST
-ROW still prunes such redundant contexts once the covering match is
-recorded (nfa_prune_skipped_contexts(), called from ExecRPRProcessRow()).
-
-IX-3. Absorption Conditions
-
-Planner-time prerequisites (all must hold for absorption to be enabled):
-
-  (a) SKIP PAST LAST ROW.  SKIP TO NEXT ROW creates overlapping
-      contexts that cannot be safely absorbed.
-  (b) Unbounded frame (ROWS BETWEEN CURRENT ROW AND UNBOUNDED
-      FOLLOWING).  Limited frames apply differently to each context,
-      breaking the monotonicity principle.
-  (c) No match_start_dependent navigation in DEFINE.
-
-      Mechanism: each context has a different matchStartRow, so FIRST
-      resolves to a different row for each context at the same
-      currentpos.  An earlier context's DEFINE result no longer
-      subsumes a later one's, making count-dominance comparison
-      invalid.  Rather than comparing matchStartRow at runtime (which
-      would complicate the absorb path), any match_start dependency
-      disables absorption entirely.
-
-      Navigation content              match_start dep.  absorption
-      ------------------------------------------------------------
-      No navigation                   none              safe
-      PREV/NEXT only                  none              safe
-      LAST (no offset)                none              safe
-      LAST (with offset)              boundary check    unsafe
-      FIRST (any)                     direct            unsafe
-      Compound (inner FIRST)          direct            unsafe
-      Compound (inner LAST, no off.)  none              safe
-      Compound (inner LAST, w/off.)   boundary check    unsafe
-
-  The "match_start dep." column classifies how the navigation ties a
-  DEFINE result to the context's matchStartRow:
-
-    none            Independent of matchStartRow.  The result depends
-                    only on currentpos (or a fixed offset from it), so
-                    every context evaluates it identically.
-    direct          Computed from matchStartRow itself -- FIRST counts
-                    forward from match start -- so the resolved row,
-                    and thus the result, differs per context.
-    boundary check  The resolved row is currentpos-relative (LAST with
-                    a backward offset, or a compound whose inner LAST
-                    carries an offset), but its in-range test is taken
-                    against the match range [matchStartRow, currentpos].
-                    The range bound differs per context, so the result
-                    can too.
-
-  Only "none" is safe for absorption; "direct" and "boundary check"
-  both make an earlier context's result stop subsuming a later one's
-  (see (c) above).
-
-Runtime conditions (evaluated per context pair):
-
-  (1) The pattern is marked as isAbsorbable (see V-7)
-  (2) allStatesAbsorbable of the target context is true
-  (3) An earlier context "covers" all states of the target
-
-Cover condition (nfa_states_covered) -- "count-dominance":
-
-  Every state of the later context must sit on an element carrying
-  RPR_ELEM_ABSORBABLE, the comparison point; a state anywhere else
-  makes the two contexts incomparable and nothing is covered.  Such a
-  state is covered when the earlier context holds an absorbable state
-  with the same elemIdx whose count at that element's depth is greater
-  than or equal -- a same-elemIdx state that has already left the
-  absorbable region does not cover.  The earlier context's count (an
-  iteration count, stopped at Max(min, 1) for an unbounded element) thus
-  dominates the later one's; this is the count-dominance comparison
-  referenced in IX-3(c).
-
-IX-4. Dual-Flag Design
-
-Two boolean flags make the absorption decision efficient:
-
-  hasAbsorbableState (monotonic: only true->false transition possible)
-    "Does this context have the ability to absorb other contexts?"
-    true if at least one absorbable state exists.
-    Transitions to false when states are removed leaving no absorbable
-    states.
-    Once false, it never becomes true again.
-
-  allStatesAbsorbable (dynamic until a match is recorded)
-    "Can this context be absorbed?"
-    true if all states are in an absorbable region and no match is
-    recorded.
-    Becomes false when a non-absorbable state is added; reverts to true
-    when it is removed.  Recording a match also sets it false and that
-    does not revert, since absorbing would free the match.
-
-IX-5. Absorption Order
-
-nfa_absorb_contexts() traverses from tail (newest) to head (oldest).
-
-  for ctx = tail to head:
-      if ctx.allStatesAbsorbable:
-          for older = ctx.prev to head:
-              if older.hasAbsorbableState:
-                  if nfa_states_covered(older, ctx):
-                      free(ctx)  -- absorbed
-                      break
-
-Since inspection starts from the newest context, the most recently started
-(= having the shortest match) context is absorbed first.
-
-Chapter X  Phase 3: Advance (Epsilon Transition Expansion)
-============================================================================
-
-X-1. Overview
+IX-1. Overview
 
 nfa_advance() expands epsilon transitions from each state after Match,
 generating "new states waiting for the next row."
@@ -1892,7 +1612,7 @@ An epsilon transition is a transition that moves without consuming a row:
 Expansion stops upon reaching a VAR element, and the state is added.
 This is because VAR is the element that "will consume the next row."
 
-X-2. Processing Order: DFS and Preferment
+IX-2. Processing Order: DFS and Preferment
 
 advance processes states in lexicographic order,
 performing Depth-First Search (DFS) on each state.
@@ -1909,7 +1629,7 @@ Example: PATTERN (A | B) C
 nfa_append_state_unique() prevents duplicate addition of the same state,
 so the state added first (= from the preferred branch) is retained.
 
-X-3. Routing Function: nfa_route_to_elem()
+IX-3. Routing Function: nfa_route_to_elem()
 
 Most inter-element transitions in the advance phase go through
 nfa_route_to_elem(), but three callers reach nfa_advance_state()
@@ -1935,7 +1655,7 @@ nfa_route_to_elem() branches on the type of the next element:
 With this structure, advance recursively follows epsilon transitions
 until reaching a VAR, consistently stopping only at VAR elements.
 
-X-4. Per-Element advance Behavior
+IX-4. Per-Element advance Behavior
 
 (a) ALT (nfa_advance_alt)
 
@@ -1961,7 +1681,7 @@ X-4. Per-Element advance Behavior
   BEGIN does not reset the count at its depth; it only asserts the slot
   is already zero.  Under the count-clear policy the previous occupant
   of a depth slot clears it on the way out, so entry finds it clean.
-  See X-4(c) and VI-1.
+  See IX-4(c) and VI-1.
 
   Greedy (default):
     (1) Enter the group body (move via next)
@@ -2027,12 +1747,10 @@ X-4. Per-Element advance Behavior
   Every exit and skip in the advance phase goes through
   nfa_state_exit_to(), which clears the exited depth slot and counts one
   iteration on an END it lands on (RPRCountIncrement()): the exits of (c) and (d), the
-  fast-forward of (c), the min=0 VAR skip of X-3 and the group skip of
+  fast-forward of (c), the min=0 VAR skip of IX-3 and the group skip of
   (b).  A skip that lands on an outer END therefore counts one iteration
   of that group, and the group's min check and the below-min
-  fall-through of X-6 read that count.  The inline END chain of
-  nfa_match() (Chapter VIII) repeats the clear and increment by hand, so
-  the two must change together.
+  fall-through of IX-6 read that count.
 
 (e) FIN
 
@@ -2063,7 +1781,7 @@ X-4. Per-Element advance Behavior
   nfa_advance() has finished with the context and calls
   nfa_prune_skipped_contexts() there.
 
-X-5. State Deduplication: nfa_append_state_unique()
+IX-5. State Deduplication: nfa_append_state_unique()
 
 When adding a new state to a context, it is compared against existing
 states;
@@ -2076,7 +1794,7 @@ explosion.
 Because DFS order causes preferred-branch states to be added first,
 identical states from lower-priority branches are automatically discarded.
 
-X-6. Cycle Detection: nfaVisitedEnds
+IX-6. Cycle Detection: nfaVisitedEnds
 
 When a group body can produce an empty match,
 looping back from END may cause an infinite loop.
@@ -2093,7 +1811,7 @@ To prevent this:
 
   (1) At compile time: set the RPR_ELEM_EMPTY_LOOP flag on the END of
       groups whose body is nullable.  The runtime effect of this flag
-      is described in X-4(c): when count < min, a fast-forward exit
+      is described in IX-4(c): when count < min, a fast-forward exit
       path is added, resolving the deadlock where count cannot
       increase due to empty matches.
 
@@ -2107,7 +1825,7 @@ To prevent this:
       epsilon transitions, so no row was consumed since the last visit, or
       since the group was entered.  The state that reaches it is not
       discarded: it leaves the group there, so that "leave the group"
-      keeps its rank among the alternatives (see X-4(c)).  The entry mark
+      keeps its rank among the alternatives (see IX-4(c)).  The entry mark
       is what catches the first iteration: without it the first arrival
       finds the END unmarked, an empty iteration at count >= min loops
       back, and a derivation the standard excludes is kept --
@@ -2158,10 +1876,10 @@ To prevent this:
   outer count does not advance while the inner one spins, so "the count
   stops at min" is not on its own a termination argument.
 
-Chapter XI  Match Result Processing
+Chapter X  Match Result Processing
 ============================================================================
 
-XI-1. Match Result
+X-1. Match Result
 
 RPR tracks the current match result as a single entry in WindowAggState
 with two fields: rpr_match_start and rpr_match_length.  When
@@ -2196,10 +1914,10 @@ counts it under NFA Matched.  The frame accessors never see that 0,
 though.  row_is_in_reduced_frame() returns -1 for RF_EMPTY_MATCH exactly
 as for RF_UNMATCHED, so the row's reduced frame is empty.  It cannot
 return 0 there: 0 is its "RPR not defined" answer, which the accessors
-and the aggregation loop of XI-5 read as the unclipped full frame.
+and the aggregation loop of X-5 read as the unclipped full frame.
 RF_FRAME_HEAD returns the match length (>= 1) and RF_SKIPPED returns -2.
 
-XI-2. AFTER MATCH SKIP
+X-2. AFTER MATCH SKIP
 
 Determines the starting point for the next match attempt after a successful
 match:
@@ -2214,14 +1932,14 @@ match:
 
 The clause is optional and its absence is not neutral: the grammar
 supplies SKIP PAST LAST ROW, so that is what an RPR window gets by
-default, and with it the absorption prerequisite of IX-3(a).
+default.
 
 RPSkipTo has a third value, ST_NONE, which the RPR productions never
 produce.  It is what a window with no row pattern common syntax leaves in
 WindowClause.rpSkipTo, so ST_NONE means "not an RPR window", never "an
 RPR window that did not say".
 
-The result slot of XI-1 holds one match at a time, so SKIP TO NEXT ROW
+The result slot of X-1 holds one match at a time, so SKIP TO NEXT ROW
 needs it cleared before each row: ExecWindowAgg() calls
 clear_reduced_frame() at the top of every row when rpSkipTo is
 ST_NEXT_ROW.  Without that, a row inside the previous match would
@@ -2230,7 +1948,7 @@ starting a match of its own.  SKIP PAST LAST ROW keeps the slot across
 rows, which is exactly what makes the interior rows of its match report
 as skipped.
 
-XI-3. INITIAL vs SEEK
+X-3. INITIAL vs SEEK
 
   Standard definition (ISO/IEC 19075-5 6.12):
   INITIAL: "is used to look for a match whose first row is R."
@@ -2244,7 +1962,7 @@ XI-3. INITIAL vs SEEK
   Only INITIAL is supported, searching only for matches starting at each
   row position pos.
 
-XI-4. Bounded Frame Handling
+X-4. Bounded Frame Handling
 
   With RPR, the frame mode is always ROWS and the frame start must be
   CURRENT ROW. The frame end must be UNBOUNDED FOLLOWING or a positive
@@ -2268,11 +1986,7 @@ XI-4. Bounded Frame Handling
   prevents matches from extending beyond the window frame.  The sum is
   clamped to PG_INT64_MAX on overflow.
 
-  Note that bounded frames also disable context absorption at the
-  planner level (see IX-3(b)), since the frame boundary breaks the
-  monotonicity assumption required for correct absorption.
-
-XI-5. Window Aggregates over the Reduced Frame
+X-5. Window Aggregates over the Reduced Frame
 
   RPR switches off the moving-aggregate path.  eval_windowaggregates()
   marks every plain aggregate for restart on every row when
@@ -2284,10 +1998,10 @@ XI-5. Window Aggregates over the Reduced Frame
   unmatched row, or when the base row of the aggregation turns out to be
   an interior (RF_SKIPPED) row of a match.
 
-Chapter XII  Worked Example: Full Execution Trace
+Chapter XI  Worked Example: Full Execution Trace
 ============================================================================
 
-XII-1. Query
+XI-1. Query
 
   SELECT company, tdate, price,
          first_value(price) OVER w AS start_price,
@@ -2303,7 +2017,7 @@ XII-1. Query
            B AS price < PREV(price)
   );
 
-XII-2. Data
+XI-2. Data
 
   Row#    tdate       price
   --------------------------
@@ -2313,7 +2027,7 @@ XII-2. Data
   3       2024-01-04  115
   4       2024-01-05  130
 
-XII-3. Compilation Result
+XI-3. Compilation Result
 
   PATTERN (A+ B) -> unchanged after optimization
 
@@ -2324,9 +2038,8 @@ XII-3. Compilation Result
    2   FIN    0      1    1    -1    -1
 
   DEFINE: A -> "price > PREV(price)", B -> "price < PREV(price)"
-  isAbsorbable = true (A+ is a simple unbounded VAR)
 
-XII-4. Execution Trace
+XI-4. Execution Trace
 
 The trace lists every variable's DEFINE value together for readability.  In
 the lazy model each variable is evaluated only when a state consumes it
@@ -2350,8 +2063,7 @@ RPR_VAR_UNEVALUATED.
     Phase 1 (Match): A(0) state vs varMatched[0]=false -> state removed
     C0.states = [] (empty)
 
-    Phase 2 (Absorb): skipped (no states)
-    Phase 3 (Advance): skipped (no states)
+    Phase 2 (Advance): skipped (no states)
 
   Context C1 created (matchStartRow=1).
   Initial advance: C1.states = [{elemIdx=0, counts=[0]}]
@@ -2375,7 +2087,7 @@ RPR_VAR_UNEVALUATED.
     Phase 1 (Match): A(0) match succeeds -> counts[0]++ -> counts=[1]
     C1.states = [{elemIdx=0, counts=[1]}]
 
-    Phase 3 (Advance):
+    Phase 2 (Advance):
       State {elemIdx=0, counts=[1]}: A+ (min=1, count=1, max=INF)
         count >= min, so:
         Greedy -> loop first: keep {elemIdx=0, counts=[1]}
@@ -2402,17 +2114,15 @@ RPR_VAR_UNEVALUATED.
     C1.states = [{elemIdx=0, counts=[1]}]
     C2.states = [{elemIdx=0, counts=[1]}]
 
-    Phase 2 (Absorb):
-      Does C1 (started earlier) cover C2?
-        C1: {elemIdx=0, counts=[1]}, C2: {elemIdx=0, counts=[1]}
-        Same elemIdx, C1.counts >= C2.counts -> covered
-      C2 absorbed. -> removed.
-
-    Phase 3 (Advance):
+    Phase 2 (Advance), in C1 and again in C2:
       {elemIdx=0, counts=[1]}: Greedy -> loop + exit
         Loop: {elemIdx=0, counts=[1]}
         Exit: reset counts[0]=0, next(=1) -> {elemIdx=1, counts=[0]}
     C1.states = [{elemIdx=0, counts=[1]}, {elemIdx=1, counts=[0]}]
+    C2.states = [{elemIdx=0, counts=[1]}, {elemIdx=1, counts=[0]}]
+
+    C2 now holds the same states as C1, and nothing collapses them; C2
+    runs on until C1's match frees it.
 
   Context C3 created (matchStartRow=3).
 
@@ -2424,12 +2134,12 @@ RPR_VAR_UNEVALUATED.
     varMatched = [false, true]
 
   ExecRPRProcessRow(3):
-    Phase 1 (Match):
+    Phase 1 (Match), in C1 (C2 goes the same way):
       {elemIdx=0, counts=[1]}: A does not match -> removed
       {elemIdx=1, counts=[0]}: B matches -> counts=[1]
     C1.states = [{elemIdx=1, counts=[1]}]
 
-    Phase 3 (Advance):
+    Phase 2 (Advance):
       {elemIdx=1, counts=[1]}: B (min=1, max=1)
         count(1) >= max(1) -> unconditional exit
         Reset counts[0]=0, next = 2 (FIN)
@@ -2447,8 +2157,8 @@ RPR_VAR_UNEVALUATED.
 --- Row 4 (price=130) ---
 
   update_reduced_frame(4) called.
-  C3 was pruned when C1 recorded its match: under SKIP PAST LAST ROW every
-  context that started within the match's range is freed there.
+  C2 and C3 were freed when C1 recorded its match: under SKIP PAST LAST ROW
+  every context that started within the match's range is freed there.
   C4 is the head context and starts at 4, so it is the target.
 
   DEFINE values, row 4:
@@ -2458,7 +2168,7 @@ RPR_VAR_UNEVALUATED.
   ... No subsequent rows, so ExecRPRFinalizeAllContexts() is called.
   Match incomplete -> unmatched.
 
-XII-5. Final Result
+XI-5. Final Result
 
   Row 0: unmatched     -> reduced frame empty (window funcs NULL, count() 0)
   Row 1: match head    -> frame = rows 1 through 3
@@ -2466,7 +2176,7 @@ XII-5. Final Result
   Row 3: inside match  -> skipped
   Row 4: unmatched     -> reduced frame empty (window funcs NULL, count() 0)
 
-Chapter XIII  Deparse and EXPLAIN Output
+Chapter XII  Deparse and EXPLAIN Output
 ============================================================================
 
 An RPR window is printed back by two independent printers, and they produce
@@ -2474,7 +2184,7 @@ different text on purpose.  Both must round-trip: what pg_get_viewdef()
 prints has to re-parse into the same query, and what EXPLAIN prints has to
 describe the pattern the executor will actually run.
 
-XIII-1. Two Printers, Two Spellings
+XII-1. Two Printers, Two Spellings
 
 pg_get_viewdef() and friends (get_rule_windowspec(), get_rule_pattern() in
 ruleutils.c) walk the parse tree the parser built, so a stored view shows
@@ -2491,15 +2201,7 @@ self-consistency, so a top-level A | B explains as "(a | b)" where
 pg_get_viewdef() prints it bare.  Only the pattern is shown; the DEFINE
 clause and the skip mode do not appear in EXPLAIN output.
 
-XIII-2. Reading the Compiled Array
-
-Two markers may follow a quantifier in EXPLAIN's output, and they report the
-flags of V-7: "#" on an element carrying RPR_ELEM_ABSORBABLE, the comparison
-point, and "~" on one carrying only RPR_ELEM_ABSORBABLE_BRANCH, the region.
-So "a+#" is an absorbable A+, "(a~ b~){2,}#" an absorbable (A B){2,}, and a
-pattern that prints no marker at all was found unabsorbable.  Neither
-character can occur in an unquoted variable name, and a name containing one
-is double-quoted, so a marker is never read as part of a name.
+XII-2. Reading the Compiled Array
 
 The printer leans on two compile-time invariants.  A {1,1} group never
 reaches the array (V-3 (h)), so every surviving BEGIN/END pair carries a
@@ -2516,7 +2218,7 @@ alternation's own post-ALT element.  That is how rpr_alt_scope_end()
 (explain.c) bounds an alternation and walks its branch boundaries, and a
 change to the SEP chain has to keep both properties.
 
-XIII-3. Pattern Variable Quoting
+XII-3. Pattern Variable Quoting
 
 A pattern variable is printed by quote_pattern_variable() (ruleutils.c),
 which is quote_identifier() plus one extra case: the name permute is quoted
@@ -2535,7 +2237,7 @@ quote_pattern_variable() is exported from ruleutils.h precisely so that
 EXPLAIN's own printer can call it.  Both printers must spell a variable the
 same way, so a new printer calls it rather than quote_identifier().
 
-XIII-4. Reluctance On A Fixed Count
+XII-4. Reluctance On A Fixed Count
 
 The parse-tree printer emits nothing at all for a {1,1} node, so a reluctant
 {1,1} would print as a bare '?', which re-parses as the {0,1} quantifier.
@@ -2548,7 +2250,7 @@ pass: buildRPRPattern() runs Phase 1 on a copy of the pattern and never
 writes back to the WindowClause.  That is why only one of the two printers
 needs the guard.
 
-XIII-5. Settling the Column Names a DEFINE Clause References
+XII-5. Settling the Column Names a DEFINE Clause References
 
 Inside DEFINE a column reference has no qualifier available, because the
 qualifier slot names a pattern variable.  get_rule_define() prints with
@@ -2588,7 +2290,7 @@ reserved name is printed on its RTE's column alias list.  Where that code
 cannot print a renamed column, a DEFINE clause shares the limit with every
 other reference to the column.
 
-XIII-6. Navigation Names Shadow User Functions
+XII-6. Navigation Names Shadow User Functions
 
 Within a DEFINE clause the parser binds an unqualified prev, next, first or
 last to a navigation operation before any catalog lookup (III-5), so an
@@ -2606,7 +2308,7 @@ the way it does varprefix.  get_parameter() reads the same flag to print a
 routine parameter as $n, since the spelling qualified with the routine name is
 rejected in DEFINE and the bare one may be captured by a column (III-4).
 
-XIII-7. DEFINE Vars Under a GROUP RTE
+XII-7. DEFINE Vars Under a GROUP RTE
 
 When a query groups, parse analysis replaces grouped expressions with Vars of
 a GROUP RTE, and the deparser expands those back with flatten_group_exprs()
@@ -2629,7 +2331,7 @@ ignored, back into a Var naming the merged column, which is what the user
 wrote.  Inputs are folded before the node that holds them, so a merge built
 over another merge is seen whole once its inner merge has become a Var again.
 
-XIII-8. Navigation Trim in EXPLAIN
+XII-8. Navigation Trim in EXPLAIN
 
 The two navigation reaches of VII-6 are printed as Nav Mark Lookback and Nav
 Mark Lookahead, read straight out of the WindowAggState.  They appear for a
@@ -2642,33 +2344,33 @@ reach the retain-all state; a forward reach that overflows clamps to
 PG_INT64_MAX, which prints as "infinite", and EXPLAIN asserts that the
 lookahead is never retain-all.
 
-XIII-9. NFA Counters Under EXPLAIN ANALYZE
+XII-9. NFA Counters Under EXPLAIN ANALYZE
 
 With ANALYZE, once the tuplestore exists, show_windowagg_info() (explain.c)
 adds the matcher's counters from the WindowAggState via show_rpr_nfa_stats().
 States: peak live, total created, and merged, the new states
-nfa_append_state_unique() discards as duplicates (X-5).  Contexts: peak live
+nfa_append_state_unique() discards as duplicates (IX-5).  Contexts: peak live
 and total created, plus the outcome counters, which the code that frees a
 context updates; ExecRPRFreeContext() itself records no outcome.
 update_reduced_frame() counts the context whose result it registers as
 matched, with length matchEndRow - matchStartRow + 1 (0 for an empty match),
 or else as failed.  ExecRPRCleanupDeadContexts() counts a context that died
 without a recorded match as failed, unless it never processed its start row,
-as with one created for a row beyond the partition.  Absorption counts its
-context as absorbed (IX), and SKIP PAST LAST ROW counts the contexts it
-frees because they start inside a recorded match as skipped (XI-2).
+as with one created for a row beyond the partition.  SKIP PAST LAST ROW
+counts the contexts it
+frees because they start inside a recorded match as skipped (X-2).
 ExecRPRRecordContextFailure() reports a failure of length 1 as pruned and any
 other as mismatched, so the pruned counter is not SKIP pruning.  Every length
-but a match's is lastProcessedRow - matchStartRow + 1.  Matched, mismatched,
-absorbed and skipped carry min/max/avg lengths, shown only when the count is
+but a match's is lastProcessedRow - matchStartRow + 1.  Matched, mismatched
+and skipped carry min/max/avg lengths, shown only when the count is
 nonzero.  The text format folds these into the NFA States, NFA Contexts and
-NFA lines and prints the absorbed/skipped line only when either is nonzero;
+NFA lines and prints the skipped line only when that count is nonzero;
 the other formats emit every count as its own property.
 
-Chapter XIV  Summary of Key Design Decisions
+Chapter XIII  Summary of Key Design Decisions
 ============================================================================
 
-XIV-1. Flat Array vs Tree-Based NFA
+XIII-1. Flat Array vs Tree-Based NFA
 
   The compiled pattern is stored as a flat array of fixed-size 16-byte
   RPRPatternElement structs rather than as a tree.
@@ -2677,7 +2379,7 @@ XIV-1. Flat Array vs Tree-Based NFA
   other by 2-byte index instead of by pointer, and the whole array can
   be copied with a single memcpy when the plan node is copied.
 
-XIV-2. Forward-only Execution vs Backtracking
+XIII-2. Forward-only Execution vs Backtracking
 
   The NFA is simulated forward-only, tracking a set of live states,
   rather than by backtracking.
@@ -2692,15 +2394,14 @@ XIV-2. Forward-only Execution vs Backtracking
   naturally, with greedy or reluctant behavior per quantifier obtained by
   reversing that order.
 
-XIV-3. Per-Context Management
+XIII-3. Per-Context Management
 
   A separate match context is maintained for each start row.
 
-  This supports overlapping matches under SKIP TO NEXT ROW, determines
-  each row's frame independently, and lets the absorption optimization
-  eliminate redundant contexts in O(n).
+  This supports overlapping matches under SKIP TO NEXT ROW and determines
+  each row's frame independently.
 
-XIV-4. Memory Pool Management
+XIII-4. Memory Pool Management
 
   NFA states are managed through a custom free list, and both RPRNFAState
   and RPRNFAContext are allocated in a partition-lifespan memory context
@@ -2711,7 +2412,7 @@ XIV-4. Memory Pool Management
   counts[] array), but maxDepth is fixed within a single query, so all
   states have the same size.
 
-XIV-5. Execution Optimization Summary
+XIII-5. Execution Optimization Summary
 
   The following optimizations make the NFA simulation practical.
 
@@ -2726,11 +2427,11 @@ XIV-5. Execution Optimization Summary
 
     Significance: Reducing the element count directly shrinks the state
     space, decreasing the cost of all subsequent runtime phases (match,
-    absorb, advance).
+    advance).
 
   -- Runtime: advance phase --
 
-  (2) Group Skip (X-4(b))
+  (2) Group Skip (IX-4(b))
 
     At the BEGIN of a group with min=0, skips the entire group through
     END.next (BEGIN.jump names the END). Moves directly to the first
@@ -2741,17 +2442,11 @@ XIV-5. Execution Optimization Summary
     a skip path without exploring the body, avoiding unnecessary DFS
     expansion.
 
-  (3) State Deduplication (X-5)
+  (3) State Deduplication (IX-5)
 
     During advance, DFS may generate states with the same (elemIdx, counts)
-    combination through multiple paths.  Additionally, for group absorption,
-    nfa_match performs inline advance from bounded VARs (count >= max) within
-    the absorbable region (ABSORBABLE_BRANCH) through END chains to reach the
-    comparison point (ABSORBABLE END).  This process can also produce
-    duplicate states reaching the same END.  nfa_append_state_unique() blocks
-    duplicate addition during advance.  The inline advance adds nothing -- it
-    moves states in place -- so the duplicates it leaves on an END are
-    collapsed when the next advance re-adds their successors.
+    combination through multiple paths.  nfa_append_state_unique() blocks
+    duplicate addition during advance.
 
     Significance: Prevents exponential growth of the state count in
     ALT branches and quantifier expansion. Since DFS order causes the
@@ -2759,7 +2454,7 @@ XIV-5. Execution Optimization Summary
     from lower-priority branches are automatically discarded, thereby
     also guaranteeing preferment.
 
-  (4) Cycle Detection and Fast-Forward (X-6, X-4(c))
+  (4) Cycle Detection and Fast-Forward (IX-6, IX-4(c))
 
     When a nullable group body (e.g., A?) repeats empty matches,
     the END -> first-child loop-back can continue indefinitely.
@@ -2783,13 +2478,12 @@ XIV-5. Execution Optimization Summary
 
     RPRCountIncrement() stops an unbounded quantifier's count at
     Max(min, 1).  Above min no decision reads the value, so states that
-    differ only there merge in nfa_states_equal() and read as equal in the
-    count-dominance comparison.
+    differ only there merge in nfa_states_equal().
 
     Significance: Keeps a diverging unbounded pattern that never reaches
     FIN from accumulating O(n^2) states that differ only above min.
 
-  (6) Match Pruning (X-4(e))
+  (6) Match Pruning (IX-4(e))
 
     When a state reaches FIN during advance, all remaining unprocessed
     states of that context are removed. Because of DFS order, the path
@@ -2812,20 +2506,6 @@ XIV-5. Execution Optimization Summary
 
     Significance: Prunes subsequent contexts whose start rows overlap
     with a prior match range, avoiding unnecessary processing.
-
-  (8) Context Absorption (Chapter IX)
-
-    If an independent context is created for each row, O(n^2) states
-    accumulate. By exploiting the monotonicity that an earlier-started
-    context subsumes the states of a later-started context, redundant
-    contexts are eliminated early.
-
-    Absorbability is determined per-element; comparison is performed
-    only at elements with the RPR_ELEM_ABSORBABLE flag (see V-7).
-
-    Significance: Keeps the number of active contexts at a constant
-    level, achieving O(n^2) -> O(n) time complexity. Without this,
-    performance degrades sharply on long partitions.
 
 Appendix A. Data Structure Relationship Diagram
 ============================================================================
@@ -2852,7 +2532,6 @@ Appendix A. Data Structure Relationship Diagram
          |--- numVars: int
          |--- varNames: char**
          |--- maxDepth: RPRDepth
-         |--- isAbsorbable: bool
          |--- numElements: int
          +--- elements: RPRPatternElement[]  (flat array)
               |--- varId      (1B)
@@ -2880,13 +2559,10 @@ Appendix A. Data Structure Relationship Diagram
     |   +--- RPRNFAContext
     |       |--- states: RPRNFAState* (linked list)
     |       |   |--- elemIdx
-    |       |   |--- counts[]
-    |       |   +--- isAbsorbable
+    |       |   +--- counts[]
     |       |--- matchStartRow, matchEndRow
     |       |--- lastProcessedRow
-    |       |--- matchedState (the FIN-arriving state, moved here)
-    |       |--- hasAbsorbableState
-    |       +--- allStatesAbsorbable
+    |       +--- matchedState (the FIN-arriving state, moved here)
     |--- nfaContextFree (recycling pool)
     +--- nfaStateFree (recycling pool)
 
@@ -2904,14 +2580,11 @@ B-1. PATTERN (A B C)
 
 B-2. PATTERN (A+ B*)
 
-  idx  varId  depth  min  max  next  jump  flags
-  ------------------------------------------------------------------------
-   0   A      0      1    INF  1     -1    ABSORBABLE | ABSORBABLE_BRANCH
+  idx  varId  depth  min  max  next  jump
+  ----------------------------------------
+   0   A      0      1    INF  1     -1
    1   B      0      0    INF  2     -1
    2   FIN    0      1    1    -1    -1
-
-  Only A+ is the absorption point (Case 1). Once past A,
-  absorption is permanently disabled for that state.
 
 B-3. PATTERN (A | B | C)
 
@@ -2932,17 +2605,17 @@ B-3. PATTERN (A | B | C)
 
 B-4. PATTERN ((A B)+ C)
 
-  idx  varId    depth  min  max  next  jump  flags
-  --------------------------------------------------------------------------
-   0   BEGIN    0      1    INF  1     3     ABSORBABLE_BRANCH
-   1   A        1      1    1    2     -1    ABSORBABLE_BRANCH
-   2   B        1      1    1    3     -1    ABSORBABLE_BRANCH
-   3   END      0      1    INF  4     1     ABSORBABLE | ABSORBABLE_BRANCH
+  idx  varId    depth  min  max  next  jump
+  ------------------------------------------
+   0   BEGIN    0      1    INF  1     3
+   1   A        1      1    1    2     -1
+   2   B        1      1    1    3     -1
+   3   END      0      1    INF  4     1
    4   C        0      1    1    5     -1
    5   FIN      0      1    1    -1    -1
 
-  Case 2: GROUP+ with {1,1} body VARs. A, B are branches;
-  END is the absorption point. Compare with B-6 (Case 3).
+  BEGIN.jump names the END, and END.jump loops back to the first body
+  element; the group count lives at depth 0, the END's depth.
 
 B-5. PATTERN ((A | B)+? C)
 
@@ -2961,48 +2634,37 @@ B-5. PATTERN ((A | B)+? C)
   The ALT lives inside a group, so its branch tails are redirected to the
   post-ALT element (here the group's END at idx 6), not out of the group.
 
-B-6. PATTERN ((A+ B)+ C)  -- Absorbability flag example
+B-6. PATTERN ((A+ B)+ C)  -- Unbounded VAR inside an unbounded group
 
-  idx  varId    depth  min  max   next  jump  flags
-  ---------------------------------------------------------------------------
-   0   BEGIN    0      1    INF   1     3     ABSORBABLE_BRANCH, group start
-   1   A        1      1    INF   2     -1    ABSORBABLE | ABSORBABLE_BRANCH
+  idx  varId    depth  min  max   next  jump
+  -------------------------------------------
+   0   BEGIN    0      1    INF   1     3
+   1   A        1      1    INF   2     -1
    2   B        1      1    1     3     -1
-   3   END      0      1    INF   4     1     group end
+   3   END      0      1    INF   4     1
    4   C        0      1    1     5     -1
    5   FIN      0      1    1     -1    -1
 
-  Recurses from BEGIN into the body -> A matches Case 1 (simple VAR+).
-  A gets ABSORBABLE | ABSORBABLE_BRANCH, BEGIN gets ABSORBABLE_BRANCH.
-  B and END get no flags -> absorption stops once the state advances to B.
-  (See V-7 Case 3)
+  A counts at depth 1 and the group at depth 0, so a state keeps both
+  counts while it loops on A inside one iteration of the group.
 
-B-7. PATTERN ((A+ B | C*)+ D)  -- Per-branch absorption in ALT
+B-7. PATTERN ((A+ B | C*)+ D)  -- ALT with a nullable branch in a group
 
   idx  varId    depth  min  max   next  jump  flags
   ---------------------------------------------------------------------------
-   0   BEGIN    0      1    INF   1     7     ABSORBABLE_BRANCH
-   1   ALT      1      1    1     2     4     ABSORBABLE_BRANCH; jump -> SEP1
-   2   A        1      1    INF   3     -1    ABSORBABLE | ABSORBABLE_BRANCH
+   0   BEGIN    0      1    INF   1     7
+   1   ALT      1      1    1     2     4     jump -> SEP1
+   2   A        1      1    INF   3     -1
    3   B        1      1    1     7     -1    branch 1 -> END
    4   SEP      1      1    1     5     6     branch 1 term.; jump -> SEP2
-   5   C        1      0    INF   7     -1    ABSORBABLE | ABSORBABLE_BRANCH
+   5   C        1      0    INF   7     -1
    6   SEP      1      1    1     7     -1    branch 2 terminator (last)
    7   END      0      1    INF   8     1     EMPTY_LOOP
    8   D        0      1    1     9     -1
    9   FIN      0      1    1     -1    -1
 
-  ALT branches are checked independently for absorbability.
-  Branch 1: A+ matches Case 1 -> A gets ABSORBABLE. B has no flag.
-  Branch 2: C* matches Case 1 -> C gets ABSORBABLE.
-  Both A and C get ABSORBABLE_BRANCH as part of their respective branch
-  paths.
   END has EMPTY_LOOP: branch 2 (C*) is nullable, making the group body
   nullable.
-  BEGIN and ALT get ABSORBABLE_BRANCH (on the path to absorbable elements).
-  The SEP branch-separator markers carry no flags:
-  computeAbsorbabilityRecursive walks the SEP chain but marks only
-  branch content.
 
 
 References:

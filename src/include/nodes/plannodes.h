@@ -1310,32 +1310,6 @@ typedef struct RPRPattern
 								 * the length of a state's counts[] */
 	int			numElements;	/* number of elements */
 	RPRPatternElement *elements;	/* array of pattern elements */
-
-	/*----------------
-	 * Context absorption optimization.
-	 *
-	 * Absorption is only safe when later matches are guaranteed to be
-	 * suffixes of earlier matches, which requires the pattern to start with
-	 * an unbounded greedy element.  Phase-1 normalization (consecutive
-	 * variable / group / ALT merging and prefix/suffix merging) rewrites the
-	 * pattern toward that form first -- so e.g. A B (A B)+ is merged to
-	 * (A B){2,} and then judged absorbable.
-	 *
-	 * computeAbsorbability() marks the absorbable cases (see isUnboundedStart):
-	 *   - simple unbounded VAR at the start:                    A+ B C
-	 *   - unbounded GROUP with fixed-length children:           (A B)+, (A B{2})+
-	 *   - greedy GROUP whose body starts with one of those:     (A+ B)+
-	 *   - ALT with independently absorbable branches:           A+ | B+
-	 *     (handled in computeAbsorbabilityRecursive, at any nesting: the
-	 *     branches of (A+ | B)+ are judged the same way)
-	 *
-	 * Not absorbable: an unbounded element not at the start (A B+), a
-	 * reluctant quantifier (A+?), or an alternation no branch of which starts
-	 * with an unbounded greedy element ((A|B)+) -- there different start
-	 * positions yield different match contents, so later matches are not
-	 * suffixes of earlier ones.
-	 */
-	bool		isAbsorbable;	/* true if pattern supports context absorption */
 } RPRPattern;
 
 /* ----------------

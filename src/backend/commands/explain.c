@@ -2934,20 +2934,6 @@ append_rpr_quantifier(StringInfo buf, RPRPatternElement *elem)
 		Assert(elem->min != elem->max);
 		appendStringInfoChar(buf, '?');
 	}
-
-	/*
-	 * Append absorption markers: # for the comparison point, ~ for the
-	 * absorbable region.  Neither character can occur in a bare pattern
-	 * variable name, and a name that does contain one is always double-quoted
-	 * by quote_identifier(), so a marker is never read as part of the name.
-	 */
-	if (RPRElemIsAbsorbable(elem))
-	{
-		Assert(RPRElemIsUnbounded(elem));
-		appendStringInfoChar(buf, '#');
-	}
-	else if (RPRElemIsAbsorbableBranch(elem))
-		appendStringInfoChar(buf, '~');
 }
 
 /*
@@ -2973,8 +2959,7 @@ append_rpr_quantifier(StringInfo buf, RPRPatternElement *elem)
  * EXPLAIN parenthesizes every ALT on its own, so a top-level "A | B" deparses
  * as "(a | b)".  This self-consistent EXPLAIN form is the correctness oracle
  * here; pg_get_viewdef differs, as its parens come only from an enclosing
- * GROUP.  Absorption markers (# ~) are orthogonal and handled by
- * append_rpr_quantifier().
+ * GROUP.
  *
  * Two compiler invariants hold throughout: {1,1} groups are unwrapped before
  * bytecode generation (so every BEGIN/END group carries a non-trivial
@@ -3873,7 +3858,6 @@ show_rpr_nfa_stats(WindowAggState *winstate, ExplainState *es)
 		ExplainPropertyInteger("NFA States Merged", NULL, winstate->nfaStatesMerged, es);
 		ExplainPropertyInteger("NFA Contexts Peak", NULL, winstate->nfaContextsMax, es);
 		ExplainPropertyInteger("NFA Contexts Total", NULL, winstate->nfaContextsTotalCreated, es);
-		ExplainPropertyInteger("NFA Contexts Absorbed", NULL, winstate->nfaContextsAbsorbed, es);
 		ExplainPropertyInteger("NFA Contexts Skipped", NULL, winstate->nfaContextsSkipped, es);
 		ExplainPropertyInteger("NFA Contexts Pruned", NULL, winstate->nfaContextsPruned, es);
 
@@ -3897,15 +3881,7 @@ show_rpr_nfa_stats(WindowAggState *winstate, ExplainState *es)
 								 es);
 		}
 
-		/* Absorbed/skipped context length statistics */
-		if (winstate->nfaContextsAbsorbed > 0)
-		{
-			ExplainPropertyInteger("NFA Absorbed Length Min", NULL, winstate->nfaAbsorbedLen.min, es);
-			ExplainPropertyInteger("NFA Absorbed Length Max", NULL, winstate->nfaAbsorbedLen.max, es);
-			ExplainPropertyFloat("NFA Absorbed Length Avg", NULL,
-								 (double) winstate->nfaAbsorbedLen.total / winstate->nfaContextsAbsorbed, 1,
-								 es);
-		}
+		/* Skipped context length statistics */
 		if (winstate->nfaContextsSkipped > 0)
 		{
 			ExplainPropertyInteger("NFA Skipped Length Min", NULL, winstate->nfaSkippedLen.min, es);
@@ -3966,45 +3942,18 @@ show_rpr_nfa_stats(WindowAggState *winstate, ExplainState *es)
 		}
 		appendStringInfoChar(es->str, '\n');
 
-		/* Absorbed/skipped context length statistics */
-		if (winstate->nfaContextsAbsorbed > 0 || winstate->nfaContextsSkipped > 0)
+		/* Skipped context length statistics */
+		if (winstate->nfaContextsSkipped > 0)
 		{
+			double		avgSkipped = (double) winstate->nfaSkippedLen.total / winstate->nfaContextsSkipped;
+
 			ExplainIndentText(es);
-			appendStringInfoString(es->str, "NFA: ");
-
-			if (winstate->nfaContextsAbsorbed > 0)
-			{
-				double		avgAbsorbed = (double) winstate->nfaAbsorbedLen.total / winstate->nfaContextsAbsorbed;
-
-				appendStringInfo(es->str,
-								 INT64_FORMAT " absorbed (len " INT64_FORMAT "/" INT64_FORMAT "/%.1f)",
-								 winstate->nfaContextsAbsorbed,
-								 winstate->nfaAbsorbedLen.min,
-								 winstate->nfaAbsorbedLen.max,
-								 avgAbsorbed);
-			}
-			else
-			{
-				appendStringInfoString(es->str, "0 absorbed");
-			}
-
-			if (winstate->nfaContextsSkipped > 0)
-			{
-				double		avgSkipped = (double) winstate->nfaSkippedLen.total / winstate->nfaContextsSkipped;
-
-				appendStringInfo(es->str,
-								 ", " INT64_FORMAT " skipped (len " INT64_FORMAT "/" INT64_FORMAT "/%.1f)",
-								 winstate->nfaContextsSkipped,
-								 winstate->nfaSkippedLen.min,
-								 winstate->nfaSkippedLen.max,
-								 avgSkipped);
-			}
-			else
-			{
-				appendStringInfoString(es->str, ", 0 skipped");
-			}
-
-			appendStringInfoChar(es->str, '\n');
+			appendStringInfo(es->str,
+							 "NFA: " INT64_FORMAT " skipped (len " INT64_FORMAT "/" INT64_FORMAT "/%.1f)\n",
+							 winstate->nfaContextsSkipped,
+							 winstate->nfaSkippedLen.min,
+							 winstate->nfaSkippedLen.max,
+							 avgSkipped);
 		}
 	}
 }

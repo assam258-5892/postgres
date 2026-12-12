@@ -2576,30 +2576,16 @@ typedef enum WindowAggStatus
  * RPRNFAState - single NFA state for pattern matching
  *
  * counts[] tracks repetition counts at each nesting depth.
- *
- * isAbsorbable tracks if state is in absorbable region (ABSORBABLE_BRANCH).
- * Monotonic property: once false, stays false (can't re-enter region).
  */
 typedef struct RPRNFAState
 {
 	struct RPRNFAState *next;	/* next state in linked list */
 	int16		elemIdx;		/* current pattern element index */
-	bool		isAbsorbable;	/* true if state is in absorbable region */
 	int32		counts[FLEXIBLE_ARRAY_MEMBER];	/* repetition counts by depth */
 } RPRNFAState;
 
 /*
  * RPRNFAContext - context for NFA pattern matching execution
- *
- * Two-flag absorption design:
- *   hasAbsorbableState: can this context absorb others? (>=1 absorbable state)
- *     - Monotonic: true->false only, cannot recover once false
- *     - Used to skip absorption attempts once all absorbable states are gone
- *   allStatesAbsorbable: can this context be absorbed? (ALL states
- *   absorbable, no recorded match)
- *     - Dynamic: false->true when non-absorbable states die; a recorded
- *       match pins it false
- *     - Used to determine if this context is eligible for absorption
  */
 typedef struct RPRNFAContext
 {
@@ -2622,12 +2608,6 @@ typedef struct RPRNFAContext
 
 	bool		matchUpdated;	/* matchedState was set or replaced during the
 								 * advance now running */
-
-	/* Two-flag absorption optimization */
-	bool		hasAbsorbableState; /* can absorb others (>=1 absorbable
-									 * state) */
-	bool		allStatesAbsorbable;	/* can be absorbed (ALL states
-										 * absorbable) */
 } RPRNFAContext;
 
 /*
@@ -2755,14 +2735,12 @@ typedef struct WindowAggState
 	int64		nfaContextsActive;	/* current active contexts (internal) */
 	int64		nfaContextsMax; /* peak active contexts */
 	int64		nfaContextsTotalCreated;	/* total contexts allocated */
-	int64		nfaContextsAbsorbed;	/* contexts absorbed (optimization) */
 	int64		nfaContextsSkipped; /* contexts skipped (SKIP PAST LAST ROW) */
 	int64		nfaContextsPruned;	/* contexts pruned on first row */
 	int64		nfaMatchesSucceeded;	/* successful pattern matches */
 	int64		nfaMatchesFailed;	/* failed pattern matches */
 	NFALengthStats nfaMatchLen; /* successful match length stats */
 	NFALengthStats nfaFailLen;	/* mismatch length stats */
-	NFALengthStats nfaAbsorbedLen;	/* absorbed context length stats */
 	NFALengthStats nfaSkippedLen;	/* skipped context length stats */
 
 	MemoryContext partcontext;	/* context for partition-lifespan data */
