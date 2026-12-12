@@ -4160,8 +4160,8 @@ WINDOW w AS (
 );
 
 -- Loop-backs to A from inside (A B)* and through C: the count floor of 1
--- keeps "entered" apart from "completed an iteration" (checked by the Assert
--- in nfa_states_equal()).  No E, so nothing matches.
+-- keeps "entered" apart from "completed an iteration".  No E, so nothing
+-- matches.
 WITH test_count_floor AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A','B','C']),

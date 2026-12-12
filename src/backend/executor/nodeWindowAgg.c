@@ -1619,7 +1619,7 @@ release_partition(WindowAggState *winstate)
 	winstate->nfaLastProcessedRow = -1;
 	winstate->nfaStatesActive = 0;
 	winstate->nfaContextsActive = 0;
-	winstate->nfaStampRow = PG_INT64_MIN;
+	winstate->nfaStepRow = PG_INT64_MIN;
 
 	/* Invalidate the nav slot position cache for the new partition. */
 	winstate->nav_slot_pos = -1;

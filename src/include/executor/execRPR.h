@@ -16,12 +16,6 @@
 
 #include "nodes/execnodes.h"
 
-/*
- * Patterns with at most this many states detect duplicate states with an
- * array indexed by state number; larger ones scan the context's states.
- */
-#define RPR_STATE_SET_MAX	(1 << 20)
-
 /* NFA initialization */
 extern void ExecRPRInitStates(WindowAggState *winstate);
 

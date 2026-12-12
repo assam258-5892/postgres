@@ -674,9 +674,9 @@ WINDOW w AS (
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0
 );');
 
--- The same rows with A{1,1100000}: the pattern has more numbered states than
--- the stamp array holds, so duplicates are found by scanning a context's own
--- states and no context is merged into an older one
+-- The same rows with A{1,1100000}: a large numbering still merges, but the
+-- bounded count keeps each context's A state apart, so only the states
+-- waiting for B merge and no context is merged into an older one
 CREATE VIEW rpr_ev_ctx_many_states AS
 SELECT count(*) OVER w
 FROM generate_series(1, 50) AS s(v)

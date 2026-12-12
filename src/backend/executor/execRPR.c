@@ -86,9 +86,9 @@ static void nfa_state_set_count(WindowAggState *winstate, RPRNFAState *state,
 								int32 count);
 static void nfa_state_move(WindowAggState *winstate, RPRNFAState *state,
 						   int16 targetIdx);
-static void nfa_stamp_begin(WindowAggState *winstate, int64 currentPos);
-static bool nfa_states_equal(WindowAggState *winstate, RPRNFAState *s1,
-							 RPRNFAState *s2);
+static void nfa_set_init(RPRStateSet *set, int64 numStates, int ways);
+static void nfa_set_clear(RPRStateSet *set, int way);
+static void nfa_sets_begin(WindowAggState *winstate, int64 currentPos);
 static void nfa_append_state_unique(WindowAggState *winstate,
 									RPRNFAContext *ctx, RPRNFAState *state);
 static void nfa_add_matched_state(WindowAggState *winstate, RPRNFAContext *ctx,
@@ -353,74 +353,247 @@ nfa_state_exit_to(WindowAggState *winstate, RPRNFAState *state,
 }
 
 /*
- * nfa_states_equal
+ * State sets
  *
- * Check if two states are equivalent (same elemIdx and counts).
+ * Two states are equal exactly when their numbers are: the number covers the
+ * element and the counts of the element and its enclosing groups, and
+ * nothing else, since a construct's count leaves the number when the state
+ * exits it.  That is nearly as fine as the future it stands for because of
+ * where RPRCountIncrement() stops counting.  An unbounded quantifier's count
+ * stops at Max(min, 1): RPRElemCanLoop() holds for every count and
+ * RPRElemCanExit() for every count >= min, so two states that differ only
+ * above min behave identically from here on, and the clamp makes them equal.
+ * The floor of 1 keeps count 0 apart from count 1 for a min-0 quantifier; no
+ * reader decides on that difference.  Every reader of a count that decides
+ * something is unaffected by the clamp: RPRElemCanLoop/CanExit (constant above
+ * min, and the clamp never lowers a count below min), the cycle guard in
+ * nfa_expand() (CanExit, and below min counts still advance one by one), the
+ * count-clear asserts (read 0 only), and the RPRElemWithinMax() asserts
+ * (always true for an unbounded element).  Without the clamp a diverging
+ * unbounded pattern that never reaches FIN, (A{2,} B)+ C with C never true for
+ * instance, keeps O(n^2) states that differ only above min.
+ *
+ * A set keeps a bitmap leaf of exactly one cache line per RPR_SET_LEAF_STATES
+ * consecutive numbers.  When one leaf covers the numbering, the set is that
+ * leaf.  Otherwise leaves hang off arrays of up to RPR_SET_FANOUT entries:
+ * one array while the leaves number at most RPR_SET_FANOUT, a second level
+ * of arrays beyond that, and so on.  The top array has only as many entries
+ * as the numbering needs; arrays below it and leaves are allocated when
+ * first reached.  A set remembers the lowest-array entries it filled: it is
+ * cleared by unhooking those leaves onto a free list, from which they are
+ * taken again, wiped, as entries are filled.
  */
-static bool
-nfa_states_equal(WindowAggState *winstate, RPRNFAState *s1, RPRNFAState *s2)
-{
-	/*
-	 * The state number covers the element and the counts of the element and
-	 * its enclosing groups, and nothing else: a construct's count leaves the
-	 * number when the state exits it.  So equal numbers are equal states.
-	 *
-	 * The comparison is nearly as fine as the future it stands for because of
-	 * where RPRCountIncrement() stops counting.  An unbounded quantifier's
-	 * count stops at Max(min, 1): RPRElemCanLoop() holds for every count and
-	 * RPRElemCanExit() for every count >= min, so two states that differ only
-	 * above min behave identically from here on, and the clamp makes them
-	 * compare equal.  The floor of 1 keeps count 0 apart from count 1 for a
-	 * min-0 quantifier; no reader decides on that difference.  Every reader
-	 * of a count that decides something is unaffected by the clamp:
-	 * RPRElemCanLoop/CanExit (constant above min, and the clamp never lowers
-	 * a count below min), the cycle guard in nfa_advance_state() (CanExit,
-	 * and below min counts still advance one by one), the count-clear asserts
-	 * (read 0 only), and the RPRElemWithinMax() asserts (always true for an
-	 * unbounded element).  Without the clamp a diverging unbounded pattern
-	 * that never reaches FIN, (A{2,} B)+ C with C never true for instance,
-	 * keeps O(n^2) states that differ only above min.
-	 */
-	Assert(s1->stateNo != s2->stateNo || s1->elemIdx == s2->elemIdx);
+#define RPR_SET_LEAF_STATES	(PG_CACHE_LINE_SIZE * BITS_PER_BYTE)
+#define RPR_SET_LEAF_WORDS	(RPR_SET_LEAF_STATES / BITS_PER_BITMAPWORD)
+#define RPR_SET_FANOUT_BITS	10
+#define RPR_SET_FANOUT		(1 << RPR_SET_FANOUT_BITS)
 
-	return s1->stateNo == s2->stateNo;
+/* The ways of nfaSeen */
+#define RPR_SEEN_CTX		0	/* reached by the advancing context */
+#define RPR_SEEN_STEP		1	/* parked on this row by any context */
+
+typedef union RPRSetLeaf
+{
+	bitmapword	bits[RPR_SET_LEAF_WORDS];
+	union RPRSetLeaf *nextFree;
+} RPRSetLeaf;
+
+/* An empty leaf, from the free list if it has one */
+static RPRSetLeaf *
+nfa_set_get_leaf(RPRStateSet *set)
+{
+	RPRSetLeaf *leaf = (RPRSetLeaf *) set->freeLeaves;
+
+	if (leaf != NULL)
+		set->freeLeaves = leaf->nextFree;
+	else
+		leaf = MemoryContextAllocAligned(set->cxt, sizeof(RPRSetLeaf),
+										 PG_CACHE_LINE_SIZE, 0);
+	memset(leaf, 0, sizeof(RPRSetLeaf));
+	return leaf;
 }
 
 /*
- * nfa_stamp_begin
+ * nfa_set_init
  *
- * Give the context about to advance its stamp, and decide which earlier
- * stamps still count as present (see nfa_append_state_unique()).
- *
- * Within one advance a context's own stamp catches its duplicates.  When the
- * pattern is mergeable, the set also spans the contexts advanced earlier on
- * the same row, oldest first, so a state an older context already holds is
- * dropped from the newer one: equal states have equal futures under the
- * conditions isMergeable stands for.  Anything else starts a new set.
+ * Set up ways empty sets for state numbers 0 .. numStates - 1.  The sets
+ * share the arrays: an entry of a lowest array holds one leaf pointer per
+ * way, so one walk finds a number in all of them.
  */
 static void
-nfa_stamp_begin(WindowAggState *winstate, int64 currentPos)
+nfa_set_init(RPRStateSet *set, int64 numStates, int ways)
 {
-	RPRPattern *pattern = winstate->rpPattern;
+	uint64		units = (uint64) (numStates - 1) / RPR_SET_LEAF_STATES + 1;
 
-	if (winstate->nfaStateStamp == NULL)
-		return;
+	Assert(ways >= 1 && ways <= RPR_SET_MAX_WAYS);
+	set->ways = ways;
 
-	/* On wraparound, forget every stamp and start over */
-	if (winstate->nfaStampNext == PG_UINT32_MAX)
+	set->cxt = AllocSetContextCreate(CurrentMemoryContext, "RPR state set",
+									 ALLOCSET_DEFAULT_SIZES);
+	set->levels = 0;
+	set->topEntries = 0;
+	set->freeLeaves = NULL;
+	for (int w = 0; w < RPR_SET_MAX_WAYS; w++)
 	{
-		memset(winstate->nfaStateStamp, 0,
-			   sizeof(uint32) * pattern->numStates);
-		winstate->nfaStampNext = 0;
-		winstate->nfaStampRow = PG_INT64_MIN;
+		set->ntouched[w] = 0;
+		set->maxtouched[w] = 0;
+		set->touched[w] = NULL;
+		set->rootDirty[w] = false;
 	}
 
-	winstate->nfaStampCtx = ++winstate->nfaStampNext;
-
-	if (!pattern->isMergeable || winstate->nfaStampRow != currentPos)
+	/* Each level of arrays divides the leaves among RPR_SET_FANOUT entries */
+	while (units > 1)
 	{
-		winstate->nfaStampStep = winstate->nfaStampCtx;
-		winstate->nfaStampRow = pattern->isMergeable ? currentPos : PG_INT64_MIN;
+		set->topEntries = (int) Min(units, RPR_SET_FANOUT);
+		units = (units - 1) / RPR_SET_FANOUT + 1;
+		set->levels++;
+	}
+
+	if (set->levels == 0)
+	{
+		RPRSetLeaf **root = MemoryContextAlloc(set->cxt,
+											   sizeof(RPRSetLeaf *) * ways);
+
+		for (int w = 0; w < ways; w++)
+			root[w] = nfa_set_get_leaf(set);
+		set->root = root;
+	}
+	else
+	{
+		set->root = MemoryContextAllocZero(set->cxt, sizeof(void *) *
+										   (set->levels == 1 ? ways : 1) *
+										   set->topEntries);
+		for (int w = 0; w < ways; w++)
+		{
+			set->maxtouched[w] = 64;
+			set->touched[w] = MemoryContextAlloc(set->cxt, sizeof(void **) *
+												 set->maxtouched[w]);
+		}
+	}
+}
+
+/*
+ * nfa_set_clear
+ *
+ * Empty one way: wipe its only leaf, or move the leaves filled in since the
+ * last clear to the free list.
+ */
+static void
+nfa_set_clear(RPRStateSet *set, int way)
+{
+	if (set->levels == 0)
+	{
+		if (set->rootDirty[way])
+		{
+			memset(((RPRSetLeaf **) set->root)[way], 0, sizeof(RPRSetLeaf));
+			set->rootDirty[way] = false;
+		}
+		return;
+	}
+
+	for (int i = 0; i < set->ntouched[way]; i++)
+	{
+		RPRSetLeaf **entry = (RPRSetLeaf **) set->touched[way][i];
+
+		(*entry)->nextFree = (RPRSetLeaf *) set->freeLeaves;
+		set->freeLeaves = *entry;
+		*entry = NULL;
+	}
+	set->ntouched[way] = 0;
+}
+
+/*
+ * nfa_set_entry
+ *
+ * The lowest-array entry holding n, its leaf pointers one per way.
+ */
+static inline RPRSetLeaf **
+nfa_set_entry(RPRStateSet *set, int64 n)
+{
+	uint64		unit = (uint64) n / RPR_SET_LEAF_STATES;
+	void	  **node;
+
+	if (set->levels == 0)
+		return (RPRSetLeaf **) set->root;
+
+	/* Walk the upper arrays, allocating those not reached before */
+	node = (void **) set->root;
+	for (int level = set->levels; level > 1; level--)
+	{
+		int			shift = RPR_SET_FANOUT_BITS * (level - 1);
+		void	  **child = &node[unit >> shift];
+
+		unit &= ((uint64) 1 << shift) - 1;
+		if (*child == NULL)
+			*child = MemoryContextAllocZero(set->cxt, sizeof(void *) *
+											(level == 2 ? set->ways : 1) *
+											RPR_SET_FANOUT);
+		node = (void **) *child;
+	}
+
+	return (RPRSetLeaf **) &node[unit * set->ways];
+}
+
+/*
+ * nfa_set_test_and_add
+ *
+ * Add n, found at entry, to one way, and report whether it was there
+ * already.
+ */
+static inline bool
+nfa_set_test_and_add(RPRStateSet *set, RPRSetLeaf **entry, int way, int64 n)
+{
+	int			bit = (int) ((uint64) n % RPR_SET_LEAF_STATES);
+	RPRSetLeaf *leaf;
+	bitmapword	mask;
+
+	if (set->levels == 0)
+		set->rootDirty[way] = true;
+	else if (entry[way] == NULL)
+	{
+		if (set->ntouched[way] == set->maxtouched[way])
+		{
+			set->maxtouched[way] *= 2;
+			set->touched[way] = repalloc(set->touched[way], sizeof(void **) *
+										 set->maxtouched[way]);
+		}
+		set->touched[way][set->ntouched[way]++] = (void **) &entry[way];
+		entry[way] = nfa_set_get_leaf(set);
+	}
+	leaf = entry[way];
+
+	mask = (bitmapword) 1 << BITNUM(bit);
+	if (leaf->bits[WORDNUM(bit)] & mask)
+		return true;
+	leaf->bits[WORDNUM(bit)] |= mask;
+	return false;
+}
+
+/*
+ * nfa_sets_begin
+ *
+ * Start the sets for the context about to advance.
+ *
+ * The context way of nfaSeen holds what this context reaches: its parked
+ * states and the control states it has expanded.  When the pattern is
+ * mergeable, the step way also spans the contexts advanced earlier on the
+ * same row, oldest first, so a state an older context already parked is
+ * dropped from the newer one: equal states have equal futures under the
+ * conditions isMergeable stands for.  Anything else starts the step way
+ * afresh.
+ */
+static void
+nfa_sets_begin(WindowAggState *winstate, int64 currentPos)
+{
+	nfa_set_clear(&winstate->nfaSeen, RPR_SEEN_CTX);
+
+	if (!winstate->rpPattern->isMergeable)
+		return;
+
+	if (winstate->nfaStepRow != currentPos)
+	{
+		nfa_set_clear(&winstate->nfaSeen, RPR_SEEN_STEP);
+		winstate->nfaStepRow = currentPos;
 	}
 }
 
@@ -436,6 +609,7 @@ static void
 nfa_append_state_unique(WindowAggState *winstate, RPRNFAContext *ctx,
 						RPRNFAState *state)
 {
+	RPRSetLeaf **entry;
 	bool		duplicate = false;
 
 	/*
@@ -445,36 +619,21 @@ nfa_append_state_unique(WindowAggState *winstate, RPRNFAContext *ctx,
 	 */
 	Assert(!ctx->matchUpdated);
 
-	if (winstate->nfaStateStamp != NULL)
+	/*
+	 * A state this context reached first outranks this one, and so does one
+	 * an older context parked on this row.  A state found only in the step
+	 * set is one of the latter.
+	 */
+	entry = nfa_set_entry(&winstate->nfaSeen, state->stateNo);
+	if (nfa_set_test_and_add(&winstate->nfaSeen, entry, RPR_SEEN_CTX,
+							 state->stateNo))
+		duplicate = true;
+	else if (winstate->rpPattern->isMergeable &&
+			 nfa_set_test_and_add(&winstate->nfaSeen, entry, RPR_SEEN_STEP,
+								  state->stateNo))
 	{
-		uint32	   *stamp = &winstate->nfaStateStamp[state->stateNo];
-
-		/*
-		 * A stamp at or above the set's first one was left by this context
-		 * or, when the pattern is mergeable, by an older context on the same
-		 * row. Either way the holder came first and outranks this state.
-		 */
-		if (*stamp >= winstate->nfaStampStep)
-		{
-			duplicate = true;
-			if (*stamp != winstate->nfaStampCtx)
-				ctx->lostToOlder = true;
-		}
-		else
-			*stamp = winstate->nfaStampCtx;
-	}
-	else
-	{
-		for (RPRNFAState *s = ctx->states; s != NULL; s = s->next)
-		{
-			CHECK_FOR_INTERRUPTS();
-
-			if (nfa_states_equal(winstate, s, state))
-			{
-				duplicate = true;
-				break;
-			}
-		}
+		duplicate = true;
+		ctx->lostToOlder = true;
 	}
 
 	if (duplicate)
@@ -778,7 +937,7 @@ nfa_match(WindowAggState *winstate, RPRNFAContext *ctx, RPRVarMatch *varMatched,
 
 		/*
 		 * Count the match.  An unbounded VAR's count stops at Max(min, 1),
-		 * past which the value no longer matters; see nfa_states_equal().
+		 * past which the value no longer matters; see "State sets".
 		 */
 		RPRCountIncrement(elem, count);
 
@@ -1406,7 +1565,7 @@ nfa_advance(WindowAggState *winstate, RPRNFAContext *ctx, int64 currentPos)
 	ctx->matchUpdated = false;
 	ctx->lostToOlder = false;
 	winstate->nfaAppendTail = NULL;
-	nfa_stamp_begin(winstate, currentPos);
+	nfa_sets_begin(winstate, currentPos);
 
 	/* Process each state in lexical order (DFS order from previous advance) */
 	while (states != NULL)
@@ -1510,8 +1669,7 @@ nfa_invalidate_dependent_vars(WindowAggState *winstate, RPRNFAContext *ctx,
  * ExecRPRInitStates
  *
  * Set up state numbering for the pattern: each element's first state number,
- * and the stamp array that detects duplicate states when the pattern has few
- * enough states for one.
+ * and the two sets that detect states already reached.
  */
 void
 ExecRPRInitStates(WindowAggState *winstate)
@@ -1545,13 +1703,10 @@ ExecRPRInitStates(WindowAggState *winstate)
 	}
 	pfree(bases);
 
-	winstate->nfaStateStamp = NULL;
-	if (pattern->numStates <= RPR_STATE_SET_MAX)
-		winstate->nfaStateStamp = palloc0_array(uint32, pattern->numStates);
-	winstate->nfaStampNext = 0;
-	winstate->nfaStampStep = 0;
-	winstate->nfaStampCtx = 0;
-	winstate->nfaStampRow = PG_INT64_MIN;
+	/* The step way is used only when the pattern is mergeable */
+	nfa_set_init(&winstate->nfaSeen, pattern->numStates,
+				 pattern->isMergeable ? 2 : 1);
+	winstate->nfaStepRow = PG_INT64_MIN;
 	winstate->nfaAppendTail = NULL;
 }
 
@@ -1625,7 +1780,7 @@ ExecRPRFreeContext(WindowAggState *winstate, RPRNFAContext *ctx)
 	if (ctx->states != NULL)
 	{
 		nfa_state_free_list(winstate, ctx->states);
-		winstate->nfaStampRow = PG_INT64_MIN;
+		winstate->nfaStepRow = PG_INT64_MIN;
 	}
 	if (ctx->matchedState != NULL)
 		nfa_state_free(winstate, ctx->matchedState);

@@ -2532,6 +2532,8 @@ RPRPatternElement
 RPRPatternNode
 RPRPatternNodeType
 RPRQuantity
+RPRSetLeaf
+RPRStateSet
 RPRVarId
 RPRVarMatch
 RPSkipTo

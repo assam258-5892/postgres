@@ -1113,23 +1113,21 @@ Definition of two states being "equal":
 
   Two states are equal if they have the same elemIdx and the same counts
   of that element and of its enclosing groups, that is, the same stateNo.
-  nfa_states_equal() compares stateNo.
 
 Every increment goes through RPRCountIncrement(), which decides where a
 count stops.  A bounded quantifier's count never passes max, since the
 element has to exit there (callers assert RPRElemWithinMax), so it cannot
 overflow.  An unbounded quantifier's count stops at Max(min, 1).  Above min
 neither RPRElemCanLoop() nor RPRElemCanExit() depends on the value, so two
-states that differ only there have the same future; stopping the count
-there makes nfa_states_equal() merge them, and it keeps the numbering
-small.  Without the clamp a diverging unbounded pattern that never reaches
-FIN keeps O(n^2) states that differ only above min -- (A{2,} B)+ C with C
-never true is such a pattern.  The floor of 1 keeps a
-min-0 group's "entered, nothing completed yet" (count 0) apart from
-"completed an iteration" (count 1), and a VAR that has matched apart from a
-fresh arrival.  Every other reader of a count that
-decides something is unaffected by the clamp; the list is in the comment at
-nfa_states_equal().
+states that differ only there have the same future; stopping the count there
+gives them the same stateNo, and it keeps the numbering small.  Without the
+clamp a diverging unbounded pattern that never reaches FIN keeps O(n^2)
+states that differ only above min -- (A{2,} B)+ C with C never true is such
+a pattern.  The floor of 1 keeps a min-0 group's "entered, nothing completed
+yet" (count 0) apart from "completed an iteration" (count 1), and a VAR that
+has matched apart from a fresh arrival.  Every other reader of a count that
+decides something is unaffected by the clamp; the list is in the "State
+sets" comment in execRPR.c.
 
 VI-2. RPRNFAContext -- Matching Context
 
@@ -1181,13 +1179,9 @@ VI-3. RPR Fields of WindowAggState
   nfaVisitedMaxWord             Highest bitmapword index touched since reset
   nfaNumbering                  Each element's base, radix and the
                                 reciprocal dividing by it (VI-1)
-  nfaStateStamp                 Per state number, the stamp of the advance
-                                that last held it; NULL when the pattern
-                                has more than RPR_STATE_SET_MAX states
-  nfaStampNext / nfaStampCtx    Last stamp handed out; stamp of the context
-                                now advancing
-  nfaStampStep / nfaStampRow    First stamp of the current set; the row it
-                                was built on
+  nfaSeen                       State sets (RPRStateSet) of IX-5: the
+                                context way and the step way
+  nfaStepRow                    Row the step way was built on
   nfaAppendTail                 Last state of the list nfa_advance() builds
   defineMatchStartDependent     DEFINE vars needing per-context evaluation
                                 (match_start_dependent)
@@ -1822,28 +1816,36 @@ explosion.
 Because DFS order causes preferred-branch states to be added first,
 identical states from lower-priority branches are automatically discarded.
 
-When the pattern has at most RPR_STATE_SET_MAX (2^20) states,
-ExecRPRInitStates() allocates nfaStateStamp, an array indexed by state
-number, and the test is one array read.  nfa_stamp_begin() hands each
-context about to advance a new stamp (nfaStampCtx); a state is present when
-its slot holds a stamp at or above nfaStampStep, the first stamp of the
-current set, and adding it writes nfaStampCtx there.  The stamps grow, so a
-new set needs no clearing; on wraparound the array is zeroed and the
-numbering starts over.  A pattern with more states keeps no array and scans
-the context's own list instead.
+The test is a bit in nfaSeen, an RPRStateSet that ExecRPRInitStates() sets
+up for state numbers 0 .. numStates - 1, whatever the size of the
+numbering.  A set keeps a bitmap leaf of one cache line per run of
+consecutive numbers.  When one leaf covers the numbering the set is that
+leaf; otherwise the leaves hang off arrays of up to RPR_SET_FANOUT entries,
+with as many levels of arrays as the numbering needs.  Arrays below the top
+and leaves are allocated when first reached.  nfaSeen keeps two sets, its
+ways, under the same arrays: an entry of a lowest array holds one leaf per
+way, so one walk reaches a number in both.  The context way
+(RPR_SEEN_CTX) holds what the advancing context has reached; the step way
+(RPR_SEEN_STEP) holds the states parked on this row by any context and is
+used only when the pattern is mergeable.  A way remembers the entries it
+filled, and clearing it moves those leaves to a free list for reuse, so
+clearing costs what the advance touched.  nfa_sets_begin() clears the
+context way before each context advances.
 
-Merging across contexts.  When the pattern is mergeable (rpPattern->
-isMergeable: SKIP PAST LAST ROW, a frame running to the partition end, and
-no DEFINE that reads the match start), equal states have equal futures in
-every context, whichever row it started on.  The set then spans every
-context advanced on the same row, oldest first: nfa_stamp_begin() starts a
-new set only on a new row.  A newer context therefore drops a state an
-older one already holds -- the older context would produce the same match
-and outrank it -- and sets lostToOlder.  Right after its advance, a context left with
-neither states nor a match of its own, having lost a state to an older one,
-is freed and counted as merged (Contexts Merged in EXPLAIN).  Without the
-stamp array nothing is merged across contexts.  A context with a recorded
-match keeps it; the SKIP logic decides it (X-2).
+Merging across contexts.  When the pattern is mergeable
+(rpPattern->isMergeable: SKIP PAST LAST ROW, a frame running to the
+partition end, and no DEFINE that reads the match start), equal states have
+equal futures in every context, whichever row it started on.  The step way
+then spans every context advanced on the same row, oldest first:
+nfa_sets_begin() clears it only on a new row.  A state is checked in the
+context way first and then in the step way, so a state found only in the
+step way is one an older context parked.  A newer context therefore drops a
+state an older one already holds -- the older context would produce the same
+match and outrank it -- and sets lostToOlder.  Right after its advance, a
+context left with neither states nor a match of its own, having lost a state
+to an older one, is freed and counted as merged (Contexts Merged in
+EXPLAIN).  A context with a recorded match keeps it; the SKIP logic decides
+it (X-2).
 
 IX-6. Cycle Detection: nfaVisitedEnds
 
@@ -2501,8 +2503,7 @@ XIII-5. Execution Optimization Summary
 
     During advance, DFS may generate states with the same stateNo through
     multiple paths.  nfa_append_state_unique() blocks duplicate addition
-    during advance, with one read of the stamp array when the pattern has
-    at most RPR_STATE_SET_MAX states.
+    during advance, with one bit test in the state sets of IX-5.
 
     Significance: Prevents exponential growth of the state count in
     ALT branches and quantifier expansion. Since DFS order causes the
@@ -2534,7 +2535,7 @@ XIII-5. Execution Optimization Summary
 
     RPRCountIncrement() stops an unbounded quantifier's count at
     Max(min, 1).  Above min no decision reads the value, so states that
-    differ only there merge in nfa_states_equal().
+    differ only there get the same stateNo and merge.
 
     Significance: Keeps a diverging unbounded pattern that never reaches
     FIN from accumulating O(n^2) states that differ only above min.
@@ -2565,7 +2566,7 @@ XIII-5. Execution Optimization Summary
 
   (8) Cross-Context Merge (IX-5)
 
-    When the window is mergeable, the stamp set of IX-5 spans every
+    When the window is mergeable, the step way of IX-5 spans every
     context advanced on a row, oldest first, so a newer context drops the
     states an older one already holds and is freed once it has nothing
     left of its own.
@@ -2623,7 +2624,7 @@ Appendix A. Data Structure Relationship Diagram
     |        (touched-word range for fast reset)
     |--- nfaLastProcessedRow: int64 (-1 = none)
     |--- nfaNumbering: RPRElemNumbering[] (base and radix of each element)
-    |--- nfaStateStamp: uint32[] (per state number; NULL when too many)
+    |--- nfaSeen: RPRStateSet (context way and step way; see IX-5)
     |--- nfaContext <-> nfaContextTail (doubly-linked list)
     |   +--- RPRNFAContext
     |       |--- states: RPRNFAState* (linked list)

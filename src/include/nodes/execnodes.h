@@ -2603,6 +2603,34 @@ typedef struct RPRElemNumbering
 } RPRElemNumbering;
 
 /*
+ * RPRStateSet - sets of NFA state numbers sharing one structure
+ *
+ * Bitmap leaves of one cache line each under arrays of up to
+ * RPR_SET_FANOUT entries, as many levels of arrays as the numbering needs
+ * (none when one leaf covers it); see execRPR.c.  An entry of a lowest array
+ * holds one leaf per set, a way, so one walk reaches a number in every way.
+ * Arrays below the top and leaves are allocated when first reached.
+ * Clearing a way moves the leaves it filled, listed in its touched, to a
+ * free list for reuse.
+ */
+#define RPR_SET_MAX_WAYS	2
+
+typedef struct RPRStateSet
+{
+	MemoryContext cxt;			/* holds the arrays and leaves */
+	void	   *root;			/* top array, or the leaf of each way */
+	int			levels;			/* levels of arrays above the leaves */
+	int			topEntries;		/* entries in the top array */
+	int			ways;			/* sets kept, at most RPR_SET_MAX_WAYS */
+	void	   *freeLeaves;		/* leaves ready for reuse */
+	void	 ***touched[RPR_SET_MAX_WAYS];	/* lowest-array entries filled
+											 * since the last clear */
+	int			ntouched[RPR_SET_MAX_WAYS]; /* entries in touched */
+	int			maxtouched[RPR_SET_MAX_WAYS];	/* allocated length of touched */
+	bool		rootDirty[RPR_SET_MAX_WAYS];	/* the only leaf has bits set */
+} RPRStateSet;
+
+/*
  * RPRNFAContext - context for NFA pattern matching execution
  */
 typedef struct RPRNFAContext
@@ -2733,13 +2761,10 @@ typedef struct WindowAggState
 	RPRNFAState *nfaStateFree;	/* recycled NFA state nodes */
 	RPRElemNumbering *nfaNumbering; /* each element's place in the state
 									 * numbering */
-	uint32	   *nfaStateStamp;	/* per state number, the stamp of the advance
-								 * that last held it; NULL when the pattern
-								 * has too many states for the array */
-	uint32		nfaStampNext;	/* last stamp handed out */
-	uint32		nfaStampStep;	/* first stamp of the current set */
-	uint32		nfaStampCtx;	/* stamp of the context now advancing */
-	int64		nfaStampRow;	/* row the current set was built on, or
+	RPRStateSet nfaSeen;		/* states the advancing context has reached,
+								 * and, when the pattern is mergeable, those
+								 * parked on this row by any context */
+	int64		nfaStepRow;		/* row nfaSeen's step way was built on, or
 								 * PG_INT64_MIN if it must be started afresh */
 	RPRNFAState *nfaAppendTail; /* last state of the list nfa_advance() is
 								 * building */

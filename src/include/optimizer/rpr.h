@@ -82,10 +82,10 @@
  * unbounded quantifier's count stops at Max(min, 1).  Above min neither
  * RPRElemCanLoop() nor RPRElemCanExit() depends on the value, so two states
  * that differ only there have the same future; stopping the count there
- * makes nfa_states_equal() merge them (see the commentary at
- * nfa_states_equal()).  The floor of 1 keeps a min-0 group's "entered,
- * nothing completed yet" apart from "completed an iteration", and a VAR
- * that has matched apart from a fresh arrival.
+ * gives them the same state number (see "State sets" in execRPR.c).  The
+ * floor of 1 keeps a min-0 group's "entered, nothing completed yet" apart
+ * from "completed an iteration", and a VAR that has matched apart from a
+ * fresh arrival.
  */
 #define RPRCountIncrement(e, count)	\
 	do { \
