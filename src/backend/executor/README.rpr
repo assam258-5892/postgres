@@ -1345,6 +1345,12 @@ and the test for that is matchedState, not matchEndRow -- an empty match
 ends one row before matchStartRow (VII-2), so a row-length test would
 take it for a failure and count it as pruned or mismatched.
 
+The walk itself runs only when a context may have died since the last
+one.  nfa_match() and nfa_advance() set nfaMaybeDead when they leave a
+context with neither states nor a match, and the walk clears it; an
+excluded context that is still dead sets it again, so the next call
+looks at it.  Rows on which every context keeps a state then cost no walk.
+
 VII-2. Context Creation: ExecRPRStartContext()
 
 Creates a new context and performs the initial advance.
