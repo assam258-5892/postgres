@@ -36,6 +36,11 @@
  * in this file, see src/backend/executor/README.rpr.
  */
 
+/* Matching engine; read by the planner (buildRPRPattern) */
+int			debug_rpr_engine = RPR_ENGINE_NFA;
+bool		debug_rpr_absorb = true;
+bool		debug_rpr_dominate = false;
+
 /* Bitmap macros for NFA cycle detection (cf. bitmapset.c, tidbitmap.c) */
 #define WORDNUM(x)	((x) / BITS_PER_BITMAPWORD)
 #define BITNUM(x)	((x) % BITS_PER_BITMAPWORD)
@@ -668,6 +673,7 @@ nfa_context_make(WindowAggState *winstate)
 	{
 		/* Allocate in partition context for proper lifetime */
 		ctx = MemoryContextAlloc(winstate->partcontext, sizeof(RPRNFAContext));
+		ctx->pikeThreads = NULL;
 	}
 
 	ctx->next = NULL;
@@ -678,6 +684,7 @@ nfa_context_make(WindowAggState *winstate)
 	ctx->lastProcessedRow = -1;
 	ctx->matchedState = NULL;
 	ctx->matchUpdated = false;
+	ctx->pikeNThreads = 0;
 
 	/* Initialize two-flag absorption design based on pattern */
 	ctx->hasAbsorbableState = winstate->rpPattern->isAbsorbable;
@@ -1103,6 +1110,218 @@ nfa_merge_contexts(WindowAggState *winstate)
 }
 
 /*
+ * Dominance across contexts (experiment).
+ *
+ * An unbounded loop with min >= 2 keeps counting below min, so two states
+ * that differ only in that count are not equal, yet the one with the larger
+ * count can do everything the other can.  Each VAR gets the depth of the
+ * nearest such loop (itself or an enclosing group), or -1.  A nullable group
+ * stops the search, and a group holding one never qualifies.
+ */
+typedef struct RPRDomEntry
+{
+	RPRNFAState *state;
+	uint32		hash;
+	int32		best;
+	char		status;
+} RPRDomEntry;
+
+typedef struct RPRDomScratch
+{
+	struct rprdom_hash *tb;
+	int8	   *slot;			/* [numElements] */
+	bool		any;
+} RPRDomScratch;
+
+static uint32 nfa_dom_hash(WindowAggState *winstate, RPRNFAState *state);
+static bool nfa_dom_equal(WindowAggState *winstate, RPRNFAState *a,
+						  RPRNFAState *b);
+
+#define SH_PREFIX		rprdom
+#define SH_ELEMENT_TYPE	RPRDomEntry
+#define SH_KEY_TYPE		RPRNFAState *
+#define SH_KEY			state
+#define SH_HASH_KEY(tb, key)	nfa_dom_hash((WindowAggState *) (tb)->private_data, key)
+#define SH_EQUAL(tb, a, b)	nfa_dom_equal((WindowAggState *) (tb)->private_data, a, b)
+#define SH_STORE_HASH
+#define SH_GET_HASH(tb, a)	((a)->hash)
+#define SH_SCOPE		static inline
+#define SH_DECLARE
+#define SH_DEFINE
+#include "lib/simplehash.h"
+
+static uint32
+nfa_dom_hash(WindowAggState *winstate, RPRNFAState *state)
+{
+	RPRDomScratch *ds = (RPRDomScratch *) winstate->nfaDomScratch;
+	RPRPatternElement *elem = &winstate->rpPattern->elements[state->elemIdx];
+	int			slot = ds->slot[state->elemIdx];
+	uint32		h = murmurhash32((uint32) state->elemIdx);
+
+	for (int k = 0; k <= elem->depth; k++)
+		h = hash_combine(h, murmurhash32((uint32) (k == slot ? 0 : state->counts[k])));
+	return h;
+}
+
+static bool
+nfa_dom_equal(WindowAggState *winstate, RPRNFAState *a, RPRNFAState *b)
+{
+	RPRDomScratch *ds = (RPRDomScratch *) winstate->nfaDomScratch;
+	RPRPatternElement *elem;
+	int			slot;
+
+	if (a->elemIdx != b->elemIdx)
+		return false;
+	elem = &winstate->rpPattern->elements[a->elemIdx];
+	slot = ds->slot[a->elemIdx];
+	for (int k = 0; k <= elem->depth; k++)
+		if (k != slot && a->counts[k] != b->counts[k])
+			return false;
+	return true;
+}
+
+/* Does the group ending at END g hold a group that can loop on empty? */
+static bool
+nfa_group_has_nullable(RPRPattern *pattern, int g)
+{
+	RPRPatternElement *end = &pattern->elements[g];
+
+	for (int k = g - 1; k >= 0; k--)
+	{
+		RPRPatternElement *e = &pattern->elements[k];
+
+		if (RPRElemIsBegin(e) && e->depth == end->depth)
+			break;
+		if (RPRElemIsEnd(e) && RPRElemCanEmptyLoop(e))
+			return true;
+	}
+	return false;
+}
+
+static int8
+nfa_compute_dom_slot(RPRPattern *pattern, int i)
+{
+	RPRPatternElement *elem = &pattern->elements[i];
+	int			depth;
+
+	if (!RPRElemIsVar(elem))
+		return -1;
+	if (RPRElemIsUnbounded(elem) && elem->min >= 2)
+		return (int8) elem->depth;
+
+	/* walk the enclosing groups, innermost first */
+	depth = elem->depth;
+	for (int g = i + 1; g < pattern->numElements && depth > 0; g++)
+	{
+		RPRPatternElement *e = &pattern->elements[g];
+
+		if (!RPRElemIsEnd(e) || e->depth != depth - 1)
+			continue;
+		if (RPRElemCanEmptyLoop(e))
+			return -1;
+		if (RPRElemIsUnbounded(e) && e->min >= 2 &&
+			!nfa_group_has_nullable(pattern, g))
+			return (int8) e->depth;
+		depth = e->depth;
+	}
+	return -1;
+}
+
+/*
+ * nfa_dominate_contexts
+ *
+ * Drop each state of a newer context that a state of an older context
+ * dominates, and free a context left with no states and no match.  Each
+ * context's states are checked before any of them is entered, so a context
+ * never drops its own states.
+ */
+static void
+nfa_dominate_contexts(WindowAggState *winstate)
+{
+	RPRDomScratch *ds = (RPRDomScratch *) winstate->nfaDomScratch;
+	RPRNFAContext *next;
+
+	if (!winstate->rpPattern->isMergeable)
+		return;
+
+	if (ds == NULL)
+	{
+		MemoryContext cxt = winstate->ss.ps.state->es_query_cxt;
+		RPRPattern *pattern = winstate->rpPattern;
+
+		ds = MemoryContextAllocZero(cxt, sizeof(RPRDomScratch));
+		ds->slot = MemoryContextAlloc(cxt, sizeof(int8) * pattern->numElements);
+		for (int i = 0; i < pattern->numElements; i++)
+		{
+			ds->slot[i] = nfa_compute_dom_slot(pattern, i);
+			if (ds->slot[i] >= 0)
+				ds->any = true;
+		}
+		winstate->nfaDomScratch = ds;
+		ds->tb = rprdom_create(cxt, 64, winstate);
+	}
+	else
+		rprdom_reset(ds->tb);
+
+	if (!ds->any)
+		return;
+
+	for (RPRNFAContext *ctx = winstate->nfaContext; ctx != NULL; ctx = next)
+	{
+		RPRNFAState **prevp;
+		RPRNFAState *snext;
+
+		next = ctx->next;
+
+		if (ctx->states == NULL)
+			continue;
+
+		prevp = &ctx->states;
+		for (RPRNFAState *st = ctx->states; st != NULL; st = snext)
+		{
+			int			slot = ds->slot[st->elemIdx];
+			RPRDomEntry *de;
+
+			snext = st->next;
+			CHECK_FOR_INTERRUPTS();
+			if (slot >= 0 &&
+				(de = rprdom_lookup(ds->tb, st)) != NULL &&
+				de->best >= st->counts[slot])
+			{
+				*prevp = snext;
+				nfa_state_free(winstate, st);
+				winstate->nfaStatesCrossMerged++;
+			}
+			else
+				prevp = &st->next;
+		}
+
+		if (ctx->states == NULL)
+		{
+			if (ctx->matchedState == NULL)
+			{
+				Assert(ctx != winstate->nfaContext);
+				ExecRPRFreeContext(winstate, ctx);
+				winstate->nfaContextsMerged++;
+			}
+			continue;
+		}
+
+		for (RPRNFAState *st = ctx->states; st != NULL; st = st->next)
+		{
+			int			slot = ds->slot[st->elemIdx];
+			bool		found;
+			RPRDomEntry *de;
+
+			if (slot < 0)
+				continue;
+			de = rprdom_insert(ds->tb, st, &found);
+			de->best = found ? Max(de->best, st->counts[slot]) : st->counts[slot];
+		}
+	}
+}
+
+/*
  * nfa_prune_skipped_contexts
  *
  * Free the contexts that SKIP PAST LAST ROW makes unreachable.
@@ -1172,15 +1391,25 @@ static bool
 nfa_eval_var_match(WindowAggState *winstate, RPRPatternElement *elem,
 				   RPRVarMatch *varMatched)
 {
-	int			varId;
-
 	/* This function should only be called for VAR elements */
 	Assert(RPRElemIsVar(elem));
 
+	return ExecRPREvalVar(winstate, elem->varId, varMatched);
+}
+
+/*
+ * ExecRPREvalVar
+ *
+ * Body of nfa_eval_var_match(), keyed by varId so the pike engine shares the
+ * same lazy per-row cache.
+ */
+bool
+ExecRPREvalVar(WindowAggState *winstate, RPRVarId varId,
+			   RPRVarMatch *varMatched)
+{
 	if (varMatched == NULL)
 		return false;
 
-	varId = elem->varId;
 	if (varId >= list_length(winstate->defineClauseExprs))
 		return true;
 
@@ -2190,6 +2419,9 @@ ExecRPRStartContext(WindowAggState *winstate, int64 startPos)
 	RPRNFAContext *ctx;
 	RPRPattern *pattern = winstate->rpPattern;
 
+	if (winstate->rprEngine == RPR_ENGINE_PIKE)
+		return ExecRPRPikeStartContext(winstate, startPos);
+
 	ctx = nfa_context_make(winstate);
 	ctx->matchStartRow = startPos;
 	ctx->states = nfa_state_make(winstate); /* initial state at elem 0 */
@@ -2204,15 +2436,25 @@ ExecRPRStartContext(WindowAggState *winstate, int64 startPos)
 		   pattern->isAbsorbable);
 	ctx->states->isAbsorbable = pattern->isAbsorbable;
 
-	/*
-	 * Add to tail of active context list (doubly-linked, oldest-first).
-	 * matchStartRow increases along the list, so the head holds the smallest
-	 * -- an ordering other code relies on.  At most one context starts at a
-	 * row: the on-demand path in update_reduced_frame creates one only where
-	 * none exists.
-	 */
+	ExecRPRLinkContextTail(winstate, ctx);
+
+	return ctx;
+}
+
+/*
+ * ExecRPRLinkContextTail
+ *
+ * Add ctx to the tail of the active context list (doubly-linked,
+ * oldest-first).  matchStartRow increases along the list, so the head holds
+ * the smallest -- an ordering other code relies on.  At most one context
+ * starts at a row: the on-demand path in update_reduced_frame creates one
+ * only where none exists.
+ */
+void
+ExecRPRLinkContextTail(WindowAggState *winstate, RPRNFAContext *ctx)
+{
 	Assert(winstate->nfaContextTail == NULL ||
-		   startPos > winstate->nfaContextTail->matchStartRow);
+		   ctx->matchStartRow > winstate->nfaContextTail->matchStartRow);
 	ctx->prev = winstate->nfaContextTail;
 	ctx->next = NULL;
 	if (winstate->nfaContextTail != NULL)
@@ -2220,8 +2462,31 @@ ExecRPRStartContext(WindowAggState *winstate, int64 startPos)
 	else
 		winstate->nfaContext = ctx; /* first context becomes head */
 	winstate->nfaContextTail = ctx;
+}
 
-	return ctx;
+/*
+ * ExecRPRMakeContext, ExecRPRPruneSkippedContexts,
+ * ExecRPRInvalidateDependentVars
+ *
+ * Exported wrappers so the pike engine shares the context bookkeeping.
+ */
+RPRNFAContext *
+ExecRPRMakeContext(WindowAggState *winstate)
+{
+	return nfa_context_make(winstate);
+}
+
+void
+ExecRPRPruneSkippedContexts(WindowAggState *winstate, RPRNFAContext *ctx)
+{
+	nfa_prune_skipped_contexts(winstate, ctx);
+}
+
+void
+ExecRPRInvalidateDependentVars(WindowAggState *winstate, RPRNFAContext *ctx,
+							   int64 currentPos)
+{
+	nfa_invalidate_dependent_vars(winstate, ctx, currentPos);
 }
 
 /*
@@ -2233,6 +2498,10 @@ ExecRPRStartContext(WindowAggState *winstate, int64 startPos)
 void
 ExecRPRFreeContext(WindowAggState *winstate, RPRNFAContext *ctx)
 {
+	/* The pike engine keeps only liveness markers in states/matchedState */
+	if (winstate->rprEngine == RPR_ENGINE_PIKE)
+		ExecRPRPikeReleaseThreads(winstate, ctx);
+
 	/* Unlink from active list first */
 	nfa_unlink_context(winstate, ctx);
 
@@ -2253,6 +2522,7 @@ ExecRPRFreeContext(WindowAggState *winstate, RPRNFAContext *ctx)
 	ctx->matchUpdated = false;
 	ctx->hasAbsorbableState = false;
 	ctx->allStatesAbsorbable = false;
+	ctx->pikeNThreads = 0;
 	winstate->nfaContextFree = ctx;
 }
 
@@ -2306,6 +2576,12 @@ ExecRPRProcessRow(WindowAggState *winstate, int64 currentPos)
 {
 	RPRVarMatch *varMatched = winstate->nfaVarMatched;
 	int64		frameOffset = -1;	/* -1 = frame runs to the partition end */
+
+	if (winstate->rprEngine == RPR_ENGINE_PIKE)
+	{
+		ExecRPRPikeProcessRow(winstate, currentPos);
+		return;
+	}
 
 	/*
 	 * Check if we have a limited frame (ROWS ... N FOLLOWING). Each context
@@ -2392,8 +2668,11 @@ ExecRPRProcessRow(WindowAggState *winstate, int64 currentPos)
 	 * row, which is when absorption compares them.  First update absorption
 	 * flags that may have changed due to state removal.
 	 */
-	nfa_update_absorption_flags(winstate);
-	nfa_absorb_contexts(winstate);
+	if (debug_rpr_absorb)
+	{
+		nfa_update_absorption_flags(winstate);
+		nfa_absorb_contexts(winstate);
+	}
 
 	/*
 	 * Then drop the states that an older context already holds.  Absorption
@@ -2401,6 +2680,8 @@ ExecRPRProcessRow(WindowAggState *winstate, int64 currentPos)
 	 * reads are recomputed from what is left on the next row.
 	 */
 	nfa_merge_contexts(winstate);
+	if (debug_rpr_dominate)
+		nfa_dominate_contexts(winstate);
 }
 
 /*
@@ -2481,6 +2762,12 @@ void
 ExecRPRFinalizeAllContexts(WindowAggState *winstate, int64 lastPos)
 {
 	RPRNFAContext *ctx;
+
+	if (winstate->rprEngine == RPR_ENGINE_PIKE)
+	{
+		ExecRPRPikeFinalizeAllContexts(winstate, lastPos);
+		return;
+	}
 
 	for (ctx = winstate->nfaContext; ctx != NULL; ctx = ctx->next)
 	{

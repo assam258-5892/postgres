@@ -648,6 +648,43 @@ _readRPRPattern(ReadNodeContext *ctx)
 	READ_BOOL_FIELD(isAbsorbable);
 	READ_BOOL_FIELD(isMergeable);
 
+	/* Pike program, as written by _outRPRPattern() */
+	READ_INT_FIELD(numPikeInsts);
+	token = pg_strtok(ctx, &length);	/* skip :pikeInsts */
+	if (local_node->numPikeInsts > 0)
+		local_node->pikeInsts = palloc_array(RPRPikeInst,
+											 local_node->numPikeInsts);
+	for (int i = 0; i < local_node->numPikeInsts; i++)
+	{
+		RPRPikeInst *inst = &local_node->pikeInsts[i];
+		int			v[8];
+
+		token = pg_strtok(ctx, &length);	/* get '(' */
+		if (token == NULL || token[0] != '(')
+			elog(ERROR, "unexpected pike instruction in RPRPattern");
+		for (int k = 0; k < 8; k++)
+		{
+			token = pg_strtok(ctx, &length);
+			v[k] = atoi(token);
+		}
+		token = pg_strtok(ctx, &length);	/* get ')' */
+		if (token == NULL || token[0] != ')')
+			elog(ERROR, "unterminated pike instruction in RPRPattern");
+		inst->op = (uint8) v[0];
+		inst->flags = (uint8) v[1];
+		inst->varId = (RPRVarId) v[2];
+		inst->loopId = (int16) v[3];
+		inst->x = (RPRPikePc) v[4];
+		inst->y = (RPRPikePc) v[5];
+		inst->domClass = (int16) v[6];
+		inst->domRank = (int16) v[7];
+	}
+	READ_INT_FIELD(numPikeVarInsts);
+	READ_INT_FIELD(numPikeLoops);
+	READ_INT_FIELD(pikeStartPc);
+	READ_BOOL_FIELD(pikeMergeEnabled);
+	READ_INT_FIELD(numPikeDomClasses);
+
 	READ_DONE();
 }
 

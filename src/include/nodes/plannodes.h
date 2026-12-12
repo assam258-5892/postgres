@@ -1285,6 +1285,41 @@ typedef struct RPRPatternElement
 } RPRPatternElement;
 
 /*
+ * Pike VM prototype program (debug_rpr_engine = pike), built by the planner
+ * from the element array.  Every quantifier copy gets its own instructions.
+ */
+typedef int16 RPRPikePc;		/* pike program counter; -1 = invalid */
+
+typedef enum RPRPikeOp
+{
+	RPR_PIKE_VAR,				/* consume a row if varId matches; then x */
+	RPR_PIKE_SPLIT,				/* x, then (lower priority) y */
+	RPR_PIKE_MARK,				/* nullable group entry: mark loopId; then x */
+	RPR_PIKE_END,				/* end of one copy of a nullable group */
+	RPR_PIKE_MATCH,				/* FIN */
+} RPRPikeOp;
+
+/* RPR_PIKE_END flags; k is the copy index the instruction closes */
+#define RPR_PIKE_END_CANEXIT	0x01	/* k >= min */
+#define RPR_PIKE_END_CANLOOP	0x02	/* k < max, or max unbounded */
+#define RPR_PIKE_END_EMPTYPREF	0x04	/* END had RPR_ELEM_EMPTY_PREFERRED */
+#define RPR_PIKE_END_RELUCTANT	0x08
+#define RPR_PIKE_END_EMPTYLAST	0x10	/* END had RPR_ELEM_EMPTY_LAST */
+
+typedef struct RPRPikeInst
+{
+	uint8		op;				/* RPRPikeOp */
+	uint8		flags;			/* RPR_PIKE_END_* */
+	RPRVarId	varId;			/* VAR only */
+	int16		loopId;			/* MARK/END: dense id of the nullable END */
+	RPRPikePc	x;				/* VAR: next; SPLIT: first; MARK: next; END:
+								 * loop */
+	RPRPikePc	y;				/* SPLIT: second; END: exit */
+	int16		domClass;		/* VAR: dominance class, -1 = none */
+	int16		domRank;		/* VAR: copy index within domClass */
+} RPRPikeInst;
+
+/*
  * RPRPattern - compiled pattern for NFA execution
  *
  * Requires custom copy/out/read functions due to elements array.
@@ -1344,6 +1379,15 @@ typedef struct RPRPattern
 	 */
 	bool		isMergeable;	/* true if equal states of different contexts
 								 * may be merged */
+
+	/* Pike program; numPikeInsts == 0 selects the NFA engine */
+	int32		numPikeInsts;
+	RPRPikeInst *pikeInsts;
+	int32		numPikeVarInsts;	/* capacity of every thread list */
+	int32		numPikeLoops;	/* nullable groups (distinct END elements) */
+	RPRPikePc	pikeStartPc;
+	bool		pikeMergeEnabled;	/* cross-context pc merge allowed */
+	int32		numPikeDomClasses;	/* dominance classes over VAR pcs */
 } RPRPattern;
 
 /* ----------------

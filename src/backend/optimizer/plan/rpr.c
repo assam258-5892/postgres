@@ -41,6 +41,7 @@
 #include "postgres.h"
 
 #include "common/int.h"
+#include "executor/execRPR.h"
 #include "miscadmin.h"
 #include "optimizer/rpr.h"
 
@@ -725,6 +726,15 @@ static RPRPatternNode *
 optimizeSeqPattern(RPRPatternNode *pattern)
 {
 	pattern->children = flattenSeqChildren(pattern->children);
+
+	/* PoC: the pike engine keeps only structural normalization */
+	if (debug_rpr_engine == RPR_ENGINE_PIKE)
+	{
+		if (list_length(pattern->children) == 1)
+			return (RPRPatternNode *) linitial(pattern->children);
+		return pattern;
+	}
+
 	pattern->children = mergeConsecutiveVars(pattern->children);
 	pattern->children = mergeConsecutiveGroups(pattern->children);
 	pattern->children = mergeConsecutiveAlts(pattern->children);
@@ -856,7 +866,8 @@ optimizeAltPattern(RPRPatternNode *pattern)
 	pattern->children = flattenAltChildren(NIL, pattern->children);
 
 	/* Remove duplicate alternatives */
-	pattern->children = removeDuplicateAlternatives(pattern->children);
+	if (debug_rpr_engine != RPR_ENGINE_PIKE)
+		pattern->children = removeDuplicateAlternatives(pattern->children);
 
 	/* Unwrap single-item ALT: ALT[A] -> A */
 	if (list_length(pattern->children) == 1)
@@ -1066,9 +1077,12 @@ optimizeGroupPattern(RPRPatternNode *pattern)
 	}
 
 	/* Try quantifier multiplication */
-	result = tryMultiplyQuantifiers(pattern);
-	if (result != pattern)
-		return result;
+	if (debug_rpr_engine != RPR_ENGINE_PIKE)
+	{
+		result = tryMultiplyQuantifiers(pattern);
+		if (result != pattern)
+			return result;
+	}
 
 	/* Try unwrapping GROUP{1,1} */
 	return tryUnwrapGroup(pattern);
@@ -1342,6 +1356,8 @@ fillRPRPatternVar(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth dept
 		flags |= RPR_ELEM_EMPTY_LOOP;
 		if (node->reluctant)
 			flags |= RPR_ELEM_EMPTY_PREFERRED;
+		else
+			flags |= RPR_ELEM_EMPTY_LAST;
 	}
 	return flags;
 }
@@ -1379,7 +1395,8 @@ fillRPRPatternGroup(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth de
 {
 	int			groupStartIdx = *idx;
 	int			beginIdx = -1;
-	RPRElemFlags bodyFlags = RPR_ELEM_EMPTY_LOOP | RPR_ELEM_EMPTY_PREFERRED;
+	RPRElemFlags bodyFlags = RPR_ELEM_EMPTY_LOOP | RPR_ELEM_EMPTY_PREFERRED |
+		RPR_ELEM_EMPTY_LAST;
 	RPRElemFlags result;
 
 	/* Add BEGIN marker if group has non-trivial quantifier (not {1,1}) */
@@ -1440,7 +1457,12 @@ fillRPRPatternGroup(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth de
 		/* skippable entirely; if reluctant, the group prefers to skip */
 		result |= RPR_ELEM_EMPTY_LOOP;
 		if (node->reluctant)
+		{
 			result |= RPR_ELEM_EMPTY_PREFERRED;
+			result &= ~RPR_ELEM_EMPTY_LAST;
+		}
+		else if (!(bodyFlags & RPR_ELEM_EMPTY_LOOP))
+			result |= RPR_ELEM_EMPTY_LAST;
 	}
 	return result;
 }
@@ -1483,6 +1505,7 @@ fillRPRPatternAlt(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth dept
 	RPRElemFlags firstFlags = 0;	/* first branch's flags (for
 									 * EMPTY_PREFERRED) */
 	bool		firstBranch = true;
+	bool		emptyLast = false;	/* last branch only nullable, empty-last */
 
 	/* Add alternation start marker */
 	elem = &pat->elements[*idx];
@@ -1509,6 +1532,8 @@ fillRPRPatternAlt(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth dept
 		branchFlags = fillRPRPattern(alt, pat, idx, depth);
 
 		/* nullable if ANY branch is; empty-preferred per the FIRST branch */
+		emptyLast = (branchFlags & RPR_ELEM_EMPTY_LAST) != 0 &&
+			!(altFlags & RPR_ELEM_EMPTY_LOOP);
 		altFlags |= (branchFlags & RPR_ELEM_EMPTY_LOOP);
 		if (firstBranch)
 		{
@@ -1585,6 +1610,9 @@ fillRPRPatternAlt(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth dept
 	list_free(altBranchStarts);
 	list_free(altEndPositions);
 
+	if (emptyLast)
+		altFlags |= RPR_ELEM_EMPTY_LAST;
+
 	return altFlags | (firstFlags & RPR_ELEM_EMPTY_PREFERRED);
 }
 
@@ -1613,7 +1641,8 @@ fillRPRPattern(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth depth)
 	{
 		case RPR_PATTERN_SEQ:
 			{
-				RPRElemFlags flags = RPR_ELEM_EMPTY_LOOP | RPR_ELEM_EMPTY_PREFERRED;
+				RPRElemFlags flags = RPR_ELEM_EMPTY_LOOP |
+					RPR_ELEM_EMPTY_PREFERRED | RPR_ELEM_EMPTY_LAST;
 
 				foreach_node(RPRPatternNode, child, node->children)
 					flags &= fillRPRPattern(child, pat, idx, depth);
@@ -2197,6 +2226,10 @@ buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 		/* Runtime conditions met - check structural absorbability */
 		computeAbsorbability(result);
 	}
+
+	/* PoC: the pike engine runs a program unrolled here, at plan time */
+	if (debug_rpr_engine == RPR_ENGINE_PIKE)
+		buildRPRPikeProgram(result, result->isMergeable);
 
 	return result;
 }

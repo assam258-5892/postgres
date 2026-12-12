@@ -2640,6 +2640,11 @@ typedef struct RPRNFAContext
 									 * state) */
 	bool		allStatesAbsorbable;	/* can be absorbed (ALL states
 										 * absorbable) */
+
+	/* pike engine only (debug_rpr_engine = pike) */
+	RPRPikePc  *pikeThreads;	/* parked VAR pcs, priority order */
+	int32		pikeNThreads;	/* number of entries in pikeThreads */
+	bool		pikeFresh;		/* lazy: start closure not yet run */
 } RPRNFAContext;
 
 /*
@@ -2741,6 +2746,7 @@ typedef struct WindowAggState
 	RPRNFAContext *nfaContextFree;	/* recycled NFA context nodes */
 	RPRNFAState *nfaStateFree;	/* recycled NFA state nodes */
 	Size		nfaStateSize;	/* pre-calculated RPRNFAState size */
+	void	   *nfaDomScratch;	/* dominance experiment */
 	RPRNFAHashSlot *nfaHashSlots;	/* scratch set of states: those the
 									 * running step has stored, or those a
 									 * merge pass has kept */
@@ -2764,6 +2770,8 @@ typedef struct WindowAggState
 									 * last reset (-1 = none) */
 	int64		nfaLastProcessedRow;	/* last row processed by NFA (-1 =
 										 * none) */
+	int			rprEngine;		/* RPREngine, chosen by the plan */
+	struct RPRPikeProgram *pikeProg;	/* pike scratch, set at init */
 
 	/* NFA statistics for EXPLAIN ANALYZE */
 	int64		nfaStatesActive;	/* current active states (internal) */

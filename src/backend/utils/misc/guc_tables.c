@@ -50,6 +50,7 @@
 #include "commands/user.h"
 #include "commands/vacuum.h"
 #include "common/file_utils.h"
+#include "executor/execRPR.h"
 #include "common/scram-common.h"
 #include "jit/jit.h"
 #include "libpq/auth.h"
@@ -422,6 +423,12 @@ static const struct config_enum_entry debug_parallel_query_options[] = {
 	{"no", DEBUG_PARALLEL_OFF, true},
 	{"1", DEBUG_PARALLEL_ON, true},
 	{"0", DEBUG_PARALLEL_OFF, true},
+	{NULL, 0, false}
+};
+
+static const struct config_enum_entry debug_rpr_engine_options[] = {
+	{"nfa", RPR_ENGINE_NFA, false},
+	{"pike", RPR_ENGINE_PIKE, false},
 	{NULL, 0, false}
 };
 

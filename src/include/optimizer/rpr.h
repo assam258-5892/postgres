@@ -59,11 +59,15 @@
 #define RPR_ELEM_ABSORBABLE			0x10	/* absorption comparison point */
 #define RPR_ELEM_EXIT_MAY_FIN		0x20	/* VAR/END: first path from the
 											 * exit may reach FIN */
+#define RPR_ELEM_EMPTY_LAST			0x40	/* END: every consuming derivation
+											 * of the body ranks above its top
+											 * empty one (pike only) */
 
 /* Accessor macros for RPRPatternElement */
 #define RPRElemIsReluctant(e)			(((e)->flags & RPR_ELEM_RELUCTANT) != 0)
 #define RPRElemCanEmptyLoop(e)			(((e)->flags & RPR_ELEM_EMPTY_LOOP) != 0)
 #define RPRElemIsEmptyPreferred(e)		(((e)->flags & RPR_ELEM_EMPTY_PREFERRED) != 0)
+#define RPRElemIsEmptyLast(e)			(((e)->flags & RPR_ELEM_EMPTY_LAST) != 0)
 #define RPRElemIsAbsorbableBranch(e)	(((e)->flags & RPR_ELEM_ABSORBABLE_BRANCH) != 0)
 #define RPRElemIsAbsorbable(e)			(((e)->flags & RPR_ELEM_ABSORBABLE) != 0)
 #define RPRElemExitMayFin(e)			(((e)->flags & RPR_ELEM_EXIT_MAY_FIN) != 0)
@@ -112,5 +116,6 @@
 extern RPRPattern *buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 								   RPSkipTo rpSkipTo, int frameOptions,
 								   bool hasMatchStartDependent);
+extern void buildRPRPikeProgram(RPRPattern *pattern, bool mergeEnabled);
 
 #endif							/* RPR_H */

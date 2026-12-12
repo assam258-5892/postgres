@@ -26,6 +26,7 @@ OBJS = \
 	execPartition.o \
 	execProcnode.o \
 	execRPR.o \
+	execRPRPike.o \
 	execReplication.o \
 	execSRF.o \
 	execScan.o \

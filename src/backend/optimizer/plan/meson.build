@@ -8,6 +8,7 @@ backend_sources += files(
   'planmain.c',
   'planner.c',
   'rpr.c',
+  'rprpike.c',
   'setrefs.c',
   'subselect.c',
 )
