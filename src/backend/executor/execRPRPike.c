@@ -38,6 +38,14 @@
 #include "optimizer/rpr.h"
 #include "utils/memutils.h"
 
+/* Flat bitmap cleared through the list of words it touched */
+typedef struct RPRPikeBits
+{
+	bitmapword *words;
+	int32	   *touched;
+	int32		ntouched;
+} RPRPikeBits;
+
 typedef struct RPRPikeProgram
 {
 	RPRPikeInst *insts;
@@ -68,6 +76,16 @@ typedef struct RPRPikeProgram
 	uint32	   *domStamp;		/* [numDomClasses] valid for curMergeStamp */
 	int16	   *domBest;		/* [numDomClasses] highest rank held */
 
+	/* debug_rpr_pike_bitmap: bitmaps in place of stamps and sparse/dense */
+	bool		useBits;
+	RPRPikeBits visitBits;		/* replaces visitedVer */
+	RPRPikeBits parkBits;		/* replaces the sparse lookup */
+	RPRPikeBits mergeBits;		/* replaces mergeStamp */
+
+	/* debug_rpr_pike_park_merge: merge against older contexts when parking */
+	bool		parkMerge;		/* set while a lazy row step runs */
+	int32		parkMerged;		/* threads merged in the current context */
+
 	/* lazy advance: test each VAR reached against the current row */
 	bool		lazyEval;
 	bool		lazyAllFalse;	/* no current row: partition or frame end */
@@ -79,12 +97,49 @@ typedef struct RPRPikeProgram
 
 bool		debug_rpr_pike_lazy = true;
 bool		debug_rpr_pike_fastfin = true;
+bool		debug_rpr_pike_bitmap = false;
+bool		debug_rpr_pike_park_merge = false;
 
 /* Never dereferenced; only its address marks a context live or matched */
 RPRNFAState RPRPikeLiveMarker;
 
 #define PIKE_WORDNUM(x)	((x) / BITS_PER_BITMAPWORD)
 #define PIKE_BITNUM(x)	((x) % BITS_PER_BITMAPWORD)
+
+static void
+pike_bits_init(RPRPikeBits *b, Size nbits)
+{
+	Size		nwords = PIKE_WORDNUM(Max(nbits, 1) - 1) + 1;
+
+	b->words = palloc0(sizeof(bitmapword) * nwords);
+	b->touched = palloc(sizeof(int32) * nwords);
+	b->ntouched = 0;
+}
+
+static inline bool
+pike_bits_test(RPRPikeBits *b, Size i)
+{
+	return (b->words[PIKE_WORDNUM(i)] &
+			((bitmapword) 1 << PIKE_BITNUM(i))) != 0;
+}
+
+static inline void
+pike_bits_set(RPRPikeBits *b, Size i)
+{
+	Size		w = PIKE_WORDNUM(i);
+
+	if (b->words[w] == 0)
+		b->touched[b->ntouched++] = (int32) w;
+	b->words[w] |= ((bitmapword) 1 << PIKE_BITNUM(i));
+}
+
+static inline void
+pike_bits_clear(RPRPikeBits *b)
+{
+	for (int32 i = 0; i < b->ntouched; i++)
+		b->words[b->touched[i]] = 0;
+	b->ntouched = 0;
+}
 
 
 /*
@@ -138,6 +193,16 @@ ExecRPRPikeInit(WindowAggState *winstate)
 	p->domBest = palloc0(sizeof(int16) * Max(p->numDomClasses, 1));
 	p->ffResult = palloc0(sizeof(int8) * p->numInsts);
 
+	p->useBits = debug_rpr_pike_bitmap;
+	if (p->useBits)
+	{
+		pike_bits_init(&p->visitBits,
+					   p->markKeyed ? ((Size) p->numInsts << p->numLoops) :
+					   (Size) p->numInsts);
+		pike_bits_init(&p->parkBits, p->numInsts);
+		pike_bits_init(&p->mergeBits, p->numInsts);
+	}
+
 	MemoryContextSwitchTo(oldcxt);
 
 	winstate->pikeProg = p;
@@ -151,6 +216,11 @@ ExecRPRPikeInit(WindowAggState *winstate)
 static inline void
 pike_bump_version(RPRPikeProgram *p)
 {
+	if (p->useBits)
+	{
+		pike_bits_clear(&p->visitBits);
+		return;
+	}
 	if (++p->curVer == 0)
 	{
 		memset(p->visitedVer, 0, sizeof(uint32) *
@@ -204,12 +274,27 @@ pike_push(RPRPikeProgram *p, int *sp, RPRPikePc pc)
 static void
 pike_park(WindowAggState *winstate, RPRPikeProgram *p, RPRPikePc pc)
 {
-	int32		idx = p->sparse[pc];
-
-	if (idx < p->ndense && p->dense[idx] == pc)
+	if (p->useBits ? pike_bits_test(&p->parkBits, pc) :
+		(p->sparse[pc] < p->ndense && p->dense[p->sparse[pc]] == pc))
 	{
 		winstate->nfaStatesMerged++;
 		return;
+	}
+
+	/* an older context of this row holds the pc or dominates it */
+	if (p->parkMerge)
+	{
+		int16		cls = p->insts[pc].domClass;
+
+		if ((p->useBits ? pike_bits_test(&p->mergeBits, pc) :
+			 p->mergeStamp[pc] == p->curMergeStamp) ||
+			(cls >= 0 && p->domStamp[cls] == p->curMergeStamp &&
+			 p->domBest[cls] >= p->insts[pc].domRank))
+		{
+			winstate->nfaStatesCrossMerged++;
+			p->parkMerged++;
+			return;
+		}
 	}
 
 	if (p->lazyEval &&
@@ -218,7 +303,10 @@ pike_park(WindowAggState *winstate, RPRPikeProgram *p, RPRPikePc pc)
 		return;
 
 	Assert(p->ndense < p->numVarInsts);
-	p->sparse[pc] = p->ndense;
+	if (p->useBits)
+		pike_bits_set(&p->parkBits, pc);
+	else
+		p->sparse[pc] = p->ndense;
 	p->dense[p->ndense++] = pc;
 
 	winstate->nfaStatesActive++;
@@ -269,9 +357,18 @@ pike_closure(WindowAggState *winstate, RPRPikeProgram *p, RPRNFAContext *ctx,
 				Size		vi = p->markKeyed ?
 					(((Size) pc << p->numLoops) | (Size) p->marks[0]) : (Size) pc;
 
-				if (p->visitedVer[vi] == p->curVer)
-					break;
-				p->visitedVer[vi] = p->curVer;
+				if (p->useBits)
+				{
+					if (pike_bits_test(&p->visitBits, vi))
+						break;
+					pike_bits_set(&p->visitBits, vi);
+				}
+				else
+				{
+					if (p->visitedVer[vi] == p->curVer)
+						break;
+					p->visitedVer[vi] = p->curVer;
+				}
 			}
 			inst = &p->insts[pc];
 
@@ -364,6 +461,8 @@ pike_advance_from(WindowAggState *winstate, RPRNFAContext *ctx,
 
 	ctx->matchUpdated = false;
 	p->ndense = 0;
+	if (p->useBits)
+		pike_bits_clear(&p->parkBits);
 	pike_clear_marks(p);
 	pike_bump_version(p);
 
@@ -494,6 +593,47 @@ pike_kill_threads(WindowAggState *winstate, RPRNFAContext *ctx)
 	ctx->states = NULL;
 }
 
+/* Start a new merge round: no pc held yet */
+static void
+pike_merge_begin(RPRPikeProgram *p)
+{
+	if (p->useBits)
+		pike_bits_clear(&p->mergeBits);
+	if (++p->curMergeStamp == 0)
+	{
+		memset(p->mergeStamp, 0, sizeof(uint32) * p->numInsts);
+		memset(p->domStamp, 0, sizeof(uint32) * Max(p->numDomClasses, 1));
+		p->curMergeStamp = 1;
+	}
+}
+
+/* Record ctx's threads as held for the newer contexts of this round */
+static void
+pike_merge_register(RPRPikeProgram *p, RPRNFAContext *ctx)
+{
+	uint32		stamp = p->curMergeStamp;
+
+	for (int32 i = 0; i < ctx->pikeNThreads; i++)
+	{
+		RPRPikePc	pc = ctx->pikeThreads[i];
+		int16		cls = p->insts[pc].domClass;
+
+		if (p->useBits)
+			pike_bits_set(&p->mergeBits, pc);
+		else
+			p->mergeStamp[pc] = stamp;
+		if (cls < 0)
+			continue;
+		if (p->domStamp[cls] != stamp)
+		{
+			p->domStamp[cls] = stamp;
+			p->domBest[cls] = p->insts[pc].domRank;
+		}
+		else
+			p->domBest[cls] = Max(p->domBest[cls], p->insts[pc].domRank);
+	}
+}
+
 /*
  * pike_merge_contexts
  *		Drop a newer context's thread when an older context holds the same
@@ -508,6 +648,8 @@ pike_merge_contexts(WindowAggState *winstate)
 	RPRNFAContext *next;
 	uint32		stamp;
 
+	if (p->useBits)
+		pike_bits_clear(&p->mergeBits);
 	if (++p->curMergeStamp == 0)
 	{
 		memset(p->mergeStamp, 0, sizeof(uint32) * p->numInsts);
@@ -530,7 +672,8 @@ pike_merge_contexts(WindowAggState *winstate)
 			RPRPikePc	pc = ctx->pikeThreads[i];
 			int16		cls = p->insts[pc].domClass;
 
-			if (p->mergeStamp[pc] == stamp ||
+			if ((p->useBits ? pike_bits_test(&p->mergeBits, pc) :
+				 p->mergeStamp[pc] == stamp) ||
 				(cls >= 0 && p->domStamp[cls] == stamp &&
 				 p->domBest[cls] >= p->insts[pc].domRank))
 			{
@@ -559,7 +702,10 @@ pike_merge_contexts(WindowAggState *winstate)
 			RPRPikePc	pc = ctx->pikeThreads[i];
 			int16		cls = p->insts[pc].domClass;
 
-			p->mergeStamp[pc] = stamp;
+			if (p->useBits)
+				pike_bits_set(&p->mergeBits, pc);
+			else
+				p->mergeStamp[pc] = stamp;
 			if (cls < 0)
 				continue;
 			if (p->domStamp[cls] != stamp)
@@ -636,10 +782,18 @@ ExecRPRPikeProcessRow(WindowAggState *winstate, int64 currentPos)
 
 	if (debug_rpr_pike_lazy)
 	{
-		for (RPRNFAContext *ctx = winstate->nfaContext; ctx != NULL; ctx = ctx->next)
+		RPRPikeProgram *p = winstate->pikeProg;
+		bool		parkMerge = p->mergeEnabled && debug_rpr_pike_park_merge;
+		RPRNFAContext *next;
+
+		if (parkMerge)
+			pike_merge_begin(p);
+
+		for (RPRNFAContext *ctx = winstate->nfaContext; ctx != NULL; ctx = next)
 		{
 			bool		atFrameEnd = false;
 
+			next = ctx->next;
 			if (ctx->states == NULL)
 				continue;
 
@@ -662,7 +816,10 @@ ExecRPRPikeProcessRow(WindowAggState *winstate, int64 currentPos)
 				ExecRPRInvalidateDependentVars(winstate, ctx, currentPos);
 			}
 
+			p->parkMerge = parkMerge;
+			p->parkMerged = 0;
 			pike_lazy_step(winstate, ctx, currentPos, atFrameEnd);
+			p->parkMerge = false;
 
 			if (atFrameEnd)
 				pike_kill_threads(winstate, ctx);
@@ -675,9 +832,24 @@ ExecRPRPikeProcessRow(WindowAggState *winstate, int64 currentPos)
 
 			if (ctx->matchUpdated && winstate->rpSkipTo == ST_PAST_LAST_ROW)
 				ExecRPRPruneSkippedContexts(winstate, ctx);
+			next = ctx->next;	/* pruning may have freed the old next */
+
+			if (parkMerge)
+			{
+				if (ctx->pikeNThreads > 0)
+					pike_merge_register(p, ctx);
+				else if (p->parkMerged > 0 && ctx->matchedState == NULL &&
+						 ctx != winstate->nfaContext)
+				{
+					/* left with nothing after losing threads to older ones */
+					ctx->states = NULL;
+					ExecRPRFreeContext(winstate, ctx);
+					winstate->nfaContextsMerged++;
+				}
+			}
 		}
 
-		if (winstate->pikeProg->mergeEnabled)
+		if (p->mergeEnabled && !parkMerge)
 			pike_merge_contexts(winstate);
 		return;
 	}

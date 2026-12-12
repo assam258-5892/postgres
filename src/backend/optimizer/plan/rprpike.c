@@ -22,8 +22,7 @@
 #include "miscadmin.h"
 #include "optimizer/rpr.h"
 
-/* Limits (Oracle ORA-62518 bound; pc fits int16) */
-#define RPR_PIKE_MAX_QUANT	200
+/* Program size limit: pc fits int16 with -1 as invalid */
 #define RPR_PIKE_MAX_PROG	PG_INT16_MAX
 
 typedef struct RPRPikeCompiler
@@ -53,36 +52,6 @@ static RPRPikePc pike_compile_seq(RPRPikeCompiler *c, int lo, int hi,
 /***********************************************************************
  * Compiler: element array -> program
  ***********************************************************************/
-
-/*
- * pike_check_bounds
- *		Reject finite quantifier bounds above RPR_PIKE_MAX_QUANT.
- */
-static void
-pike_check_bounds(RPRPattern *pattern)
-{
-	for (int i = 0; i < pattern->numElements; i++)
-	{
-		RPRPatternElement *elem = &pattern->elements[i];
-		int32		bound;
-
-		if (!RPRElemIsVar(elem) && !RPRElemIsEnd(elem))
-			continue;
-
-		if (!RPRElemIsUnbounded(elem) && elem->max > RPR_PIKE_MAX_QUANT)
-			bound = elem->max;
-		else if (elem->min > RPR_PIKE_MAX_QUANT)
-			bound = elem->min;
-		else
-			continue;
-
-		ereport(ERROR,
-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("row pattern quantifier bound %d exceeds the maximum of %d",
-						bound, RPR_PIKE_MAX_QUANT),
-				 errdetail("This limit applies when debug_rpr_engine is \"pike\".")));
-	}
-}
 
 /*
  * pike_emit
@@ -580,8 +549,6 @@ buildRPRPikeProgram(RPRPattern *pattern, bool mergeEnabled)
 
 	Assert(pattern->numElements >= 1 &&
 		   RPRElemIsFin(&pattern->elements[pattern->numElements - 1]));
-
-	pike_check_bounds(pattern);
 
 	c.pattern = pattern;
 	c.cap = Max(pattern->numElements * 2, 16);

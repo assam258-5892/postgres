@@ -28,6 +28,8 @@ extern PGDLLIMPORT bool debug_rpr_absorb;
 extern PGDLLIMPORT bool debug_rpr_dominate;
 extern PGDLLIMPORT bool debug_rpr_pike_lazy;
 extern PGDLLIMPORT bool debug_rpr_pike_fastfin;
+extern PGDLLIMPORT bool debug_rpr_pike_bitmap;
+extern PGDLLIMPORT bool debug_rpr_pike_park_merge;
 
 /* Liveness marker the pike engine stores in states/matchedState */
 extern PGDLLIMPORT RPRNFAState RPRPikeLiveMarker;

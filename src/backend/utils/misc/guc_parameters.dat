@@ -762,6 +762,13 @@
   options => 'debug_rpr_engine_options',
 },
 
+{ name => 'debug_rpr_pike_bitmap', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Uses touched-word bitmaps for the pike engine sets.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'debug_rpr_pike_bitmap',
+  boot_val => 'false',
+},
+
 { name => 'debug_rpr_pike_fastfin', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Lets the lazy pike engine end a match on the row just consumed.',
   flags => 'GUC_NOT_IN_SAMPLE',
@@ -774,6 +781,13 @@
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'debug_rpr_pike_lazy',
   boot_val => 'true',
+},
+
+{ name => 'debug_rpr_pike_park_merge', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Merges pike threads against older contexts when parking them.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'debug_rpr_pike_park_merge',
+  boot_val => 'false',
 },
 
 { name => 'debug_write_read_parse_plan_trees', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
