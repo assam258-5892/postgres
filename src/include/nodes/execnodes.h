@@ -2582,9 +2582,8 @@ typedef enum WindowAggStatus
  */
 typedef struct RPRNFAState
 {
-	struct RPRNFAState *next;	/* next state in linked list */
-	int16		elemIdx;		/* current pattern element index */
 	int64		stateNo;		/* element and counts, numbered */
+	int16		elemIdx;		/* current pattern element index */
 } RPRNFAState;
 
 /*
@@ -2643,13 +2642,29 @@ typedef struct RPRStateSet
 } RPRStateSet;
 
 /*
+ * RPRNFAStep - one pending step of the NFA expansion
+ *
+ * The expansion is a DFS run on an explicit stack of these; the kinds are
+ * defined in execRPR.c.
+ */
+typedef struct RPRNFAStep
+{
+	RPRNFAState state;			/* the state the step works on */
+	uint8		kind;			/* what to do with it */
+	int16		arg;			/* ENTER: the BEGIN; ALT: the branch's SEP */
+	int16		arg2;			/* ALT: the branch's first element */
+} RPRNFAStep;
+
+/*
  * RPRNFAContext - context for NFA pattern matching execution
  */
 typedef struct RPRNFAContext
 {
 	struct RPRNFAContext *next; /* next context in linked list */
 	struct RPRNFAContext *prev; /* previous context (for reverse traversal) */
-	RPRNFAState *states;		/* active states (linked list) */
+	RPRNFAState *states;		/* parked states, in DFS order */
+	int32		nstates;		/* number of parked states */
+	int32		maxstates;		/* allocated length of states */
 
 	int64		matchStartRow;	/* row where match started */
 	int64		matchEndRow;	/* last row of the match; below matchStartRow
@@ -2657,14 +2672,12 @@ typedef struct RPRNFAContext
 	int64		lastProcessedRow;	/* last row processed (for fail depth) */
 
 	/*
-	 * The state that reached FIN, or NULL.  Its being non-NULL is what
-	 * records a match; matchEndRow cannot, because an empty match ends below
-	 * matchStartRow and would read as a failure.  The state itself is never
-	 * read.
+	 * Whether a match is recorded.  matchEndRow cannot tell, because an empty
+	 * match ends below matchStartRow and would read as a failure.
 	 */
-	RPRNFAState *matchedState;
+	bool		matched;
 
-	bool		matchUpdated;	/* matchedState was set or replaced during the
+	bool		matchUpdated;	/* a match was recorded or replaced during the
 								 * step now running; nfa_fast_finish()'s walk
 								 * also sets it to stop at the first VAR */
 	bool		lostToOlder;	/* a state was dropped as one an older context
@@ -2771,7 +2784,6 @@ typedef struct WindowAggState
 	bool		nfaMaybeDead;	/* a context may have been left with no states
 								 * and no match since the last
 								 * ExecRPRCleanupDeadContexts() */
-	RPRNFAState *nfaStateFree;	/* recycled NFA state nodes */
 	RPRElemNumbering *nfaNumbering; /* each element's place in the state
 									 * numbering */
 	RPRStateSet nfaSeen;		/* states the advancing context has reached,
@@ -2786,8 +2798,11 @@ typedef struct WindowAggState
 	int64		nfaStepRow;		/* row nfaSeen's step way and nfaDomBest were
 								 * built on, or PG_INT64_MIN if they must be
 								 * started afresh */
-	RPRNFAState *nfaAppendTail; /* last state of the list nfa_step() is
-								 * building */
+	RPRNFAState *nfaBuild;		/* states nfa_step() is keeping */
+	int32		nfaBuildCount;	/* number of them */
+	int32		nfaBuildMax;	/* allocated length of nfaBuild */
+	RPRNFAStep *nfaStack;		/* pending steps of the expansion */
+	int32		nfaStackMax;	/* allocated length of nfaStack */
 	RPRVarMatch *nfaVarMatched; /* per-row tri-state cache: varMatched[varId]
 								 * for varId < list_length(defineClauseExprs),
 								 * evaluated lazily */

@@ -995,7 +995,7 @@ WINDOW w AS (
    Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
    Pattern: (a | b){2,4}
    Storage: Memory  Maximum Storage: NkB
-   NFA States: 6 peak, 199 total, 0 merged
+   NFA States: 6 peak, 185 total, 7 merged
    NFA Contexts: 3 peak, 41 total, 14 pruned
    NFA: 6 matched (len 3/3/3.0), 8 mismatched (len 2/2/2.0)
    NFA: 12 skipped (len 1/1/1.0)
@@ -1038,7 +1038,7 @@ WINDOW w AS (
    Window: w AS (ORDER BY v ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
    Pattern: (a{2,} b)+ c
    Storage: Memory  Maximum Storage: NkB
-   NFA States: 8 peak, 389 total, 149 merged, 79 dominated
+   NFA States: 8 peak, 314 total, 150 merged, 79 dominated
    NFA Contexts: 2 peak, 81 total, 0 pruned, 79 merged
    NFA: 0 matched, 1 mismatched (len 80/80/80.0)
    ->  Sort (actual rows=80.00 loops=1)
@@ -1164,7 +1164,7 @@ WINDOW w AS (
    Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
    Pattern: (a b?){3,} c
    Storage: Memory  Maximum Storage: NkB
-   NFA States: 4 peak, 141 total, 10 merged, 30 dominated
+   NFA States: 4 peak, 131 total, 10 merged, 30 dominated
    NFA Contexts: 2 peak, 51 total, 0 pruned, 30 merged
    NFA: 10 matched (len 5/5/5.0), 0 mismatched
    NFA: 10 skipped (len 1/1/1.0)
@@ -1205,7 +1205,7 @@ WINDOW w AS (
    Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
    Pattern: (a? b?){3,} c
    Storage: Memory  Maximum Storage: NkB
-   NFA States: 14 peak, 1131 total, 250 merged
+   NFA States: 14 peak, 951 total, 240 merged
    NFA Contexts: 4 peak, 51 total, 0 pruned, 10 merged
    NFA: 10 matched (len 5/5/5.0), 0 mismatched
    NFA: 30 skipped (len 1/3/2.0)
@@ -3289,8 +3289,8 @@ WINDOW w AS (
        <Storage>Memory</Storage>                                               +
        <Maximum-Storage>0</Maximum-Storage>                                    +
        <NFA-States-Peak>6</NFA-States-Peak>                                    +
-       <NFA-States-Total>199</NFA-States-Total>                                +
-       <NFA-States-Merged>0</NFA-States-Merged>                                +
+       <NFA-States-Total>185</NFA-States-Total>                                +
+       <NFA-States-Merged>7</NFA-States-Merged>                                +
        <NFA-Contexts-Peak>3</NFA-Contexts-Peak>                                +
        <NFA-Contexts-Total>41</NFA-Contexts-Total>                             +
        <NFA-Contexts-Skipped>12</NFA-Contexts-Skipped>                         +

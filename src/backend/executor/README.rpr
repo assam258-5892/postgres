@@ -1015,7 +1015,7 @@ The flag is set on all elements that carry the quantifier:
   Simple VAR (A+?):     RPR_ELEM_RELUCTANT on the VAR element
   Group ((...)+?):      RPR_ELEM_RELUCTANT on BEGIN and END elements
 
-At runtime (nfa_step), the flag controls Depth-First Search
+At runtime (nfa_expand), the flag controls Depth-First Search
 (DFS) exploration order:
 
   VAR with quantifier:  (a VAR has no jump; looping stays on the element)
@@ -1051,9 +1051,9 @@ child, as in (A?)*, is multiplied away by (g) into A*, and an unquantified
 group is unwrapped by (h), so neither leaves an END to carry the flag.
 
 It marks the END for the cycle detection of IX-6, which only ever tests a
-nullable END, and it lets nfa_advance_end offer a fast-forward exit beside
-the loop-back below min, treating the remaining required iterations as
-empty matches.
+nullable END, and it lets the expansion at the END offer a fast-forward exit
+beside the loop-back below min, treating the remaining required iterations
+as empty matches.
 
 RPR_ELEM_EMPTY_PREFERRED -- the body's preferred derivation is the empty
 one, which is what orders those two paths.  A bare variable consumes a
@@ -1075,7 +1075,9 @@ A single NFA state represents "how far the pattern has progressed."
   -----------------------------------------------------------
   elemIdx       Index of the current pattern element
   stateNo       The element and its counts, numbered
-  next          Next state in the linked list
+
+A state is a value: it is copied rather than pointed to, and a context
+keeps its states in an array.
 
 A state sits on one element and carries the counts of that element and of
 the groups enclosing it.  RPRStateBases() numbers every such combination at
@@ -1142,14 +1144,14 @@ start row."
 
   Field                 Description
   ---------------------------------------------------------------------
-  states                Linked list of active NFA states
+  states, nstates       Parked NFA states, in DFS order, and their number
+  maxstates             Allocated length of states
   matchStartRow         Row number where matching started
   matchEndRow           Last row of the match; below matchStartRow for
                         an empty match, -1 before any match
   lastProcessedRow      Last row processed
-  matchedState          State that reached FIN, or NULL; its being
-                        non-NULL is what records a match (the state
-                        itself is never read)
+  matched               Whether a match is recorded (matchEndRow cannot
+                        tell: an empty match ends below matchStartRow)
   matchUpdated          Whether the step now running already recorded
                         a match (at most one per step)
   lostToOlder           Whether a state was dropped as one an older
@@ -1168,7 +1170,7 @@ two states coexist within the context:
   State 2: elemIdx=5 (waiting for C, via branch B)
 
 In this case, since the stateNo of the two states are equal,
-nfa_append_state_unique() retains only State 1 (branch A), which was
+nfa_park() retains only State 1 (branch A), which was
 added first.
 Because DFS processes the first branch of ALT first, the state via A
 is registered first, and the state via B is discarded as a duplicate.
@@ -1178,7 +1180,6 @@ VI-3. RPR Fields of WindowAggState
 
   nfaContext / nfaContextTail   Doubly-linked list of active contexts
   nfaContextFree                Reuse pool for contexts
-  nfaStateFree                  Reuse pool for states
   nfaVarMatched                 Lazy per-row tri-state cache, varMatched[varId]
   nfaVisitedEnds                Nullable ENDs this DFS reached (cycle check)
   nfaVisitedMinWord             Lowest bitmapword index touched since reset
@@ -1194,7 +1195,9 @@ VI-3. RPR Fields of WindowAggState
                                 on
   nfaNumDefine                  DEFINE predicates; a VAR past them is
                                 true on every row
-  nfaAppendTail                 Last state of the list nfa_step() builds
+  nfaBuild / nfaBuildCount      States nfa_step() is keeping, which
+                                become the context's states array
+  nfaStack                      Pending steps of the expansion (IX-1)
   defineMatchStartDependent     DEFINE vars needing per-context evaluation
                                 (match_start_dependent)
   nfaLastProcessedRow           Last row processed by NFA (-1 = none)
@@ -1214,10 +1217,11 @@ VI-3. RPR Fields of WindowAggState
 
 Memory management:
 
-  States and contexts are managed through their own free lists.
-  Instead of palloc, they are obtained from the reuse pool, and
-  returned to the pool upon deallocation.
-  This reduces the overhead of frequent allocation/deallocation.
+  Contexts are managed through their own free list: instead of palloc,
+  they are obtained from the reuse pool and returned to it upon
+  deallocation.  States are values held in arrays: each context's states
+  array, and the nfaBuild and nfaStack arrays the step reuses, which grow
+  by doubling and are never shrunk.
 
 Chapter VII  NFA Execution: One Step per Row
 ============================================================================
@@ -1252,7 +1256,7 @@ Pseudocode of the row processing loop:
           return
       targetCtx = ExecRPRStartContext(pos)
 
-  for currentPos = startPos; targetCtx->states != NULL; currentPos++:
+  for currentPos = startPos; targetCtx->nstates > 0; currentPos++:
       if not rpr_prepare_row(currentPos):   -- row does not exist
           ExecRPRFinalizeAllContexts()      -- finalize all contexts
           ExecRPRCleanupDeadContexts()      -- clean up after finalization
@@ -1270,19 +1274,19 @@ Partition end: when rpr_prepare_row() reports no row at the scan position,
 ExecRPRFinalizeAllContexts() stops every context that is still running.  It
 steps each one with a NULL varMatched (nfa_step()), which drains the epsilon
 transitions and fails every VAR they reach.  The point is uniformity: every
-context comes out with states == NULL, so the cleanup that follows
-classifies them all by one rule.  Genuine FIN reaches have all been
-recorded in flight, so only three shapes survive to this call: pure pursuit
-(matchedState == NULL), which the forced mismatch turns into a failure; an
-empty-match candidate whose VAR states are still chasing a longer match
-(matchedState != NULL, matchEndRow < matchStartRow); and a recorded match
-whose states are still looping for a longer one.
+context comes out with nstates == 0, so the cleanup that follows classifies
+them all by one rule.  Genuine FIN reaches have all been recorded in flight,
+so only three shapes survive to this call: pure pursuit (matched is false),
+which the forced mismatch turns into a failure; an empty-match candidate
+whose VAR states are still chasing a longer match (matched is true,
+matchEndRow < matchStartRow); and a recorded match whose states are still
+looping for a longer one.
 
 ExecRPRCleanupDeadContexts() then frees every context left with no
 states, with two exceptions.  The context the caller passes as
 excludeCtx is never freed: the caller still owns it and reads its result
 from it.  A context holding a recorded match is left to the SKIP logic,
-and the test for that is matchedState, not matchEndRow -- an empty match
+and the test for that is matched, not matchEndRow -- an empty match
 ends one row before matchStartRow (VII-2), so a row-length test would
 take it for a failure and count it as pruned or mismatched.
 
@@ -1318,8 +1322,8 @@ element 0 is matched.  For example, the first step for PATTERN
 
 Reaching FIN during the first step is recorded like any other match.
 Since currentPos is pos - 1, the record has matchEndRow < matchStartRow:
-an empty match (RF_EMPTY_MATCH) if matchedState is set, otherwise
-unmatched (RF_UNMATCHED).
+an empty match (RF_EMPTY_MATCH) if matched is set, otherwise unmatched
+(RF_UNMATCHED).
 
 The quantifier flavors reach it differently.  Reluctant min=0 (A*?, A??):
 the skip path reaches FIN first and early termination prunes the enter
@@ -1332,8 +1336,7 @@ VII-3. Row Preparation: rpr_prepare_row()
 
 Prepares the DEFINE evaluation context for the current row.  DEFINE
 predicates are NOT evaluated here; each variable is evaluated lazily the
-first time the NFA consumes it (nfa_append_state_unique() /
-nfa_eval_var_match), so a
+first time the NFA consumes it (nfa_park() / nfa_eval_var_match), so a
 variable that no active state tests at this row is never evaluated.
 
   fetch current row into temp_slot_1  -- return false if out of partition
@@ -1617,9 +1620,9 @@ finish of VIII-2.
 Chapter VIII  Matching a Row
 ============================================================================
 
-VIII-1. nfa_append_state_unique()
+VIII-1. nfa_park()
 
-The expansion hands every VAR it reaches to nfa_append_state_unique(),
+The expansion hands every VAR it reaches to nfa_park() (RPR_STEP_PARK),
 which:
 
   (1) Compares the state against the current row using
@@ -1628,7 +1631,7 @@ which:
       which, the count being the least significant digit of stateNo,
       adds to stateNo
   (3) Drops the state if an equal one is already kept (IX-5), and
-      otherwise appends it to ctx->states
+      otherwise keeps it in nfaBuild
 
 Equal states are compared after consuming, when both have read the same
 rows.
@@ -1686,6 +1689,25 @@ An epsilon transition is a transition that moves without consuming a row:
 Expansion stops upon reaching a VAR element, which is matched against
 the current row there (VIII-1).
 
+nfa_expand() runs the expansion of one source state as a DFS on an explicit
+stack, winstate->nfaStack, so a deep pattern cannot exhaust the C stack.
+Each step (RPRNFAStep) carries a state and a kind:
+
+  RPR_STEP_EXPAND  take the epsilon transitions out of the state's element
+  RPR_STEP_ROUTE   the state arrived on its element: park it if a VAR,
+                   expand it otherwise
+  RPR_STEP_PARK    match the VAR and keep the state if it consumes the
+                   row (nfa_park())
+  RPR_STEP_ENTER   enter the group whose BEGIN is arg
+  RPR_STEP_ALT     expand the ALT branch starting at arg2, leaving the
+                   next branch (its SEP is arg) pending
+
+A step either hands its first successor straight on or ends; the other
+successors wait on the stack, pushed in reverse of their preference, so
+the stack pops them in preference order.  The kept states collect in
+winstate->nfaBuild, which becomes the context's states array when the
+step is done.
+
 IX-2. Processing Order: DFS and Preferment
 
 nfa_step() processes states in lexicographic order,
@@ -1700,43 +1722,34 @@ Example: PATTERN (A | B) C
   The first branch A of the ALT takes precedence over the second branch B.
   When both A and B can match, the match via A is selected.
 
-nfa_append_state_unique() prevents duplicate addition of the same state,
-so the state added first (= from the preferred branch) is retained.
+nfa_park() prevents duplicate addition of the same state, so the state
+added first (= from the preferred branch) is retained.
 
-IX-3. Routing Function: nfa_route_to_elem()
+IX-3. Arriving on an Element: RPR_STEP_ROUTE
 
-Most inter-element transitions in the expansion go through
-nfa_route_to_elem(), but three callers reach nfa_advance_state()
-directly: nfa_step() (each state it takes, except a new context's
-initial state, which it routes), nfa_advance_alt() (its per-branch
-clone), and nfa_route_to_elem()'s own skip path.  The result
-matches either way -- for a bypassed VAR, nfa_advance_var()'s count-zero
-handling produces what park-and-skip would -- so "a VAR not yet matched"
-is handled in two places.
+A state that has moved onto an element arrives there as a ROUTE step,
+which branches on the type of the element:
 
-nfa_route_to_elem() branches on the type of the next element:
-
-  If the next element is VAR:
-    (1) Match it against the current row and keep it if it consumes
-        the row (nfa_append_state_unique, VIII-1)
-    (2) If the VAR has min=0, also add a skip path (recurse via next).
-        A reluctant VAR (A??, A*?) reverses the order: the skip path
-        goes first, and the waiting state is dropped if it reaches FIN
+  If the element is a VAR:
+    (1) Park the state (RPR_STEP_PARK)
+    (2) If the VAR has min=0, also add a skip path that leaves it at once
+        (nfa_state_exit_to()).  A reluctant VAR (A??, A*?) reverses the
+        order: the skip path goes first, and the waiting state is dropped
+        if it reaches FIN
     -> Expansion stops here (VAR is the element that consumes the
        current row)
 
-  If the next element is non-VAR (ALT, BEGIN, END, FIN):
-    -> Recursively call nfa_advance_state() to continue expansion
+  If the element is non-VAR (ALT, BEGIN, END, FIN):
+    -> Continue the expansion from it (RPR_STEP_EXPAND)
 
-With this structure, the expansion recursively follows epsilon
-transitions until reaching a VAR, consistently stopping only at VAR
-elements.  A state that was kept on the previous row starts the next step
-on its VAR in nfa_advance_state(), which decides whether it loops or
-exits (IX-4(d)).
+With this structure, the expansion follows epsilon transitions until it
+reaches a VAR, consistently stopping only at VAR elements.  A state that
+was kept on the previous row starts the next step as an EXPAND step on
+its VAR, which decides whether it loops or exits (IX-4(d)).
 
 IX-4. Per-Element Expansion Behavior
 
-(a) ALT (nfa_advance_alt)
+(a) ALT (RPR_STEP_ALT)
 
   Upon encountering an ALT element, branches are expanded in preference order
   via the SEP branch-separator chain, stopping at the first branch that
@@ -1748,9 +1761,10 @@ IX-4. Per-Element Expansion Behavior
   ALT.next -> branch 1 content;  ALT.jump -> SEP1 -> SEP2 -> ...  (jump chain)
   SEP_i.next -> branch (i+1) content
 
-  nfa_advance_state() is recursively called at each branch's content.
+  Each branch's content is expanded in turn, the next branch waiting on the
+  stack as an ALT step.
 
-(b) BEGIN (nfa_advance_begin)
+(b) BEGIN (RPR_STEP_ENTER)
 
   Handles group entry.
   jump names the group's own END.  The skip path goes to END.next without
@@ -1771,7 +1785,7 @@ IX-4. Per-Element Expansion Behavior
     If the skip path reaches FIN, the group entry path is not generated
     (shortest match preferred).
 
-(c) END (nfa_advance_end)
+(c) END
 
   Handles group termination. This is the core of the repetition logic.
 
@@ -1803,7 +1817,7 @@ IX-4. Per-Element Expansion Behavior
   On exit: clear the count at this depth, and if the next element is an
   outer END, increment the count at the outer depth.
 
-(d) VAR (nfa_advance_var)
+(d) VAR
 
   Handles repeat/exit for a VAR element with a quantifier.
 
@@ -1833,8 +1847,8 @@ IX-4. Per-Element Expansion Behavior
 
 (e) FIN
 
-  Match success. The current state is moved to matchedState for recording,
-  and matchEndRow is set to the last row the step's sources consumed,
+  Match success.  nfa_add_matched_state() records the match (matched)
+  and sets matchEndRow to the last row the step's sources consumed,
   the row before the one being matched.
 
   Upon reaching FIN, all remaining unprocessed states are removed
@@ -1848,12 +1862,12 @@ IX-4. Per-Element Expansion Behavior
   and loop, an optional reluctant VAR's skip and entry -- the second is
   explored only if the first did not record a match, in greedy as well
   as reluctant order.  matchUpdated stays set for the rest of the
-  step, so every enclosing frame stops as well.  Otherwise a later
+  step, so the expansion drops every step still pending.  Otherwise a later
   continuation could reach FIN again in the same DFS (FIN is not marked
   visited) or park a state that completes on a later row, and replace
   the preferred match.  nfa_add_matched_state() asserts that one step
-  records at most one match, and nfa_append_state_unique() that nothing
-  is parked after it.
+  records at most one match, and nfa_park() that nothing is parked after
+  it.
 
   In SKIP PAST LAST ROW mode the later contexts that started within the
   match range become unreachable, but reaching FIN does not free them:
@@ -1861,7 +1875,7 @@ IX-4. Per-Element Expansion Behavior
   nfa_step() has finished with the context and calls
   nfa_prune_skipped_contexts() there.
 
-IX-5. State Deduplication: nfa_append_state_unique()
+IX-5. State Deduplication: nfa_park()
 
 When adding a new state to a context, it is compared against existing
 states; if an identical state already exists, it is not added.
@@ -1889,6 +1903,16 @@ filled, and clearing it moves those leaves to a free list for reuse, so
 clearing costs what the step touched.  nfa_sets_begin() clears the
 context way before each context steps.
 
+Control states are expanded once per context step.  When an END, BEGIN or
+ALT is reached again with a state number the same context already expanded
+in this step, the later arrival is dropped: the first arrival came first
+in DFS order and has already parked whatever the later one would.  The
+context way records it.  It holds only while no nullable END is marked in
+the DFS (IX-6): a mark changes what the cycle guard lets through, so an
+arrival with marks set is neither skipped nor recorded.  The step way is not
+consulted here, as a context started on this row may reach FIN with an empty
+match of its own from a state an older context expanded.
+
 Merging across contexts.  When the pattern is mergeable
 (rpPattern->isMergeable: SKIP PAST LAST ROW, a frame running to the
 partition end, and no DEFINE that reads the match start), equal states have
@@ -1915,8 +1939,8 @@ that can loop on an empty body encloses the VAR inside it or sits inside it
 (nfa_dom_init()).  Two such states share the number the state would have
 with the count at zero; nfaDomBest, an RPRStateSet whose leaves hold an
 int64 per key, maps that start to the highest number an older context
-parked on this row (nfa_dom_register()), and nfa_append_state_unique()
-drops a state whose number is below it (nfa_dom_dominated()).  Within one context the lower
+parked on this row (nfa_dom_register()), and nfa_park() drops a state whose
+number is below it (nfa_dom_dominated()).  Within one context the lower
 count may rank first, so it is kept.  A dominated state sets lostToOlder
 like a merged one and is counted under NFA States Dominated.
 
@@ -1944,8 +1968,8 @@ To prevent this:
   (2) At runtime: initialize the nfaVisitedEnds bitmap immediately before
       DFS expansion of each state within a step (once per state).  During
       DFS, an END carrying RPR_ELEM_EMPTY_LOOP is marked in two places,
-      and nothing else is: nfa_advance_state marks it on arrival, and
-      nfa_advance_begin marks it when the group is entered through its
+      and nothing else is: an EXPAND step marks it on arrival, and an
+      ENTER step marks it when the group is entered through its
       BEGIN (BEGIN.jump names the END).  Reaching a marked END means the
       body derived an empty match for this iteration -- a DFS takes only
       epsilon transitions, so no row was consumed since the last visit, or
@@ -1961,7 +1985,7 @@ To prevent this:
 
   Nothing else is marked, because nothing else can cycle.  A revisit is
   a cycle only when it carries no progress, and a state is really
-  stateNo -- the identity nfa_append_state_unique() compares.
+  stateNo -- the identity nfa_park() compares.
   A VAR consumes a row, and so does every derivation of a body that
   cannot match empty; a loop-back into either is progress, not a cycle.
   Marking them would discard legitimate re-entry and lose the match
@@ -1980,7 +2004,7 @@ To prevent this:
   min in bounded steps and then exits through the guard.
 
   The count advances one empty iteration at a time, and each step is a
-  recursion, so the cost follows the lower bound -- which the grammar
+  step of the expansion, so the cost follows the lower bound -- which the grammar
   caps only at RPR_QUANTITY_INF.  The steps cannot be collapsed by
   setting the count to the bound directly: the intermediate counts are
   the enumeration order, and each one parks the body's consuming
@@ -1989,11 +2013,12 @@ To prevent this:
   count 3 specifically.
 
   That bound is on the count, not on the expansion.  Within one
-  expansion only a nullable END is marked, so ALT and BEGIN may be
+  expansion only a nullable END is marked, and once a mark is set the
+  expand-once rule of IX-5 no longer applies, so ALT and BEGIN may be
   re-entered any number of times; where several alternations in a row
   have nullable branches, the expansion enumerates paths instead of
   states and costs 2^k for k such alternations.  See the XXX at the
-  marking site in nfa_advance_state().
+  marking site in nfa_expand().
 
   Marks are never cleared during a DFS.  Clearing the body's marks on a
   below-min loop-back would disarm the guard for any nested reluctant
@@ -2105,9 +2130,9 @@ X-4. Bounded Frame Handling
   When the frame is bounded (e.g., ROWS BETWEEN CURRENT ROW AND 5
   FOLLOWING), ExecRPRProcessRow derives the upper bound itself from
   winstate->frameOptions and winstate->endOffsetValue, using a
-  frameOffset of -1 to mean the frame runs to the partition end.  A
-  context whose frame boundary has been reached
-  (currentPos == matchStartRow + frameOffset + 1) is stepped with a NULL
+  frameOffset of -1 to mean the frame runs to the partition end.  In the
+  match phase, a context whose frame boundary has been reached
+  (currentPos == matchStartRow + frameOffset + 1) is matched with a NULL
   varMatched instead, which forces a mismatch and finalizes it.  This
   prevents matches from extending beyond the window frame.  The sum is
   clamped to PG_INT64_MAX on overflow.
@@ -2195,7 +2220,7 @@ end, and PREV does not read the match start.
   C1.states = [{elemIdx=0, counts=[0]}]
 
   C0.states is empty, so the loop terminates.
-  matchedState is NULL -> unmatched.
+  matched is false -> unmatched.
 
 --- Row 1 (price=110) ---
 
@@ -2258,8 +2283,7 @@ end, and PREV does not read the match start.
     Fast finish: B carries RPR_ELEM_EXIT_MAY_FIN, so a copy of
     {elemIdx=1, counts=[1]} is walked:
       B (min=1, max=1): count(1) >= max(1) -> unconditional exit
-      next = 2 (FIN) -> FIN reached -> matchEndRow = 3, matchedState
-      recorded.
+      next = 2 (FIN) -> FIN reached -> matchEndRow = 3, match recorded.
     The kept state ranks lower, so it is dropped.
     C1.states = [] (empty after reaching FIN)
 
@@ -2267,7 +2291,7 @@ end, and PREV does not read the match start.
 
   Context C4 created (matchStartRow=4).
 
-  C1.states is empty and matchedState is set -> match succeeds,
+  C1.states is empty and matched is set -> match succeeds,
   spanning matchStartRow=1 through matchEndRow=3.
 
   rpr_match_start = 1, rpr_match_length = 3
@@ -2469,9 +2493,8 @@ XII-9. NFA Counters Under EXPLAIN ANALYZE
 With ANALYZE, once the tuplestore exists, show_windowagg_info() (explain.c)
 adds the matcher's counters from the WindowAggState via show_rpr_nfa_stats().
 States: peak live, total created, and merged, the new states
-nfa_append_state_unique() discards as duplicates (IX-5), plus dominated,
-those it discards because an older context holds one with a higher count
-(IX-5).  Contexts: peak live
+nfa_park() discards as duplicates (IX-5), plus dominated, those it discards
+because an older context holds one with a higher count (IX-5).  Contexts: peak live
 and total created, plus the outcome counters, which the code that frees a
 context updates; ExecRPRFreeContext() itself records no outcome.
 update_reduced_frame() counts the context whose result it registers as
@@ -2528,13 +2551,13 @@ XIII-3. Per-Context Management
 
 XIII-4. Memory Pool Management
 
-  NFA states are managed through a custom free list, and both RPRNFAState
-  and RPRNFAContext are allocated in a partition-lifespan memory context
+  NFA contexts are managed through a custom free list, and contexts and
+  their state arrays are allocated in a partition-lifespan memory context
   that is freed in release_partition.
 
-  NFA states are created and destroyed in large numbers per row, so the
-  free list avoids palloc/pfree overhead.  Every state has the same fixed
-  size: an element index and a state number.
+  NFA states are created and destroyed in large numbers per row, so they
+  are values in reused arrays rather than allocations: an element index
+  and a state number each.
 
 XIII-5. Execution Optimization Summary
 
@@ -2568,7 +2591,7 @@ XIII-5. Execution Optimization Summary
   (3) State Deduplication (IX-5)
 
     During a step, DFS may generate states with the same stateNo through
-    multiple paths.  nfa_append_state_unique() blocks duplicate addition
+    multiple paths.  nfa_park() blocks duplicate addition
     during the step, with one bit test in the state sets of IX-5.
 
     Significance: Prevents exponential growth of the state count in
@@ -2704,15 +2727,16 @@ Appendix A. Data Structure Relationship Diagram
     |--- nfaDomBest: RPRStateSet (dominance map; see IX-5)
     |--- nfaContext <-> nfaContextTail (doubly-linked list)
     |   +--- RPRNFAContext
-    |       |--- states: RPRNFAState* (linked list)
+    |       |--- states: RPRNFAState[] (nstates parked, in DFS order)
     |       |   |--- elemIdx
     |       |   +--- stateNo
     |       |--- matchStartRow, matchEndRow
     |       |--- lastProcessedRow
-    |       |--- matchedState (the FIN-arriving state, moved here)
+    |       |--- matched (a match is recorded)
     |       +--- lostToOlder (a state went to an older context)
     |--- nfaContextFree (recycling pool)
-    +--- nfaStateFree (recycling pool)
+    |--- nfaBuild: RPRNFAState[] (states the step is keeping)
+    +--- nfaStack: RPRNFAStep[] (pending steps of the expansion)
 
 Appendix B. NFA Element Array Examples
 ============================================================================

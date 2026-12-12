@@ -1075,9 +1075,8 @@ WINDOW w AS (
 
 -- Reluctant nullable group with a required follower: ((A??){2,}? B).
 -- min=2 forces the reluctant fast-forward to loop back (it cannot exit to
--- FIN until B matches), exercising the loop-back route_to_elem second call
--- site in nfa_advance_end.  B fails at the group's exit row, so only the
--- first match survives.
+-- FIN until B matches), exercising the loop-back route at the group's END.
+-- B fails at the group's exit row, so only the first match survives.
 WITH test_reluctant_nullable_follower AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
@@ -2447,8 +2446,8 @@ WINDOW w AS (
 );
 
 -- Preference beats length even when the preferred branch matches empty: the
--- A* branch reaches FIN with no rows consumed and nfa_advance_alt stops there,
--- so B is never expanded on a row where it would have matched.
+-- A* branch reaches FIN with no rows consumed and the ALT expansion stops
+-- there, so B is never expanded on a row where it would have matched.
 WITH test_alt_empty_pref AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A', 'B']),
@@ -3480,9 +3479,9 @@ WINDOW w AS (
         C AS 'C' = ANY(flags)
 );
 
--- Recursion depth of the same below-min path: the fall-through advances the
--- count by one empty iteration at a time, so the depth follows the bound.
--- Reduced stack so the limit is reached quickly.
+-- Depth of the same below-min path: the fall-through advances the count by
+-- one empty iteration at a time, so the depth follows the bound.  The DFS
+-- runs on an explicit stack, so a reduced stack limit is not reached.
 SET max_stack_depth = '100kB';
 WITH test_below_min_depth AS (
     SELECT * FROM (VALUES

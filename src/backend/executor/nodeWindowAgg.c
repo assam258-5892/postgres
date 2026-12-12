@@ -1615,7 +1615,6 @@ release_partition(WindowAggState *winstate)
 	winstate->nfaContext = NULL;
 	winstate->nfaContextTail = NULL;
 	winstate->nfaContextFree = NULL;
-	winstate->nfaStateFree = NULL;
 	winstate->nfaLastProcessedRow = -1;
 	winstate->nfaStatesActive = 0;
 	winstate->nfaContextsActive = 0;
@@ -3121,7 +3120,6 @@ ExecInitWindowAgg(WindowAgg *node, EState *estate, int eflags)
 		winstate->nfaContext = NULL;
 		winstate->nfaContextTail = NULL;
 		winstate->nfaContextFree = NULL;
-		winstate->nfaStateFree = NULL;
 		ExecRPRInitStates(winstate);
 
 		/*
@@ -4672,7 +4670,7 @@ advance_reduced_frame_nfa(WindowObject winobj, RPRNFAContext *targetCtx)
 	 * EEOP_RPR_NAV_SET opcodes read currentpos.  It is restored after the
 	 * loop.
 	 */
-	for (currentPos = startPos; targetCtx->states != NULL; currentPos++)
+	for (currentPos = startPos; targetCtx->nstates > 0; currentPos++)
 	{
 		/*
 		 * Evaluate variables for this row - done only once, shared by all
@@ -4796,10 +4794,10 @@ update_reduced_frame(WindowObject winobj, int64 pos)
 	 * before the call for its own start row arrives.  The result it recorded
 	 * is registered below.
 	 */
-	if (targetCtx->states != NULL)
+	if (targetCtx->nstates > 0)
 		advance_reduced_frame_nfa(winobj, targetCtx);
 
-	if (targetCtx->matchedState == NULL)
+	if (!targetCtx->matched)
 	{
 		/* No match */
 		winstate->rpr_match_length = -1;
