@@ -1178,10 +1178,14 @@ VI-3. RPR Fields of WindowAggState
   nfaVisitedMinWord             Lowest bitmapword index touched since reset
   nfaVisitedMaxWord             Highest bitmapword index touched since reset
   nfaNumbering                  Each element's base, radix and the
-                                reciprocal dividing by it (VI-1)
+                                reciprocal dividing by it (VI-1), and the
+                                compared count of IX-5 dominance
   nfaSeen                       State sets (RPRStateSet) of IX-5: the
                                 context way and the step way
-  nfaStepRow                    Row the step way was built on
+  nfaDomBest / nfaHasDom        Dominance map of IX-5; whether any VAR
+                                has a compared count
+  nfaStepRow                    Row the step way and nfaDomBest were built
+                                on
   nfaAppendTail                 Last state of the list nfa_advance() builds
   defineMatchStartDependent     DEFINE vars needing per-context evaluation
                                 (match_start_dependent)
@@ -1847,6 +1851,22 @@ to an older one, is freed and counted as merged (Contexts Merged in
 EXPLAIN).  A context with a recorded match keeps it; the SKIP logic decides
 it (X-2).
 
+Dominance.  Under the same conditions a state is also dropped when an older
+context parked one on this row that differs from it only in the count of an
+unbounded quantifier with min >= 2, and has the higher count.  Every count
+can loop and counts at or above min are clamped to min, so the higher count
+can take any path the lower one can, and the older context's match skips
+the newer one.  The compared count is the VAR's own when it is such a
+quantifier, else that of the innermost enclosing such group, unless a group
+that can loop on an empty body encloses the VAR inside it or sits inside it
+(nfa_dom_init()).  Two such states share the number the state would have
+with the count at zero; nfaDomBest, an RPRStateSet whose leaves hold an
+int64 per key, maps that start to the highest number an older context
+parked on this row (nfa_dom_register()), and nfa_append_state_unique()
+drops a state whose number is below it (nfa_dom_dominated()).  Within one context the lower
+count may rank first, so it is kept.  A dominated state sets lostToOlder
+like a merged one and is counted under NFA States Dominated.
+
 IX-6. Cycle Detection: nfaVisitedEnds
 
 When a group body can produce an empty match,
@@ -2405,7 +2425,9 @@ XII-9. NFA Counters Under EXPLAIN ANALYZE
 With ANALYZE, once the tuplestore exists, show_windowagg_info() (explain.c)
 adds the matcher's counters from the WindowAggState via show_rpr_nfa_stats().
 States: peak live, total created, and merged, the new states
-nfa_append_state_unique() discards as duplicates (IX-5).  Contexts: peak live
+nfa_append_state_unique() discards as duplicates (IX-5), plus dominated,
+those it discards because an older context holds one with a higher count
+(IX-5).  Contexts: peak live
 and total created, plus the outcome counters, which the code that frees a
 context updates; ExecRPRFreeContext() itself records no outcome.
 update_reduced_frame() counts the context whose result it registers as
@@ -2423,7 +2445,8 @@ and skipped carry min/max/avg lengths, shown only when the count is
 nonzero.  The text format folds these into the NFA States, NFA Contexts and
 NFA lines and prints the skipped line only when that count is nonzero;
 the other formats emit every count as its own property.  Merged contexts
-appear in every format only when their count is nonzero.
+and dominated states appear in every format only when their count is
+nonzero.
 
 Chapter XIII  Summary of Key Design Decisions
 ============================================================================
@@ -2575,6 +2598,16 @@ XIII-5. Execution Optimization Summary
     costing anything, so a long run of overlapping start rows keeps few
     live contexts.
 
+  (9) Dominance (IX-5)
+
+    When the window is mergeable, a state is also dropped when an older
+    context parked one on the same row with a higher count of an
+    unbounded quantifier with min >= 2 and nothing else different.
+
+    Significance: Contexts started inside a run of such a quantifier are
+    freed as merged instead of lasting until the older context's match
+    skips them.
+
 Appendix A. Data Structure Relationship Diagram
 ============================================================================
 
@@ -2625,6 +2658,7 @@ Appendix A. Data Structure Relationship Diagram
     |--- nfaLastProcessedRow: int64 (-1 = none)
     |--- nfaNumbering: RPRElemNumbering[] (base and radix of each element)
     |--- nfaSeen: RPRStateSet (context way and step way; see IX-5)
+    |--- nfaDomBest: RPRStateSet (dominance map; see IX-5)
     |--- nfaContext <-> nfaContextTail (doubly-linked list)
     |   +--- RPRNFAContext
     |       |--- states: RPRNFAState* (linked list)

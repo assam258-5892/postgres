@@ -2517,6 +2517,7 @@ RI_QueryHashEntry
 RI_QueryKey
 RPCommonSyntax
 RPRDepth
+RPRDivisor
 RPRElemFlags
 RPRElemIdx
 RPRElemNumbering

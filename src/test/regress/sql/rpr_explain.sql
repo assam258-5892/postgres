@@ -698,6 +698,52 @@ WINDOW w AS (
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0
 );');
 
+-- A group with min >= 2 whose body cannot match empty: a newer context's
+-- group count trails the older one's, so its states are dominated
+CREATE VIEW rpr_ev_ctx_dominated_group AS
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A B?){3,} C)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_dominated_group'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A B?){3,} C)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 0
+);');
+
+-- The same group with a body that can match empty: its count is not
+-- compared, so nothing is dominated
+CREATE VIEW rpr_ev_ctx_dominated_nullable AS
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){3,} C)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_dominated_nullable'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){3,} C)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 0
+);');
+
 -- Bare unbounded quantifier: A+
 -- min=1 commits no match until the run ends, so the newer contexts are
 -- still in progress when it does

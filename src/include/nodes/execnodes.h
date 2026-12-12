@@ -2588,30 +2588,41 @@ typedef struct RPRNFAState
 } RPRNFAState;
 
 /*
+ * RPRDivisor - a divisor with the multiplier and shift that divide by it:
+ * n / d == (n * magic) >> (64 + shift) for 0 <= n < 2^63 when d > 1
+ */
+typedef struct RPRDivisor
+{
+	int64		d;				/* the divisor */
+	uint64		magic;			/* multiplier dividing by d */
+	int			shift;			/* extra right shift after the multiply */
+} RPRDivisor;
+
+/*
  * RPRElemNumbering - where an element's states sit in the numbering
  *
  * Its block's first number and the radix of its own count (see
- * RPRStateBases()), with a multiplier and shift that divide by the radix:
- * n / radix == (n * magic) >> (64 + shift) for 0 <= n < 2^63 when radix > 1.
+ * RPRStateBases()).  A VAR inside an unbounded quantifier that dominance
+ * compares (see execRPR.c) also has the weight and radix of that
+ * quantifier's count digit; domRadix.d is zero for any other element.
  */
 typedef struct RPRElemNumbering
 {
 	int64		base;			/* first state number of the element */
-	int64		radix;			/* RPRElemRadix() */
-	uint64		magic;			/* multiplier dividing by radix */
-	int			shift;			/* extra right shift after the multiply */
+	RPRDivisor	radix;			/* RPRElemRadix() */
+	RPRDivisor	domWeight;		/* place value of the compared count */
+	RPRDivisor	domRadix;		/* radix of the compared count, or 0 */
 } RPRElemNumbering;
 
 /*
  * RPRStateSet - sets of NFA state numbers sharing one structure
  *
- * Bitmap leaves of one cache line each under arrays of up to
- * RPR_SET_FANOUT entries, as many levels of arrays as the numbering needs
- * (none when one leaf covers it); see execRPR.c.  An entry of a lowest array
- * holds one leaf per set, a way, so one walk reaches a number in every way.
- * Arrays below the top and leaves are allocated when first reached.
- * Clearing a way moves the leaves it filled, listed in its touched, to a
- * free list for reuse.
+ * Leaves of one cache line each under arrays of up to RPR_SET_FANOUT
+ * entries, as many levels of arrays as the numbering needs (none when one
+ * leaf covers it); see execRPR.c.  An entry of a lowest array holds one leaf
+ * per set, a way, so one walk reaches a key in every way.  Arrays below the
+ * top and leaves are allocated when first reached.  Clearing a way moves the
+ * leaves it filled, listed in its touched, to a free list for reuse.
  */
 #define RPR_SET_MAX_WAYS	2
 
@@ -2621,6 +2632,7 @@ typedef struct RPRStateSet
 	void	   *root;			/* top array, or the leaf of each way */
 	int			levels;			/* levels of arrays above the leaves */
 	int			topEntries;		/* entries in the top array */
+	int			leafShift;		/* log2 of the keys per leaf */
 	int			ways;			/* sets kept, at most RPR_SET_MAX_WAYS */
 	void	   *freeLeaves;		/* leaves ready for reuse */
 	void	 ***touched[RPR_SET_MAX_WAYS];	/* lowest-array entries filled
@@ -2764,8 +2776,13 @@ typedef struct WindowAggState
 	RPRStateSet nfaSeen;		/* states the advancing context has reached,
 								 * and, when the pattern is mergeable, those
 								 * parked on this row by any context */
-	int64		nfaStepRow;		/* row nfaSeen's step way was built on, or
-								 * PG_INT64_MIN if it must be started afresh */
+	RPRStateSet nfaDomBest;		/* for each compared count started at a state
+								 * number, the highest state number an older
+								 * context parked on this row, plus one */
+	bool		nfaHasDom;		/* some VAR has a compared count */
+	int64		nfaStepRow;		/* row nfaSeen's step way and nfaDomBest were
+								 * built on, or PG_INT64_MIN if they must be
+								 * started afresh */
 	RPRNFAState *nfaAppendTail; /* last state of the list nfa_advance() is
 								 * building */
 	RPRVarMatch *nfaVarMatched; /* per-row tri-state cache: varMatched[varId]
@@ -2788,6 +2805,7 @@ typedef struct WindowAggState
 	int64		nfaStatesMax;	/* peak active states */
 	int64		nfaStatesTotalCreated;	/* total states allocated */
 	int64		nfaStatesMerged;	/* states merged (deduplicated) */
+	int64		nfaStatesDominated; /* states dropped as dominated */
 	int64		nfaContextsActive;	/* current active contexts (internal) */
 	int64		nfaContextsMax; /* peak active contexts */
 	int64		nfaContextsTotalCreated;	/* total contexts allocated */
