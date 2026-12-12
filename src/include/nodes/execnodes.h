@@ -2588,6 +2588,21 @@ typedef struct RPRNFAState
 } RPRNFAState;
 
 /*
+ * RPRElemNumbering - where an element's states sit in the numbering
+ *
+ * Its block's first number and the radix of its own count (see
+ * RPRStateBases()), with a multiplier and shift that divide by the radix:
+ * n / radix == (n * magic) >> (64 + shift) for 0 <= n < 2^63 when radix > 1.
+ */
+typedef struct RPRElemNumbering
+{
+	int64		base;			/* first state number of the element */
+	int64		radix;			/* RPRElemRadix() */
+	uint64		magic;			/* multiplier dividing by radix */
+	int			shift;			/* extra right shift after the multiply */
+} RPRElemNumbering;
+
+/*
  * RPRNFAContext - context for NFA pattern matching execution
  */
 typedef struct RPRNFAContext
@@ -2716,7 +2731,8 @@ typedef struct WindowAggState
 								 * and no match since the last
 								 * ExecRPRCleanupDeadContexts() */
 	RPRNFAState *nfaStateFree;	/* recycled NFA state nodes */
-	int64	   *nfaStateBase;	/* first state number of each element */
+	RPRElemNumbering *nfaNumbering; /* each element's place in the state
+									 * numbering */
 	uint32	   *nfaStateStamp;	/* per state number, the stamp of the advance
 								 * that last held it; NULL when the pattern
 								 * has too many states for the array */

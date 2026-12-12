@@ -27,6 +27,7 @@
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "optimizer/rpr.h"
+#include "port/pg_bitutils.h"
 #include "utils/memutils.h"
 
 /*
@@ -225,6 +226,26 @@ nfa_state_clone(WindowAggState *winstate, RPRNFAState *src)
 }
 
 /*
+ * nfa_state_div
+ *
+ * n / num->radix for 0 <= n < 2^63, by multiplying with the reciprocal
+ * computed in ExecRPRInitStates().
+ */
+static inline int64
+nfa_state_div(const RPRElemNumbering *num, int64 n)
+{
+	Assert(n >= 0);
+#ifdef HAVE_INT128
+	if (num->radix == 1)
+		return n;
+	return (int64) ((uint64) (((uint128) (uint64) n * num->magic) >> 64) >>
+					num->shift);
+#else
+	return n / num->radix;
+#endif
+}
+
+/*
  * nfa_state_count
  *
  * The state's own count: the count of its VAR, or of the group whose BEGIN
@@ -234,10 +255,10 @@ nfa_state_clone(WindowAggState *winstate, RPRNFAState *src)
 static int32
 nfa_state_count(WindowAggState *winstate, RPRNFAState *state)
 {
-	RPRPatternElement *elem = &winstate->rpPattern->elements[state->elemIdx];
-	int64		n = state->stateNo - winstate->nfaStateBase[state->elemIdx];
+	const RPRElemNumbering *num = &winstate->nfaNumbering[state->elemIdx];
+	int64		n = state->stateNo - num->base;
 
-	return (int32) (n % RPRElemRadix(elem));
+	return (int32) (n - nfa_state_div(num, n) * num->radix);
 }
 
 /*
@@ -249,7 +270,7 @@ static void
 nfa_state_set_count(WindowAggState *winstate, RPRNFAState *state, int32 count)
 {
 	Assert(count >= 0 &&
-		   count < RPRElemRadix(&winstate->rpPattern->elements[state->elemIdx]));
+		   count < winstate->nfaNumbering[state->elemIdx].radix);
 	state->stateNo += count - nfa_state_count(winstate, state);
 }
 
@@ -270,25 +291,29 @@ static void
 nfa_state_move(WindowAggState *winstate, RPRNFAState *state, int16 targetIdx)
 {
 	RPRPatternElement *elements = winstate->rpPattern->elements;
-	RPRPatternElement *src = &elements[state->elemIdx];
-	RPRPatternElement *dst = &elements[targetIdx];
-	int64		n = state->stateNo - winstate->nfaStateBase[state->elemIdx];
+	int			srcDepth = elements[state->elemIdx].depth;
+	int			dstDepth = elements[targetIdx].depth;
+	const RPRElemNumbering *src = &winstate->nfaNumbering[state->elemIdx];
+	const RPRElemNumbering *dst = &winstate->nfaNumbering[targetIdx];
+	int64		n = state->stateNo - src->base;
 
-	if (dst->depth == src->depth + 1)
+	if (dstDepth == srcDepth + 1)
 	{
-		Assert(RPRElemIsBegin(src) || RPRElemIsEnd(src));
-		n *= RPRElemRadix(dst);
+		Assert(RPRElemIsBegin(&elements[state->elemIdx]) ||
+			   RPRElemIsEnd(&elements[state->elemIdx]));
+		n *= dst->radix;
 	}
-	else if (dst->depth == src->depth)
-		n = (n / RPRElemRadix(src)) * RPRElemRadix(dst);
+	else if (dstDepth == srcDepth)
+		n = nfa_state_div(src, n) * dst->radix;
 	else
 	{
-		Assert(dst->depth + 1 == src->depth && RPRElemIsEnd(dst));
-		n /= RPRElemRadix(src);
+		Assert(dstDepth + 1 == srcDepth &&
+			   RPRElemIsEnd(&elements[targetIdx]));
+		n = nfa_state_div(src, n);
 	}
 
 	state->elemIdx = targetIdx;
-	state->stateNo = winstate->nfaStateBase[targetIdx] + n;
+	state->stateNo = dst->base + n;
 }
 
 /*
@@ -1492,9 +1517,33 @@ void
 ExecRPRInitStates(WindowAggState *winstate)
 {
 	RPRPattern *pattern = winstate->rpPattern;
+	int64	   *bases;
 
-	winstate->nfaStateBase = palloc_array(int64, pattern->numElements);
-	(void) RPRStateBases(pattern, winstate->nfaStateBase);
+	bases = palloc_array(int64, pattern->numElements);
+	(void) RPRStateBases(pattern, bases);
+	winstate->nfaNumbering = palloc_array(RPRElemNumbering,
+										  pattern->numElements);
+	for (int i = 0; i < pattern->numElements; i++)
+	{
+		RPRElemNumbering *num = &winstate->nfaNumbering[i];
+
+		num->base = bases[i];
+		num->radix = RPRElemRadix(&pattern->elements[i]);
+		num->magic = 0;
+		num->shift = 0;
+#ifdef HAVE_INT128
+		if (num->radix > 1)
+		{
+			int			l = pg_ceil_log2_64((uint64) num->radix);
+
+			/* Granlund-Montgomery: exact for every dividend below 2^63 */
+			num->magic = (uint64) (((uint128) 1 << (63 + l)) /
+								   (uint64) num->radix) + 1;
+			num->shift = l - 1;
+		}
+#endif
+	}
+	pfree(bases);
 
 	winstate->nfaStateStamp = NULL;
 	if (pattern->numStates <= RPR_STATE_SET_MAX)

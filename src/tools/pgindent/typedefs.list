@@ -2519,6 +2519,7 @@ RPCommonSyntax
 RPRDepth
 RPRElemFlags
 RPRElemIdx
+RPRElemNumbering
 RPRNFAContext
 RPRNFAState
 RPRNavExpr

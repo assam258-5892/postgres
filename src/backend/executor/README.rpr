@@ -1104,7 +1104,10 @@ Example: In PATTERN ((A B)+ C), a state waiting for B in the 3rd iteration
   digit, nfa_state_set_count() replaces it, and nfa_state_move() carries the
   enclosing counts over to another element: one level in (into a group's
   body), on the same level, or one level out (onto the END closing the
-  group, whose own count becomes the group's).
+  group, whose own count becomes the group's).  ExecRPRInitStates() keeps
+  each element's base and radix in nfaNumbering (RPRElemNumbering), with a
+  multiplier and shift that divide by the radix, so these take no hardware
+  division where 128-bit integers are available (nfa_state_div()).
 
 Definition of two states being "equal":
 
@@ -1176,7 +1179,8 @@ VI-3. RPR Fields of WindowAggState
   nfaVisitedEnds                Nullable ENDs this DFS reached (cycle check)
   nfaVisitedMinWord             Lowest bitmapword index touched since reset
   nfaVisitedMaxWord             Highest bitmapword index touched since reset
-  nfaStateBase                  First state number of each element
+  nfaNumbering                  Each element's base, radix and the
+                                reciprocal dividing by it (VI-1)
   nfaStateStamp                 Per state number, the stamp of the advance
                                 that last held it; NULL when the pattern
                                 has more than RPR_STATE_SET_MAX states
@@ -2618,7 +2622,7 @@ Appendix A. Data Structure Relationship Diagram
     |--- nfaVisitedMinWord / nfaVisitedMaxWord: int16
     |        (touched-word range for fast reset)
     |--- nfaLastProcessedRow: int64 (-1 = none)
-    |--- nfaStateBase: int64[] (first state number of each element)
+    |--- nfaNumbering: RPRElemNumbering[] (base and radix of each element)
     |--- nfaStateStamp: uint32[] (per state number; NULL when too many)
     |--- nfaContext <-> nfaContextTail (doubly-linked list)
     |   +--- RPRNFAContext
