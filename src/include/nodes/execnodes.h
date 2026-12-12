@@ -2590,14 +2590,14 @@ typedef struct RPRNFAState
 /*
  * RPRStateSet - sets of NFA state numbers sharing one structure
  *
- * Bitmap leaves of one cache line each under arrays of up to
- * RPR_SET_FANOUT entries, as many levels of arrays as the numbering needs
- * (none when one leaf covers it); see execRPR.c.  An entry of a lowest array
- * holds one leaf per set, a way, so one walk reaches a number in every way.
- * Arrays below the top and leaves are allocated when first reached.
- * Clearing a way moves the leaves it filled, listed in its touched, to a
- * free list for reuse, and so the arrays below the top which that leaves
- * empty.
+ * Leaves of one cache line each, holding a bit per number or, for a map, an
+ * int64 per key, under arrays of up to RPR_SET_FANOUT entries, as many levels
+ * of arrays as the numbering needs (none when one leaf covers it); see
+ * execRPR.c.  An entry of a lowest array holds one leaf per set, a way, so
+ * one walk reaches a key in every way.  Arrays below the top and leaves are
+ * allocated when first reached.  Clearing a way moves the leaves it filled,
+ * listed in its touched, to a free list for reuse, and so the arrays below
+ * the top which that leaves empty.
  */
 #define RPR_SET_MAX_WAYS	2
 
@@ -2607,6 +2607,7 @@ typedef struct RPRStateSet
 	void	   *root;			/* top array, or the leaf of each way */
 	int			levels;			/* levels of arrays above the leaves */
 	int			topEntries;		/* entries in the top array */
+	int			leafShift;		/* log2 of the keys per leaf */
 	int			ways;			/* sets kept, at most RPR_SET_MAX_WAYS */
 	void	   *freeLeaves;		/* leaves ready for reuse */
 	void	   *freeArrays;		/* emptied arrays ready for reuse */
@@ -2615,7 +2616,7 @@ typedef struct RPRStateSet
 														 * clear */
 	int			ntouched[RPR_SET_MAX_WAYS]; /* entries in touched */
 	int			maxtouched[RPR_SET_MAX_WAYS];	/* allocated length of touched */
-	bool		rootDirty[RPR_SET_MAX_WAYS];	/* the only leaf has bits set */
+	bool		rootDirty[RPR_SET_MAX_WAYS];	/* the only leaf was written */
 } RPRStateSet;
 
 /*
@@ -2750,8 +2751,13 @@ typedef struct WindowAggState
 	RPRStateSet nfaSeen;		/* states the advancing context has reached,
 								 * and, when the pattern is mergeable, those
 								 * parked on this row by any context */
-	int64		nfaStepRow;		/* row nfaSeen's step way was built on, or
-								 * PG_INT64_MIN if it must be started afresh */
+	RPRStateSet nfaDomBest;		/* highest state number, plus one, parked on
+								 * this row by an older context, keyed by the
+								 * number with its compared count at zero;
+								 * used only when the pattern hasDominance */
+	int64		nfaStepRow;		/* row nfaSeen's step way and nfaDomBest were
+								 * built on, or PG_INT64_MIN if they must be
+								 * started afresh */
 	RPRNFAState *nfaStatesTail; /* last state of the list nfa_advance() is
 								 * building */
 	RPRVarMatch *nfaVarMatched; /* per-row tri-state cache: varMatched[varId]
@@ -2774,6 +2780,7 @@ typedef struct WindowAggState
 	int64		nfaStatesMax;	/* peak active states */
 	int64		nfaStatesTotalCreated;	/* total states allocated */
 	int64		nfaStatesMerged;	/* states merged (deduplicated) */
+	int64		nfaStatesDominated; /* states dropped as dominated */
 	int64		nfaContextsActive;	/* current active contexts (internal) */
 	int64		nfaContextsMax; /* peak active contexts */
 	int64		nfaContextsTotalCreated;	/* total contexts allocated */

@@ -691,13 +691,12 @@ WINDOW w AS (
    Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
    Pattern: (a | b){3,}
    Storage: Memory  Maximum Storage: NkB
-   NFA States: 7 peak, 243 total, 0 merged
-   NFA Contexts: 3 peak, 41 total, 0 pruned
+   NFA States: 5 peak, 241 total, 0 merged, 80 dominated
+   NFA Contexts: 2 peak, 41 total, 0 pruned, 40 merged
    NFA: 1 matched (len 40/40/40.0), 0 mismatched
-   NFA: 39 skipped (len 1/2/1.0)
    ->  Function Scan on generate_series s (actual rows=40.00 loops=1)
          Storage: Memory  Maximum Storage: NkB
-(10 rows)
+(9 rows)
 
 -- Folding a copy that sits between two GROUPs leaves those GROUPs
 -- adjacent, which nothing had put side by side before, so the GROUP
@@ -720,10 +719,10 @@ WINDOW w AS (
    Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
    Pattern: (a b){4,}
    Storage: Memory  Maximum Storage: NkB
-   NFA States: 5 peak, 58 total, 0 merged
-   NFA Contexts: 5 peak, 41 total, 3 pruned
+   NFA States: 3 peak, 58 total, 0 merged, 20 dominated
+   NFA Contexts: 3 peak, 41 total, 3 pruned, 20 merged
    NFA: 1 matched (len 40/40/40.0), 0 mismatched
-   NFA: 36 skipped (len 1/6/1.7)
+   NFA: 17 skipped (len 1/1/1.0)
    ->  Function Scan on generate_series s (actual rows=40.00 loops=1)
          Storage: Memory  Maximum Storage: NkB
 (10 rows)
@@ -746,10 +745,10 @@ WINDOW w AS (
    Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
    Pattern: (a b){4,}
    Storage: Memory  Maximum Storage: NkB
-   NFA States: 5 peak, 58 total, 0 merged
-   NFA Contexts: 5 peak, 41 total, 3 pruned
+   NFA States: 3 peak, 58 total, 0 merged, 20 dominated
+   NFA Contexts: 3 peak, 41 total, 3 pruned, 20 merged
    NFA: 1 matched (len 40/40/40.0), 0 mismatched
-   NFA: 36 skipped (len 1/6/1.7)
+   NFA: 17 skipped (len 1/1/1.0)
    ->  Function Scan on generate_series s (actual rows=40.00 loops=1)
          Storage: Memory  Maximum Storage: NkB
 (10 rows)
@@ -798,10 +797,10 @@ WINDOW w AS (
    Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
    Pattern: (a b){5,}
    Storage: Memory  Maximum Storage: NkB
-   NFA States: 6 peak, 57 total, 0 merged
-   NFA Contexts: 6 peak, 41 total, 4 pruned
+   NFA States: 3 peak, 57 total, 0 merged, 20 dominated
+   NFA Contexts: 3 peak, 41 total, 4 pruned, 20 merged
    NFA: 1 matched (len 40/40/40.0), 0 mismatched
-   NFA: 35 skipped (len 1/8/1.9)
+   NFA: 16 skipped (len 1/1/1.0)
    ->  Function Scan on generate_series s (actual rows=40.00 loops=1)
          Storage: Memory  Maximum Storage: NkB
 (10 rows)
@@ -959,13 +958,12 @@ WINDOW w AS (
    Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
    Pattern: (a{2,})*
    Storage: Memory  Maximum Storage: NkB
-   NFA States: 6 peak, 18 total, 0 merged
-   NFA Contexts: 3 peak, 7 total, 0 pruned
+   NFA States: 5 peak, 18 total, 0 merged, 4 dominated
+   NFA Contexts: 3 peak, 7 total, 0 pruned, 2 merged
    NFA: 4 matched (len 0/2/1.0), 0 mismatched
-   NFA: 2 skipped (len 1/1/1.0)
    ->  Function Scan on generate_series s (actual rows=6.00 loops=1)
          Storage: Memory  Maximum Storage: NkB
-(10 rows)
+(9 rows)
 
 -- Overlapping DEFINEs let two branches reach the same state, so this case has
 -- a nonzero merged count; the alt_merge names above mean the optimizer's merge
@@ -1044,8 +1042,8 @@ WINDOW w AS (
    Window: w AS (ORDER BY v ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
    Pattern: (a{2,} b)+ c
    Storage: Memory  Maximum Storage: NkB
-   NFA States: 12 peak, 542 total, 456 merged
-   NFA Contexts: 3 peak, 81 total, 1 pruned, 78 merged
+   NFA States: 10 peak, 464 total, 300 merged, 80 dominated
+   NFA Contexts: 2 peak, 81 total, 0 pruned, 80 merged
    NFA: 0 matched, 1 mismatched (len 80/80/80.0)
    ->  Sort (actual rows=80.00 loops=1)
          Sort Key: v
@@ -1174,6 +1172,165 @@ WINDOW w AS (
    NFA States: 9 peak, 151 total, 0 merged
    NFA Contexts: 6 peak, 51 total, 10 pruned
    NFA: 40 matched (len 2/5/3.5), 0 mismatched
+   ->  Function Scan on generate_series s (actual rows=50.00 loops=1)
+         Storage: Memory  Maximum Storage: NkB
+(9 rows)
+
+-- A group with min >= 2 whose body cannot match empty: a newer context's
+-- group count trails the older one's, so its states are dominated
+CREATE VIEW rpr_ev_ctx_dominated_group AS
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A B?){3,} C)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_dominated_group'), E'\n')) AS line WHERE line ~ 'PATTERN';
+           line           
+--------------------------
+   PATTERN ((a b?){3,} c)
+(1 row)
+
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A B?){3,} C)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 0
+);');
+                          rpr_explain_filter                          
+----------------------------------------------------------------------
+ WindowAgg (actual rows=50.00 loops=1)
+   Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+   Pattern: (a b?){3,} c
+   Storage: Memory  Maximum Storage: NkB
+   NFA States: 6 peak, 141 total, 20 merged, 40 dominated
+   NFA Contexts: 2 peak, 51 total, 0 pruned, 40 merged
+   NFA: 10 matched (len 5/5/5.0), 0 mismatched
+   ->  Function Scan on generate_series s (actual rows=50.00 loops=1)
+         Storage: Memory  Maximum Storage: NkB
+(9 rows)
+
+-- The same group with a body that can match empty: its count is not
+-- compared, so nothing is dominated
+CREATE VIEW rpr_ev_ctx_dominated_nullable AS
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){3,} C)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_dominated_nullable'), E'\n')) AS line WHERE line ~ 'PATTERN';
+           line            
+---------------------------
+   PATTERN ((a? b?){3,} c)
+(1 row)
+
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){3,} C)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 0
+);');
+                          rpr_explain_filter                          
+----------------------------------------------------------------------
+ WindowAgg (actual rows=50.00 loops=1)
+   Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+   Pattern: (a? b?){3,} c
+   Storage: Memory  Maximum Storage: NkB
+   NFA States: 14 peak, 1329 total, 1082 merged
+   NFA Contexts: 4 peak, 51 total, 0 pruned
+   NFA: 10 matched (len 5/5/5.0), 10 mismatched (len 2/2/2.0)
+   NFA: 30 skipped (len 1/3/2.0)
+   ->  Function Scan on generate_series s (actual rows=50.00 loops=1)
+         Storage: Memory  Maximum Storage: NkB
+(10 rows)
+
+-- A VAR two groups below the compared one: the weight spans the inner group
+CREATE VIEW rpr_ev_ctx_dominated_deep AS
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A (B C){1,2}){3,} D)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 3, D AS v % 5 = 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_dominated_deep'), E'\n')) AS line WHERE line ~ 'PATTERN';
+               line               
+----------------------------------
+   PATTERN ((a (b c){1,2}){3,} d)
+(1 row)
+
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A (B C){1,2}){3,} D)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 3, D AS v % 5 = 0
+);');
+                          rpr_explain_filter                          
+----------------------------------------------------------------------
+ WindowAgg (actual rows=50.00 loops=1)
+   Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+   Pattern: (a (b c){1,2}){3,} d
+   Storage: Memory  Maximum Storage: NkB
+   NFA States: 4 peak, 61 total, 0 merged, 10 dominated
+   NFA Contexts: 4 peak, 51 total, 10 pruned, 10 merged
+   NFA: 0 matched, 30 mismatched (len 2/5/3.0)
+   ->  Function Scan on generate_series s (actual rows=50.00 loops=1)
+         Storage: Memory  Maximum Storage: NkB
+(9 rows)
+
+-- An empty-loop group inside the compared one
+CREATE VIEW rpr_ev_ctx_dominated_inner_nullable AS
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A (B?)*){3,} C)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_dominated_inner_nullable'), E'\n')) AS line WHERE line ~ 'PATTERN';
+            line             
+-----------------------------
+   PATTERN ((a (b?)*){3,} c)
+(1 row)
+
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A (B?)*){3,} C)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 0
+);');
+                          rpr_explain_filter                          
+----------------------------------------------------------------------
+ WindowAgg (actual rows=50.00 loops=1)
+   Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+   Pattern: (a b*){3,} c
+   Storage: Memory  Maximum Storage: NkB
+   NFA States: 6 peak, 151 total, 20 merged, 40 dominated
+   NFA Contexts: 2 peak, 51 total, 0 pruned, 40 merged
+   NFA: 10 matched (len 5/5/5.0), 0 mismatched
    ->  Function Scan on generate_series s (actual rows=50.00 loops=1)
          Storage: Memory  Maximum Storage: NkB
 (9 rows)
@@ -2328,6 +2485,144 @@ WINDOW w AS (
      ]                                                                     +
    }                                                                       +
  ]
+(1 row)
+
+-- JSON and XML formats with dominated states
+CREATE VIEW rpr_ev_json_dominated AS
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A B?){3,} C)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_json_dominated'), E'\n')) AS line WHERE line ~ 'PATTERN';
+           line           
+--------------------------
+   PATTERN ((a b?){3,} c)
+(1 row)
+
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON)
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A B?){3,} C)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 0
+)');
+                             rpr_explain_filter                             
+----------------------------------------------------------------------------
+ [                                                                         +
+   {                                                                       +
+     "Plan": {                                                             +
+       "Node Type": "WindowAgg",                                           +
+       "Parallel Aware": false,                                            +
+       "Async Capable": false,                                             +
+       "Actual Rows": 50.00,                                               +
+       "Actual Loops": 1,                                                  +
+       "Disabled": false,                                                  +
+       "Window": "w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)",+
+       "Pattern": "(a b?){3,} c",                                          +
+       "Storage": "Memory",                                                +
+       "Maximum Storage": 0,                                               +
+       "NFA States Peak": 6,                                               +
+       "NFA States Total": 141,                                            +
+       "NFA States Merged": 20,                                            +
+       "NFA States Dominated": 40,                                         +
+       "NFA Contexts Peak": 2,                                             +
+       "NFA Contexts Total": 51,                                           +
+       "NFA Contexts Skipped": 0,                                          +
+       "NFA Contexts Pruned": 0,                                           +
+       "NFA Contexts Merged": 40,                                          +
+       "NFA Matched": 10,                                                  +
+       "NFA Mismatched": 0,                                                +
+       "NFA Match Length Min": 5,                                          +
+       "NFA Match Length Max": 5,                                          +
+       "NFA Match Length Avg": 5.0,                                        +
+       "Plans": [                                                          +
+         {                                                                 +
+           "Node Type": "Function Scan",                                   +
+           "Parent Relationship": "Outer",                                 +
+           "Parallel Aware": false,                                        +
+           "Async Capable": false,                                         +
+           "Function Name": "generate_series",                             +
+           "Alias": "s",                                                   +
+           "Actual Rows": 50.00,                                           +
+           "Actual Loops": 1,                                              +
+           "Disabled": false,                                              +
+           "Storage": "Memory",                                            +
+           "Maximum Storage": 0                                            +
+         }                                                                 +
+       ]                                                                   +
+     },                                                                    +
+     "Triggers": [                                                         +
+     ]                                                                     +
+   }                                                                       +
+ ]
+(1 row)
+
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT XML)
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A B?){3,} C)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 2, C AS v % 5 = 0
+)');
+                               rpr_explain_filter                               
+--------------------------------------------------------------------------------
+ <explain xmlns="http://www.postgresql.org/2009/explain">                      +
+   <Query>                                                                     +
+     <Plan>                                                                    +
+       <Node-Type>WindowAgg</Node-Type>                                        +
+       <Parallel-Aware>false</Parallel-Aware>                                  +
+       <Async-Capable>false</Async-Capable>                                    +
+       <Actual-Rows>50.00</Actual-Rows>                                        +
+       <Actual-Loops>1</Actual-Loops>                                          +
+       <Disabled>false</Disabled>                                              +
+       <Window>w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)</Window>+
+       <Pattern>(a b?){3,} c</Pattern>                                         +
+       <Storage>Memory</Storage>                                               +
+       <Maximum-Storage>0</Maximum-Storage>                                    +
+       <NFA-States-Peak>6</NFA-States-Peak>                                    +
+       <NFA-States-Total>141</NFA-States-Total>                                +
+       <NFA-States-Merged>20</NFA-States-Merged>                               +
+       <NFA-States-Dominated>40</NFA-States-Dominated>                         +
+       <NFA-Contexts-Peak>2</NFA-Contexts-Peak>                                +
+       <NFA-Contexts-Total>51</NFA-Contexts-Total>                             +
+       <NFA-Contexts-Skipped>0</NFA-Contexts-Skipped>                          +
+       <NFA-Contexts-Pruned>0</NFA-Contexts-Pruned>                            +
+       <NFA-Contexts-Merged>40</NFA-Contexts-Merged>                           +
+       <NFA-Matched>10</NFA-Matched>                                           +
+       <NFA-Mismatched>0</NFA-Mismatched>                                      +
+       <NFA-Match-Length-Min>5</NFA-Match-Length-Min>                          +
+       <NFA-Match-Length-Max>5</NFA-Match-Length-Max>                          +
+       <NFA-Match-Length-Avg>5.0</NFA-Match-Length-Avg>                        +
+       <Plans>                                                                 +
+         <Plan>                                                                +
+           <Node-Type>Function Scan</Node-Type>                                +
+           <Parent-Relationship>Outer</Parent-Relationship>                    +
+           <Parallel-Aware>false</Parallel-Aware>                              +
+           <Async-Capable>false</Async-Capable>                                +
+           <Function-Name>generate_series</Function-Name>                      +
+           <Alias>s</Alias>                                                    +
+           <Actual-Rows>50.00</Actual-Rows>                                    +
+           <Actual-Loops>1</Actual-Loops>                                      +
+           <Disabled>false</Disabled>                                          +
+           <Storage>Memory</Storage>                                           +
+           <Maximum-Storage>0</Maximum-Storage>                                +
+         </Plan>                                                               +
+       </Plans>                                                                +
+     </Plan>                                                                   +
+     <Triggers>                                                                +
+     </Triggers>                                                               +
+   </Query>                                                                    +
+ </explain>
 (1 row)
 
 -- JSON format with match length statistics
@@ -3610,13 +3905,12 @@ WINDOW w AS (
    Pattern: a{3,}
    Nav Mark Lookback: 1
    Storage: Memory  Maximum Storage: NkB
-   NFA States: 4 peak, 99 total, 0 merged
-   NFA Contexts: 3 peak, 51 total, 0 pruned
+   NFA States: 3 peak, 99 total, 0 merged, 50 dominated
+   NFA Contexts: 2 peak, 51 total, 0 pruned, 50 merged
    NFA: 1 matched (len 50/50/50.0), 0 mismatched
-   NFA: 49 skipped (len 1/2/1.0)
    ->  Function Scan on generate_series s (actual rows=50.00 loops=1)
          Storage: Memory  Maximum Storage: NkB
-(11 rows)
+(10 rows)
 
 -- ============================================================
 -- Performance-oriented Tests
@@ -4006,13 +4300,12 @@ WINDOW w AS (
    Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
    Pattern: a{3,} b
    Storage: Memory  Maximum Storage: NkB
-   NFA States: 6 peak, 116 total, 60 merged
-   NFA Contexts: 4 peak, 51 total, 0 pruned, 30 merged
+   NFA States: 3 peak, 86 total, 0 merged, 45 dominated
+   NFA Contexts: 2 peak, 51 total, 0 pruned, 45 merged
    NFA: 5 matched (len 10/10/10.0), 0 mismatched
-   NFA: 15 skipped (len 1/3/2.0)
    ->  Function Scan on generate_series s (actual rows=50.00 loops=1)
          Storage: Memory  Maximum Storage: NkB
-(10 rows)
+(9 rows)
 
 -- ============================================================
 -- Regression Tests for Statistics Accuracy

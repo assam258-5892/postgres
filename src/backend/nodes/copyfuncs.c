@@ -192,6 +192,7 @@ _copyRPRPattern(const RPRPattern *from)
 
 	COPY_SCALAR_FIELD(numStates);
 	COPY_SCALAR_FIELD(isMergeable);
+	COPY_SCALAR_FIELD(hasDominance);
 
 	return newnode;
 }

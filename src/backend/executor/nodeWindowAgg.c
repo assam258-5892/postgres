@@ -3155,6 +3155,7 @@ ExecInitWindowAgg(WindowAgg *node, EState *estate, int eflags)
 		winstate->nfaStatesMax = 0;
 		winstate->nfaStatesTotalCreated = 0;
 		winstate->nfaStatesMerged = 0;
+		winstate->nfaStatesDominated = 0;
 		winstate->nfaContextsActive = 0;
 		winstate->nfaContextsMax = 0;
 		winstate->nfaContextsTotalCreated = 0;

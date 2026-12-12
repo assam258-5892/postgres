@@ -772,11 +772,14 @@ _outRPRPattern(StringInfo str, const RPRPattern *node)
 						 (int) elem->jump,
 						 elem->base);
 		outRPRDivisor(str, &elem->radix);
+		outRPRDivisor(str, &elem->domWeight);
+		outRPRDivisor(str, &elem->domRadix);
 		appendStringInfoChar(str, ')');
 	}
 
 	WRITE_INT64_FIELD(numStates);
 	WRITE_BOOL_FIELD(isMergeable);
+	WRITE_BOOL_FIELD(hasDominance);
 }
 
 

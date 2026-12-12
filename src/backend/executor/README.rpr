@@ -74,7 +74,7 @@ What is a Flat-Array Stream NFA?
 
   The NFA (Nondeterministic Finite Automaton) in this implementation
   is not a traditional state-transition graph but a flat array of
-  fixed-size 48-byte elements. At runtime, it processes the row stream
+  fixed-size 96-byte elements. At runtime, it processes the row stream
   in a forward-only manner, expanding epsilon transitions eagerly
   without backtracking.
 
@@ -729,7 +729,8 @@ V-2. The 5 Phases of buildRPRPattern()
   Phase 3: Memory allocation (makeRPRPattern)
   Phase 4: NFA element fill (fillRPRPattern)
   Phase 5: Finalization (finalizeRPRPattern), then state numbering
-           (RPRStateBases, VI-1) and the merge test (isMergeable, IX-5)
+           (RPRStateBases, VI-1), the merge test (isMergeable, IX-5) and
+           the counts dominance compares (computeDominance, IX-5)
 
 Phase 2 also rejects a pattern too large for the element array and keeps
 a depth test as a guard.  The depth test is made on entry to each node,
@@ -849,7 +850,7 @@ a group's count lives at its markers' depth and a VAR's at its own.  An
 alternation keeps no count, and a state follows one branch only, so
 its branches share the slots as sequence siblings do.
 
-RPRPatternElement struct (48 bytes):
+RPRPatternElement struct (96 bytes):
 
   Field      Size     Description
   ---------------------------------------------------------
@@ -864,6 +865,8 @@ RPRPatternElement struct (48 bytes):
   base       8B      First state number of the element (VI-1)
   radix      24B     Number of values its count can hold, with the
                      reciprocal dividing by it (VI-1)
+  domWeight  24B     Place value of the count dominance compares (IX-5)
+  domRadix   24B     Radix of that count; its d is 0 if there is none
 
 Pattern variables occupy varId 0 to RPR_VARID_MAX (0xEF) inclusive,
 giving 240 distinct variables.  Any varId with the high nibble set
@@ -1185,7 +1188,10 @@ VI-3. RPR Fields of WindowAggState
   nfaVisitedMaxWord             Highest bitmapword index touched since reset
   nfaSeen                       State sets (RPRStateSet) of IX-5: the
                                 context way and the step way
-  nfaStepRow                    Row the step way was built on
+  nfaDomBest                    Dominance map of IX-5, used when the
+                                pattern hasDominance
+  nfaStepRow                    Row the step way and nfaDomBest were built
+                                on
   nfaStatesTail                 Last state of the list nfa_advance() builds
   defineMatchStartDependent     DEFINE vars needing per-context evaluation
                                 (match_start_dependent)
@@ -1853,6 +1859,24 @@ to an older one, is freed and counted as merged (Contexts Merged in
 EXPLAIN).  A context with a recorded match keeps it; the SKIP logic decides
 it (X-2).
 
+Dominance.  Under the same conditions a state is also dropped when an older
+context parked one on this row that differs from it only in the count of an
+unbounded quantifier with min >= 2, and has the higher count.  Every count
+can loop and counts at or above min are clamped to min, so the higher count
+can take any path the lower one can, and the older context's match skips the
+newer one.  The compared count is the VAR's own when it is such a quantifier,
+else that of the innermost enclosing such group, unless a group that can loop
+on an empty body encloses the VAR inside it or sits inside it.
+computeDominance() finds it at plan time and stores in the element the place
+value and radix of its digit, domWeight and domRadix; rpPattern->hasDominance
+says whether any VAR has one.  Two such states share the number the state
+would have with the count at zero; nfaDomBest, an RPRStateSet whose leaves
+hold an int64 per key, maps that start to the highest number an older context
+parked on this row (nfa_dom_register()), and nfa_append_state_unique() drops
+a state whose number is below it (nfa_dom_dominated()).  Within one context
+the lower count may rank first, so it is kept.  A dominated state sets
+lostToOlder like a merged one and is counted under NFA States Dominated.
+
 IX-6. Cycle Detection: nfaVisitedEnds
 
 When a group body can produce an empty match,
@@ -2410,7 +2434,9 @@ XII-9. NFA Counters Under EXPLAIN ANALYZE
 With ANALYZE, once the tuplestore exists, show_windowagg_info() (explain.c)
 adds the matcher's counters from the WindowAggState via show_rpr_nfa_stats().
 States: peak live, total created, and merged, the new states
-nfa_append_state_unique() discards as duplicates (IX-5).  Contexts: peak live
+nfa_append_state_unique() discards as duplicates (IX-5), plus dominated,
+those it discards because an older context holds one with a higher count
+(IX-5).  Contexts: peak live
 and total created, plus the outcome counters, which the code that frees a
 context updates; ExecRPRFreeContext() itself records no outcome.
 update_reduced_frame() counts the context whose result it registers as
@@ -2420,7 +2446,9 @@ without a recorded match as failed, unless it never processed its start row,
 as with one created for a row beyond the partition.  SKIP PAST LAST ROW
 counts the contexts it frees because they start inside a recorded match as
 skipped (X-2), and a context freed because its states all went to older
-contexts counts as merged (IX-5).
+contexts counts as merged (IX-5).  That includes one emptied in its initial
+advance, which is freed by ExecRPRCleanupDeadContexts() or
+nfa_prune_skipped_contexts() before it processes its start row.
 ExecRPRRecordContextFailure() reports a failure of length 1 as pruned and any
 other as mismatched, so the pruned counter is not SKIP pruning.  Every length
 but a match's is lastProcessedRow - matchStartRow + 1.  Matched, mismatched
@@ -2428,14 +2456,15 @@ and skipped carry min/max/avg lengths, shown only when the count is
 nonzero.  The text format folds these into the NFA States, NFA Contexts and
 NFA lines and prints the skipped line only when that count is nonzero;
 the other formats emit every count as its own property.  Merged contexts
-appear in every format only when their count is nonzero.
+and dominated states appear in every format only when their count is
+nonzero.
 
 Chapter XIII  Summary of Key Design Decisions
 ============================================================================
 
 XIII-1. Flat Array vs Tree-Based NFA
 
-  The compiled pattern is stored as a flat array of fixed-size 48-byte
+  The compiled pattern is stored as a flat array of fixed-size 96-byte
   RPRPatternElement structs rather than as a tree.
 
   The array is contiguous and cache-friendly, elements reference each
@@ -2580,6 +2609,16 @@ XIII-5. Execution Optimization Summary
     costing anything, so a long run of overlapping start rows keeps few
     live contexts.
 
+  (9) Dominance (IX-5)
+
+    When the window is mergeable, a state is also dropped when an older
+    context parked one on the same row with a higher count of an
+    unbounded quantifier with min >= 2 and nothing else different.
+
+    Significance: Contexts started inside a run of such a quantifier are
+    freed as merged instead of lasting until the older context's match
+    skips them.
+
 Appendix A. Data Structure Relationship Diagram
 ============================================================================
 
@@ -2606,6 +2645,7 @@ Appendix A. Data Structure Relationship Diagram
          |--- varNames: char**
          |--- numStates: int64 (size of the state numbering)
          |--- isMergeable: bool (contexts may share states; IX-5)
+         |--- hasDominance: bool (some VAR has a compared count; IX-5)
          |--- numElements: int
          +--- elements: RPRPatternElement[]  (flat array)
               |--- varId      (1B)
@@ -2614,7 +2654,8 @@ Appendix A. Data Structure Relationship Diagram
               |--- reserved   (1B)
               |--- min, max   (4B + 4B)
               |--- next, jump (2B + 2B)
-              +--- base, radix (8B + 24B)
+              |--- base, radix (8B + 24B)
+              +--- domWeight, domRadix (24B + 24B)
 
   Executor Layer
   ----------
@@ -2630,6 +2671,7 @@ Appendix A. Data Structure Relationship Diagram
     |        (touched-word range for fast reset)
     |--- nfaLastProcessedRow: int64 (-1 = none)
     |--- nfaSeen: RPRStateSet (context way and step way; see IX-5)
+    |--- nfaDomBest: RPRStateSet (dominance map; see IX-5)
     |--- nfaContext <-> nfaContextTail (doubly-linked list)
     |   +--- RPRNFAContext
     |       |--- states: RPRNFAState* (linked list)

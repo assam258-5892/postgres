@@ -1272,14 +1272,17 @@ typedef struct RPRDivisor
 } RPRDivisor;
 
 /*
- * RPRPatternElement - flat element for NFA pattern matching (48 bytes)
+ * RPRPatternElement - flat element for NFA pattern matching (96 bytes)
  *
  * Layout optimized for alignment:
  *   varId(1) + depth(1) + flags(1) + reserved(1) + min(4) + max(4) + next(2) + jump(2)
- *   + base(8) + radix(24, the last 4 padding)
+ *   + base(8) + radix(24) + domWeight(24) + domRadix(24)
+ * where the last 4 bytes of each RPRDivisor are padding.
  *
  * base and radix place the element's states in the state numbering and are
- * set by RPRStateBases() once the rest of the pattern is final.
+ * set by RPRStateBases() once the rest of the pattern is final.  domWeight
+ * and domRadix locate the count that dominance compares, and are set by
+ * computeDominance() after that.
  *
  * reserved is padding and is not serialized: the round trip drops it.
  * _outRPRPattern() writes the other fields and _readRPRPattern() zeroes this
@@ -1300,6 +1303,9 @@ typedef struct RPRPatternElement
 								 * loop-back to first child */
 	int64		base;			/* first state number of the element */
 	RPRDivisor	radix;			/* RPRElemRadix() */
+	RPRDivisor	domWeight;		/* place value of the compared count */
+	RPRDivisor	domRadix;		/* radix of the compared count; d is 0 if
+								 * there is none */
 } RPRPatternElement;
 
 /*
@@ -1340,6 +1346,9 @@ typedef struct RPRPattern
 	 * reads the match start.
 	 */
 	bool		isMergeable;
+
+	/* The pattern is mergeable and some VAR has a domRadix */
+	bool		hasDominance;
 } RPRPattern;
 
 /* ----------------

@@ -1724,6 +1724,98 @@ overflow:
 }
 
 /*
+ * isDominanceQuantifier
+ *		Can dominance compare this quantifier's count?
+ */
+static bool
+isDominanceQuantifier(RPRPatternElement *elem)
+{
+	return RPRElemIsUnbounded(elem) && elem->min >= 2;
+}
+
+/*
+ * groupHoldsEmptyLoop
+ *		Does the group at BEGIN b hold a group that can loop on an empty body?
+ */
+static bool
+groupHoldsEmptyLoop(RPRPattern *pattern, int b)
+{
+	for (int i = b + 1; i < pattern->elements[b].jump; i++)
+	{
+		RPRPatternElement *elem = &pattern->elements[i];
+
+		if (RPRElemIsEnd(elem) && RPRElemCanEmptyLoop(elem))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * computeDominance
+ *		Find the count of each VAR that dominance compares, and report whether
+ *		any VAR has one.
+ *
+ * It is the VAR's own count when the VAR is unbounded with min >= 2, else
+ * that of the innermost enclosing such group, provided no group that can
+ * loop on an empty body encloses the VAR inside it or sits inside it.  With
+ * a lower min there is nothing to compare; an empty body would let the
+ * iterations differ in ways the count does not show.
+ *
+ * Sets domWeight and domRadix, the place value and radix of that count's
+ * digit in the state number; see "Dominance" in execRPR.c.
+ */
+static bool
+computeDominance(RPRPattern *pattern)
+{
+	RPRPatternElement *elements = pattern->elements;
+	int			groups[RPR_DEPTH_MAX + 1];	/* BEGIN of the body at a depth */
+	int64		prod[RPR_DEPTH_MAX + 1];	/* as in RPRStateBases() */
+	bool		any = false;
+
+	prod[0] = 1;
+	for (int i = 0; i < pattern->numElements; i++)
+	{
+		RPRPatternElement *elem = &elements[i];
+
+		if (RPRElemIsBegin(elem))
+		{
+			groups[elem->depth + 1] = i;
+			prod[elem->depth + 1] = prod[elem->depth] * elem->radix.d;
+			continue;
+		}
+		if (!RPRElemIsVar(elem))
+			continue;
+
+		if (isDominanceQuantifier(elem))
+		{
+			RPRDivisorInit(&elem->domWeight, 1);
+			RPRDivisorInit(&elem->domRadix, elem->radix.d);
+			any = true;
+			continue;
+		}
+
+		for (int d = elem->depth; d > 0; d--)
+		{
+			int			b = groups[d];
+
+			if (RPRElemCanEmptyLoop(&elements[elements[b].jump]))
+				break;
+			if (isDominanceQuantifier(&elements[b]) &&
+				!groupHoldsEmptyLoop(pattern, b))
+			{
+				/* The digits below the group's: inner groups and the VAR */
+				RPRDivisorInit(&elem->domWeight,
+							   prod[elem->depth] / prod[d] * elem->radix.d);
+				RPRDivisorInit(&elem->domRadix, elements[b].radix.d);
+				any = true;
+				break;
+			}
+		}
+	}
+	return any;
+}
+
+/*
  * buildRPRPattern
  *		Compile pattern parse tree to flat bytecode array.
  *
@@ -1732,7 +1824,8 @@ overflow:
  *   2. Scan: collect variables, count elements (pass 1)
  *   3. Allocate result structure
  *   4. Fill elements from parse tree (pass 2)
- *   5. Finalize pattern structure, then number the states
+ *   5. Finalize pattern structure, then number the states and find the
+ *      counts dominance compares
  *
  * Called from createplan.c during plan creation.
  */
@@ -1795,6 +1888,9 @@ buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 	result->isMergeable = (rpSkipTo == ST_PAST_LAST_ROW &&
 						   (frameOptions & FRAMEOPTION_END_UNBOUNDED_FOLLOWING) &&
 						   !hasMatchStartDependent);
+
+	/* Dominance rests on the same conditions */
+	result->hasDominance = result->isMergeable && computeDominance(result);
 
 	return result;
 }

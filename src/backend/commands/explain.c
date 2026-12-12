@@ -3856,6 +3856,8 @@ show_rpr_nfa_stats(WindowAggState *winstate, ExplainState *es)
 		ExplainPropertyInteger("NFA States Peak", NULL, winstate->nfaStatesMax, es);
 		ExplainPropertyInteger("NFA States Total", NULL, winstate->nfaStatesTotalCreated, es);
 		ExplainPropertyInteger("NFA States Merged", NULL, winstate->nfaStatesMerged, es);
+		if (winstate->nfaStatesDominated > 0)
+			ExplainPropertyInteger("NFA States Dominated", NULL, winstate->nfaStatesDominated, es);
 		ExplainPropertyInteger("NFA Contexts Peak", NULL, winstate->nfaContextsMax, es);
 		ExplainPropertyInteger("NFA Contexts Total", NULL, winstate->nfaContextsTotalCreated, es);
 		ExplainPropertyInteger("NFA Contexts Skipped", NULL, winstate->nfaContextsSkipped, es);
@@ -3898,10 +3900,14 @@ show_rpr_nfa_stats(WindowAggState *winstate, ExplainState *es)
 		/* State and context counters */
 		ExplainIndentText(es);
 		appendStringInfo(es->str,
-						 "NFA States: " INT64_FORMAT " peak, " INT64_FORMAT " total, " INT64_FORMAT " merged\n",
+						 "NFA States: " INT64_FORMAT " peak, " INT64_FORMAT " total, " INT64_FORMAT " merged",
 						 winstate->nfaStatesMax,
 						 winstate->nfaStatesTotalCreated,
 						 winstate->nfaStatesMerged);
+		if (winstate->nfaStatesDominated > 0)
+			appendStringInfo(es->str, ", " INT64_FORMAT " dominated",
+							 winstate->nfaStatesDominated);
+		appendStringInfoChar(es->str, '\n');
 		ExplainIndentText(es);
 		appendStringInfo(es->str,
 						 "NFA Contexts: " INT64_FORMAT " peak, " INT64_FORMAT " total, " INT64_FORMAT " pruned",

@@ -689,6 +689,10 @@ FROM stock
     inside the earlier context's match, and so would be skipped.  A context
     left with nothing of its own is discarded.
     <command>EXPLAIN ANALYZE</command> reports such contexts as merged.
+    Under the same conditions, a state is also dropped
+    when an earlier context holds one that differs only in having gone
+    through more iterations of an unbounded quantifier whose minimum is at
+    least two; such states are reported as dominated.
    </para>
 
    <para>

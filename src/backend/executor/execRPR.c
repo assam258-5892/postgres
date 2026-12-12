@@ -27,6 +27,7 @@
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "optimizer/rpr.h"
+#include "port/pg_bitutils.h"
 #include "utils/memutils.h"
 
 /*
@@ -85,7 +86,8 @@ static void nfa_state_set_count(WindowAggState *winstate, RPRNFAState *state,
 								int32 count);
 static void nfa_state_move(WindowAggState *winstate, RPRNFAState *state,
 						   int16 targetIdx);
-static void nfa_set_init(RPRStateSet *set, int64 numStates, int ways);
+static void nfa_set_init(RPRStateSet *set, int64 numKeys, int leafKeys,
+						 int ways);
 static void nfa_set_clear(RPRStateSet *set, int way);
 static void nfa_sets_begin(WindowAggState *winstate, int64 currentPos);
 static void nfa_append_state_unique(WindowAggState *winstate,
@@ -368,20 +370,22 @@ nfa_state_exit_to(WindowAggState *winstate, RPRNFAState *state,
  * diverging unbounded pattern that never reaches FIN, (A{2,} B)+ C with C
  * never true for instance, keeps O(n^2) states that differ only above min.
  *
- * A set keeps a bitmap leaf of exactly one cache line per RPR_SET_LEAF_STATES
- * consecutive numbers.  When one leaf covers the numbering, the set is that
- * leaf.  Otherwise leaves hang off arrays of up to RPR_SET_FANOUT entries:
- * one array while the leaves number at most RPR_SET_FANOUT, a second level
- * of arrays beyond that, and so on.  The top array has only as many entries
- * as the numbering needs; arrays below it and leaves are allocated when
- * first reached.  A set remembers the lowest-array entries it filled: it is
- * cleared by unhooking those leaves onto a free list, from which they are
- * taken again, wiped, as entries are filled.  An array below the top left
- * with no entry in use is unhooked onto a free list as well, so the arrays
- * kept follow the states held at once, not the numbers passed through.
+ * A set keeps leaves of exactly one cache line, each holding a bit per
+ * state number (RPR_SET_LEAF_STATES of them) or, for the dominance map, an
+ * int64 per key (RPR_MAP_LEAF_KEYS).  When one leaf covers the keys, the set
+ * is that leaf.  Otherwise leaves hang off arrays of up to RPR_SET_FANOUT
+ * entries: one array while the leaves number at most RPR_SET_FANOUT, a
+ * second level of arrays beyond that, and so on.  The top array has only as
+ * many entries as the keys need; arrays below it and leaves are allocated
+ * when first reached.  A set remembers the lowest-array entries it filled:
+ * it is cleared by unhooking those leaves onto a free list, from which they
+ * are taken again, wiped, as entries are filled.  An array below the top
+ * left with no entry in use is unhooked onto a free list as well, so the
+ * arrays kept follow the states held at once, not the numbers passed through.
  */
 #define RPR_SET_LEAF_STATES	(PG_CACHE_LINE_SIZE * BITS_PER_BYTE)
 #define RPR_SET_LEAF_WORDS	(RPR_SET_LEAF_STATES / BITS_PER_BITMAPWORD)
+#define RPR_MAP_LEAF_KEYS	(PG_CACHE_LINE_SIZE / sizeof(int64))
 #define RPR_SET_FANOUT_BITS	10
 #define RPR_SET_FANOUT		(1 << RPR_SET_FANOUT_BITS)
 
@@ -392,6 +396,7 @@ nfa_state_exit_to(WindowAggState *winstate, RPRNFAState *state,
 typedef union RPRSetLeaf
 {
 	bitmapword	bits[RPR_SET_LEAF_WORDS];
+	int64		vals[RPR_MAP_LEAF_KEYS];
 	union RPRSetLeaf *nextFree;
 } RPRSetLeaf;
 
@@ -474,17 +479,20 @@ nfa_set_release_entry(RPRStateSet *set, RPRSetArray *array)
 /*
  * nfa_set_init
  *
- * Set up ways empty sets for state numbers 0 .. numStates - 1.  The sets
- * share the arrays: an entry of a lowest array holds one leaf pointer per
- * way, so one walk finds a number in all of them.
+ * Set up ways empty sets over keys 0 .. numKeys - 1, leafKeys of them per
+ * leaf.  The sets share the arrays: an entry of a lowest array holds one
+ * leaf pointer per way, so one walk finds a key in all of them.
  */
 static void
-nfa_set_init(RPRStateSet *set, int64 numStates, int ways)
+nfa_set_init(RPRStateSet *set, int64 numKeys, int leafKeys, int ways)
 {
-	uint64		units = (uint64) (numStates - 1) / RPR_SET_LEAF_STATES + 1;
+	uint64		units;
 
+	Assert(leafKeys > 0 && (leafKeys & (leafKeys - 1)) == 0);
 	Assert(ways >= 1 && ways <= RPR_SET_MAX_WAYS);
+	set->leafShift = pg_leftmost_one_pos32((uint32) leafKeys);
 	set->ways = ways;
+	units = (uint64) (numKeys - 1) / leafKeys + 1;
 
 	set->cxt = AllocSetContextCreate(CurrentMemoryContext, "RPR state set",
 									 ALLOCSET_DEFAULT_SIZES);
@@ -563,16 +571,24 @@ nfa_set_clear(RPRStateSet *set, int way)
 	set->ntouched[way] = 0;
 }
 
+/* Is one way empty? */
+static inline bool
+nfa_set_is_empty(RPRStateSet *set, int way)
+{
+	return set->levels == 0 ? !set->rootDirty[way] : set->ntouched[way] == 0;
+}
+
 /*
  * nfa_set_entry
  *
- * The lowest-array entry holding n, its leaf pointers one per way.  *array is
- * set to the lowest array, or to NULL when the set is one leaf.
+ * The lowest-array entry holding key, its leaf pointers one per way, or NULL
+ * when its array is missing and create is false.  *array is set to the
+ * lowest array, or to NULL when the set is one leaf.
  */
 static inline RPRSetLeaf **
-nfa_set_entry(RPRStateSet *set, int64 n, RPRSetArray **array)
+nfa_set_entry(RPRStateSet *set, int64 key, bool create, RPRSetArray **array)
 {
-	uint64		unit = (uint64) n / RPR_SET_LEAF_STATES;
+	uint64		unit = (uint64) key >> set->leafShift;
 	RPRSetArray *node;
 
 	*array = NULL;
@@ -588,7 +604,11 @@ nfa_set_entry(RPRStateSet *set, int64 n, RPRSetArray **array)
 
 		unit &= ((uint64) 1 << shift) - 1;
 		if (*child == NULL)
+		{
+			if (!create)
+				return NULL;
 			(void) nfa_set_get_array(set, node, child);
+		}
 		node = (RPRSetArray *) *child;
 	}
 
@@ -597,22 +617,21 @@ nfa_set_entry(RPRStateSet *set, int64 n, RPRSetArray **array)
 }
 
 /*
- * nfa_set_test_and_add
+ * nfa_set_way_leaf
  *
- * Add n, found at entry of array, to one way, and report whether it was
- * there already.
+ * The leaf of one way at entry, which is in array, attached first when create
+ * is true.
  */
-static inline bool
-nfa_set_test_and_add(RPRStateSet *set, RPRSetArray *array,
-					 RPRSetLeaf **entry, int way, int64 n)
+static inline RPRSetLeaf *
+nfa_set_way_leaf(RPRStateSet *set, RPRSetArray *array, RPRSetLeaf **entry,
+				 int way, bool create)
 {
-	int			bit = (int) ((uint64) n % RPR_SET_LEAF_STATES);
-	RPRSetLeaf *leaf;
-	bitmapword	mask;
-
 	if (set->levels == 0)
-		set->rootDirty[way] = true;
-	else if (entry[way] == NULL)
+	{
+		if (create)
+			set->rootDirty[way] = true;
+	}
+	else if (entry[way] == NULL && create)
 	{
 		if (set->ntouched[way] == set->maxtouched[way])
 		{
@@ -626,13 +645,106 @@ nfa_set_test_and_add(RPRStateSet *set, RPRSetArray *array,
 		array->nused++;
 		entry[way] = nfa_set_get_leaf(set);
 	}
-	leaf = entry[way];
+	return entry[way];
+}
 
-	mask = (bitmapword) 1 << BITNUM(bit);
+/* The leaf of one way holding key, or NULL as nfa_set_entry() says */
+static RPRSetLeaf *
+nfa_set_leaf(RPRStateSet *set, int way, int64 key, bool create)
+{
+	RPRSetArray *array;
+	RPRSetLeaf **entry = nfa_set_entry(set, key, create, &array);
+
+	return entry == NULL ? NULL :
+		nfa_set_way_leaf(set, array, entry, way, create);
+}
+
+/* Set n's bit in the leaf, and report whether it was set already */
+static inline bool
+nfa_leaf_test_and_set(RPRSetLeaf *leaf, int64 n)
+{
+	int			bit = (int) ((uint64) n & (RPR_SET_LEAF_STATES - 1));
+	bitmapword	mask = (bitmapword) 1 << BITNUM(bit);
+
 	if (leaf->bits[WORDNUM(bit)] & mask)
 		return true;
 	leaf->bits[WORDNUM(bit)] |= mask;
 	return false;
+}
+
+/*
+ * Dominance
+ *
+ * Under the conditions isMergeable stands for, a state is also dropped when
+ * an older context parked one on this row that differs from it only in the
+ * count of an unbounded quantifier, and has the higher count.  Every count
+ * >= min is clamped to min and every count can loop, so the higher count can
+ * take any path the lower one can, and the older context's match, which ends
+ * after this row whenever such a path completes, skips the newer one.  Within
+ * one context the lower count may rank first, so it is kept.
+ *
+ * computeDominance() picks the compared count of each VAR at plan time.
+ *
+ * Two states differing only in that count share the number the state would
+ * have with the count at zero, its start; between them the higher number has
+ * the higher count.  nfaDomBest maps each start to the highest number an
+ * older context parked, so a state is dominated when that is above its own.
+ */
+
+/* The state's number with its compared count at zero */
+static inline int64
+nfa_dom_start(const RPRPatternElement *elem, int64 stateNo)
+{
+	int64		q = nfa_div(&elem->domWeight, stateNo - elem->base);
+	int64		count = q - nfa_div(&elem->domRadix, q) * elem->domRadix.d;
+
+	return stateNo - count * elem->domWeight.d;
+}
+
+/*
+ * nfa_dom_dominated
+ *
+ * Has an older context parked a state on this row that dominates this one?
+ */
+static bool
+nfa_dom_dominated(WindowAggState *winstate, RPRNFAState *state)
+{
+	RPRPatternElement *elem = &winstate->rpPattern->elements[state->elemIdx];
+	int64		start;
+	RPRSetLeaf *leaf;
+
+	if (elem->domRadix.d == 0 || nfa_set_is_empty(&winstate->nfaDomBest, 0))
+		return false;
+
+	start = nfa_dom_start(elem, state->stateNo);
+	leaf = nfa_set_leaf(&winstate->nfaDomBest, 0, start, false);
+	return leaf != NULL &&
+		leaf->vals[start & (RPR_MAP_LEAF_KEYS - 1)] > state->stateNo + 1;
+}
+
+/*
+ * nfa_dom_register
+ *
+ * Record the states the context just parked, for newer contexts to be
+ * dominated by.
+ */
+static void
+nfa_dom_register(WindowAggState *winstate, RPRNFAContext *ctx)
+{
+	for (RPRNFAState *st = ctx->states; st != NULL; st = st->next)
+	{
+		RPRPatternElement *elem = &winstate->rpPattern->elements[st->elemIdx];
+		int64		start;
+		int64	   *best;
+
+		if (elem->domRadix.d == 0)
+			continue;
+
+		start = nfa_dom_start(elem, st->stateNo);
+		best = &nfa_set_leaf(&winstate->nfaDomBest, 0, start, true)->
+			vals[start & (RPR_MAP_LEAF_KEYS - 1)];
+		*best = Max(*best, st->stateNo + 1);
+	}
 }
 
 /*
@@ -658,6 +770,8 @@ nfa_sets_begin(WindowAggState *winstate, int64 currentPos)
 	if (winstate->nfaStepRow != currentPos)
 	{
 		nfa_set_clear(&winstate->nfaSeen, RPR_SEEN_STEP);
+		if (winstate->rpPattern->hasDominance)
+			nfa_set_clear(&winstate->nfaDomBest, 0);
 		winstate->nfaStepRow = currentPos;
 	}
 }
@@ -677,6 +791,7 @@ nfa_append_state_unique(WindowAggState *winstate, RPRNFAContext *ctx,
 	RPRSetArray *array;
 	RPRSetLeaf **entry;
 	bool		duplicate = false;
+	bool		dominated = false;
 
 	/*
 	 * Nothing is parked once this advance has recorded: a state kept here
@@ -687,26 +802,34 @@ nfa_append_state_unique(WindowAggState *winstate, RPRNFAContext *ctx,
 
 	/*
 	 * A state this context reached first outranks this one, and so does one
-	 * an older context parked on this row.  A state found only in the step
-	 * set is one of the latter.
+	 * an older context parked on this row, equal or dominating.  A state
+	 * found only in the step set is one of the latter.
 	 */
-	entry = nfa_set_entry(&winstate->nfaSeen, state->stateNo, &array);
-	if (nfa_set_test_and_add(&winstate->nfaSeen, array, entry, RPR_SEEN_CTX,
-							 state->stateNo))
+	entry = nfa_set_entry(&winstate->nfaSeen, state->stateNo, true, &array);
+	if (nfa_leaf_test_and_set(nfa_set_way_leaf(&winstate->nfaSeen, array,
+											   entry, RPR_SEEN_CTX, true),
+							  state->stateNo))
 		duplicate = true;
-	else if (winstate->rpPattern->isMergeable &&
-			 nfa_set_test_and_add(&winstate->nfaSeen, array, entry,
-								  RPR_SEEN_STEP, state->stateNo))
+	else if (winstate->rpPattern->isMergeable)
 	{
-		duplicate = true;
-		ctx->lostToOlder = true;
+		if (nfa_leaf_test_and_set(nfa_set_way_leaf(&winstate->nfaSeen, array,
+												   entry, RPR_SEEN_STEP, true),
+								  state->stateNo))
+			duplicate = true;
+		else if (winstate->rpPattern->hasDominance && nfa_dom_dominated(winstate, state))
+			dominated = true;
+		if (duplicate || dominated)
+			ctx->lostToOlder = true;
 	}
 
-	if (duplicate)
+	if (duplicate || dominated)
 	{
 		/* The existing state has better lexical order; discard the new one */
 		nfa_state_free(winstate, state);
-		winstate->nfaStatesMerged++;
+		if (dominated)
+			winstate->nfaStatesDominated++;
+		else
+			winstate->nfaStatesMerged++;
 		return;
 	}
 
@@ -874,10 +997,21 @@ nfa_prune_skipped_contexts(WindowAggState *winstate, RPRNFAContext *ctx)
 		int64		skippedLen;
 
 		Assert(nextCtx->matchStartRow > ctx->matchStartRow);
-		Assert(nextCtx->lastProcessedRow >= nextCtx->matchStartRow);
 
-		skippedLen = nextCtx->lastProcessedRow - nextCtx->matchStartRow + 1;
-		nfa_record_context_skipped(winstate, skippedLen);
+		/*
+		 * A context can be left with no states before its first row, all
+		 * dominated in its initial advance; it counts as merged.
+		 */
+		if (nextCtx->lastProcessedRow >= nextCtx->matchStartRow)
+		{
+			skippedLen = nextCtx->lastProcessedRow - nextCtx->matchStartRow + 1;
+			nfa_record_context_skipped(winstate, skippedLen);
+		}
+		else
+		{
+			Assert(nextCtx->lostToOlder);
+			winstate->nfaContextsMerged++;
+		}
 
 		ExecRPRFreeContext(winstate, nextCtx);
 	}
@@ -1684,6 +1818,9 @@ nfa_advance(WindowAggState *winstate, RPRNFAContext *ctx, int64 currentPos)
 	}
 	if (ctx->states == NULL && ctx->matchedState == NULL)
 		winstate->nfaMaybeDead = true;
+
+	if (winstate->rpPattern->hasDominance)
+		nfa_dom_register(winstate, ctx);
 }
 
 /*
@@ -1734,16 +1871,21 @@ nfa_invalidate_dependent_vars(WindowAggState *winstate, RPRNFAContext *ctx,
 /*
  * ExecRPRInitStates
  *
- * Set up the sets that detect states already reached.
+ * Set up the sets that detect states already reached or dominated.
  */
 void
 ExecRPRInitStates(WindowAggState *winstate)
 {
 	RPRPattern *pattern = winstate->rpPattern;
 
+	Assert(pattern->numStates > 0);
+
 	/* The step way is used only when the pattern is mergeable */
 	nfa_set_init(&winstate->nfaSeen, pattern->numStates,
-				 pattern->isMergeable ? 2 : 1);
+				 RPR_SET_LEAF_STATES, pattern->isMergeable ? 2 : 1);
+	if (pattern->hasDominance)
+		nfa_set_init(&winstate->nfaDomBest, pattern->numStates,
+					 RPR_MAP_LEAF_KEYS, 1);
 	winstate->nfaStepRow = PG_INT64_MIN;
 	winstate->nfaStatesTail = NULL;
 }
@@ -2038,6 +2180,8 @@ ExecRPRCleanupDeadContexts(WindowAggState *winstate, RPRNFAContext *excludeCtx)
 			ExecRPRRecordContextFailure(winstate,
 										ctx->lastProcessedRow - ctx->matchStartRow + 1);
 		}
+		else if (ctx->lostToOlder)
+			winstate->nfaContextsMerged++;	/* emptied in its initial advance */
 
 		ExecRPRFreeContext(winstate, ctx);
 	}

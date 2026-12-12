@@ -623,7 +623,10 @@ _readRPRPattern(ReadNodeContext *ctx)
 					jump;
 		unsigned int flags;		/* written with %u, unlike the others */
 
-		/* Parse "(varId depth flags min max next jump base radix)" */
+		/*
+		 * Parse "(varId depth flags min max next jump base radix domWeight
+		 * domRadix)"
+		 */
 		token = pg_strtok(ctx, &length);
 		varId = atoi(token);
 		token = pg_strtok(ctx, &length);
@@ -641,6 +644,8 @@ _readRPRPattern(ReadNodeContext *ctx)
 		token = pg_strtok(ctx, &length);
 		elem->base = strtoi64(token, NULL, 10);
 		readRPRDivisor(ctx, &elem->radix);
+		readRPRDivisor(ctx, &elem->domWeight);
+		readRPRDivisor(ctx, &elem->domRadix);
 		token = pg_strtok(ctx, &length);	/* get ')' */
 		if (token == NULL || token[0] != ')')
 			elog(ERROR, "unterminated element in RPRPattern");
@@ -664,6 +669,7 @@ _readRPRPattern(ReadNodeContext *ctx)
 
 	READ_INT64_FIELD(numStates);
 	READ_BOOL_FIELD(isMergeable);
+	READ_BOOL_FIELD(hasDominance);
 
 	READ_DONE();
 }
