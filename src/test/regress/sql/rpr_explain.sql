@@ -11,7 +11,7 @@
 --   - NFA States: peak, total, merged
 --   - NFA Contexts: peak, total, pruned
 --   - NFA: matched (len min/max/avg), mismatched (len min/max/avg)
---   - NFA: absorbed (len min/max/avg), skipped (len min/max/avg)
+--   - NFA: skipped (len min/max/avg)
 --   - Pattern deparse formatting
 --   - Multiple output formats (text, JSON, XML)
 --
@@ -650,11 +650,10 @@ WINDOW w AS (
 );');
 
 -- ============================================================
--- Context Statistics Tests (peak, total, pruned + absorbed/skipped)
--- ============================================================
+-- Context Statistics Tests (peak, total, pruned + skipped)
 
--- Context absorption with unbounded quantifier at start
-CREATE VIEW rpr_ev_ctx_absorb_unbounded AS
+-- Unbounded quantifier at start
+CREATE VIEW rpr_ev_ctx_overlap_unbounded AS
 SELECT count(*) OVER w
 FROM generate_series(1, 50) AS s(v)
 WINDOW w AS (
@@ -663,7 +662,7 @@ WINDOW w AS (
     PATTERN (A+ B)
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_unbounded'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_overlap_unbounded'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -675,10 +674,10 @@ WINDOW w AS (
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0
 );');
 
--- Bare unbounded quantifier: A+ absorbs redundant contexts
--- min=1 commits no match until the run ends,
--- so newer contexts absorb in-progress
-CREATE VIEW rpr_ev_ctx_absorb_plus AS
+-- Bare unbounded quantifier: A+
+-- min=1 commits no match until the run ends, so the newer contexts are
+-- still in progress when it does
+CREATE VIEW rpr_ev_ctx_overlap_plus AS
 SELECT count(*) OVER w
 FROM generate_series(1, 10) AS s(v)
 WINDOW w AS (
@@ -687,7 +686,7 @@ WINDOW w AS (
     PATTERN (A+)
     DEFINE A AS v > 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_plus'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_overlap_plus'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -699,10 +698,10 @@ WINDOW w AS (
     DEFINE A AS v > 0
 );');
 
--- Bare min=0 quantifier: A* is skipped, not absorbed
--- min=0 commits an empty match at creation,
--- so SKIP (not absorption) removes them
-CREATE VIEW rpr_ev_ctx_absorb_star AS
+-- Bare min=0 quantifier: A*
+-- min=0 commits an empty match at creation, so SKIP removes the newer
+-- contexts
+CREATE VIEW rpr_ev_ctx_overlap_star AS
 SELECT count(*) OVER w
 FROM generate_series(1, 10) AS s(v)
 WINDOW w AS (
@@ -711,7 +710,7 @@ WINDOW w AS (
     PATTERN (A*)
     DEFINE A AS v > 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_star'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_overlap_star'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -723,8 +722,8 @@ WINDOW w AS (
     DEFINE A AS v > 0
 );');
 
--- No absorption - bounded quantifier
-CREATE VIEW rpr_ev_ctx_no_absorb AS
+-- Bounded quantifier
+CREATE VIEW rpr_ev_ctx_bounded AS
 SELECT count(*) OVER w
 FROM generate_series(1, 50) AS s(v)
 WINDOW w AS (
@@ -733,7 +732,7 @@ WINDOW w AS (
     PATTERN (A{2,4} B)
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_no_absorb'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_bounded'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -768,7 +767,7 @@ WINDOW w AS (
 );');
 
 -- Unbounded group followed by a trailing element
-CREATE VIEW rpr_ev_ctx_absorb_group AS
+CREATE VIEW rpr_ev_ctx_overlap_group AS
 SELECT count(*) OVER w
 FROM generate_series(1, 100) AS s(v)
 WINDOW w AS (
@@ -777,7 +776,7 @@ WINDOW w AS (
     PATTERN ((A B)+ C)
     DEFINE A AS v % 3 = 1, B AS v % 3 = 2, C AS v % 3 = 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_group'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_overlap_group'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -789,10 +788,10 @@ WINDOW w AS (
     DEFINE A AS v % 3 = 1, B AS v % 3 = 2, C AS v % 3 = 0
 );');
 
--- Fixed-length group absorption: (A B B)+ C
--- B B merged to B{2}; absorbable with fixed-length check
+-- Fixed-length group: (A B B)+ C
+-- B B merged to B{2}
 -- step_size=3 (A + B + B); v % 7 cycle gives 2 iterations per match
-CREATE VIEW rpr_ev_ctx_absorb_fixedvar AS
+CREATE VIEW rpr_ev_ctx_overlap_fixedvar AS
 SELECT count(*) OVER w
 FROM generate_series(1, 70) AS s(v)
 WINDOW w AS (
@@ -801,7 +800,7 @@ WINDOW w AS (
     PATTERN ((A B B)+ C)
     DEFINE A AS v % 7 IN (1, 4), B AS v % 7 IN (2, 3, 5, 6), C AS v % 7 = 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_fixedvar'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_overlap_fixedvar'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -813,9 +812,9 @@ WINDOW w AS (
     DEFINE A AS v % 7 IN (1, 4), B AS v % 7 IN (2, 3, 5, 6), C AS v % 7 = 0
 );');
 
--- Nested fixed-length group absorption: (A (B C){2} D)+ E
+-- Nested fixed-length group: (A (B C){2} D)+ E
 -- step_size = 1 + (1+1)*2 + 1 = 6; v % 13 cycle gives 2 iterations + E
-CREATE VIEW rpr_ev_ctx_absorb_nested AS
+CREATE VIEW rpr_ev_ctx_overlap_nested AS
 SELECT count(*) OVER w
 FROM generate_series(1, 65) AS s(v)
 WINDOW w AS (
@@ -826,7 +825,7 @@ WINDOW w AS (
            C AS v % 13 IN (3, 5, 9, 11), D AS v % 13 IN (6, 12),
            E AS v % 13 = 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_nested'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_overlap_nested'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -840,9 +839,9 @@ WINDOW w AS (
            E AS v % 13 = 0
 );');
 
--- Doubly nested fixed-length group absorption: (A ((B C{3}){2} D){2} E)+ F
+-- Doubly nested fixed-length group: (A ((B C{3}){2} D){2} E)+ F
 -- step_size = 1 + ((1+3)*2+1)*2 + 1 = 20; v % 41 cycle gives 2 iterations + F
-CREATE VIEW rpr_ev_ctx_absorb_deep AS
+CREATE VIEW rpr_ev_ctx_overlap_deep AS
 SELECT count(*) OVER w
 FROM generate_series(1, 82) AS s(v)
 WINDOW w AS (
@@ -857,7 +856,7 @@ WINDOW w AS (
            E AS v % 41 IN (20, 40),
            F AS v % 41 = 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_deep'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_overlap_deep'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -875,10 +874,10 @@ WINDOW w AS (
            F AS v % 41 = 0
 );');
 
--- 3-level END chain absorption: ((A (B C){2}){2})+
+-- 3-level END chain: ((A (B C){2}){2})+
 -- step_size = (1 + (1+1)*2) * 2 = 10; v % 21 cycle gives 2 iterations
--- END chain: END(BC{2}) -> END(A..{2}) -> END(+, ABSORBABLE)
-CREATE VIEW rpr_ev_ctx_absorb_endchain AS
+-- END chain: END(BC{2}) -> END(A..{2}) -> END(+)
+CREATE VIEW rpr_ev_ctx_overlap_endchain AS
 SELECT count(*) OVER w
 FROM generate_series(1, 42) AS s(v)
 WINDOW w AS (
@@ -889,7 +888,7 @@ WINDOW w AS (
            B AS v % 21 IN (2, 4, 7, 9, 12, 14, 17, 19),
            C AS v % 21 IN (3, 5, 8, 10, 13, 15, 18, 20)
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_endchain'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_overlap_endchain'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -903,10 +902,9 @@ WINDOW w AS (
            C AS v % 21 IN (3, 5, 8, 10, 13, 15, 18, 20)
 );');
 
--- No absorption when DEFINE uses FIRST (match_start-dependent)
--- Same pattern as rpr_ev_ctx_absorb_unbounded but with FIRST in DEFINE.
--- Compare: absorbed count should be 0 here vs >0 above.
-CREATE VIEW rpr_ev_ctx_no_absorb_first AS
+-- DEFINE uses FIRST (match_start-dependent)
+-- Same pattern as rpr_ev_ctx_overlap_unbounded but with FIRST in DEFINE.
+CREATE VIEW rpr_ev_ctx_define_first AS
 SELECT count(*) OVER w
 FROM generate_series(1, 50) AS s(v)
 WINDOW w AS (
@@ -915,7 +913,7 @@ WINDOW w AS (
     PATTERN (A+ B)
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0 AND v > FIRST(v)
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_no_absorb_first'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_define_first'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -927,11 +925,10 @@ WINDOW w AS (
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0 AND v > FIRST(v)
 );');
 
--- Absorption preserved when DEFINE uses only LAST without offset
--- LAST(v) is match_start-independent (always currentpos), so absorption
--- remains active.  Compare: absorbed count should be >0, like
--- rpr_ev_ctx_absorb_unbounded above.
-CREATE VIEW rpr_ev_ctx_absorb_last AS
+-- DEFINE uses only LAST without offset
+-- LAST(v) is match_start-independent (always currentpos).  Compare with
+-- rpr_ev_ctx_overlap_unbounded above.
+CREATE VIEW rpr_ev_ctx_define_last AS
 SELECT count(*) OVER w
 FROM generate_series(1, 50) AS s(v)
 WINDOW w AS (
@@ -940,7 +937,7 @@ WINDOW w AS (
     PATTERN (A+ B)
     DEFINE A AS v % 5 <> 0, B AS LAST(v) % 5 = 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_last'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_define_last'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -952,8 +949,8 @@ WINDOW w AS (
     DEFINE A AS v % 5 <> 0, B AS LAST(v) % 5 = 0
 );');
 
--- No absorption with compound PREV(FIRST()) (match_start-dependent)
-CREATE VIEW rpr_ev_ctx_no_absorb_compound AS
+-- Compound PREV(FIRST()) (match_start-dependent)
+CREATE VIEW rpr_ev_ctx_define_compound AS
 SELECT count(*) OVER w
 FROM generate_series(1, 50) AS s(v)
 WINDOW w AS (
@@ -973,10 +970,8 @@ WINDOW w AS (
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0 AND PREV(FIRST(v), 1) IS NOT NULL
 );');
 
--- Variable-length group body absorption: (A+ B)+ C
--- Body is not fixed-length, so the leading A+ is the comparison point
--- (Case 3); the group's own END gets no flag.
-CREATE VIEW rpr_ev_ctx_absorb_group_greedy AS
+-- Variable-length group body: (A+ B)+ C
+CREATE VIEW rpr_ev_ctx_overlap_group_greedy AS
 SELECT count(*) OVER w
 FROM generate_series(1, 50) AS s(v)
 WINDOW w AS (
@@ -985,7 +980,7 @@ WINDOW w AS (
     PATTERN ((A+ B)+ C)
     DEFINE A AS v % 10 NOT IN (0, 9), B AS v % 10 = 9, C AS v % 10 = 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_group_greedy'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_overlap_group_greedy'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -997,10 +992,9 @@ WINDOW w AS (
     DEFINE A AS v % 10 NOT IN (0, 9), B AS v % 10 = 9, C AS v % 10 = 0
 );');
 
--- No absorption when the enclosing group is reluctant: (A+ B)+? C
+-- Reluctant enclosing group: (A+ B)+? C
 -- Same body, DEFINE and rows as above; only the group quantifier differs.
--- Compare: absorbed count 0 and no marker on a+, vs >0 and a+# above.
-CREATE VIEW rpr_ev_ctx_no_absorb_reluctant_group AS
+CREATE VIEW rpr_ev_ctx_reluctant_group AS
 SELECT count(*) OVER w
 FROM generate_series(1, 50) AS s(v)
 WINDOW w AS (
@@ -1009,7 +1003,7 @@ WINDOW w AS (
     PATTERN ((A+ B)+? C)
     DEFINE A AS v % 10 NOT IN (0, 9), B AS v % 10 = 9, C AS v % 10 = 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_no_absorb_reluctant_group'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_reluctant_group'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -1022,10 +1016,10 @@ WINDOW w AS (
 );');
 
 -- A fixed count leaves reluctance nothing to decide, so (A+ B){2}? is
--- normalized to (A+ B){2} and absorbs where the unbounded (A+ B)+? above
--- does not.  The two spellings below have to report the same marker and the
--- same absorbed count as each other; that is what the normalization buys.
-CREATE VIEW rpr_ev_ctx_absorb_fixed_greedy AS
+-- normalized to (A+ B){2}.  The two spellings below have to report the same
+-- pattern and the same counters as each other; that is what the
+-- normalization buys.
+CREATE VIEW rpr_ev_ctx_fixed_greedy AS
 SELECT count(*) OVER w
 FROM generate_series(1, 50) AS s(v)
 WINDOW w AS (
@@ -1034,7 +1028,7 @@ WINDOW w AS (
     PATTERN ((A+ B){2})
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_fixed_greedy'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_fixed_greedy'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -1046,7 +1040,7 @@ WINDOW w AS (
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0
 );');
 
-CREATE VIEW rpr_ev_ctx_absorb_fixed_reluctant AS
+CREATE VIEW rpr_ev_ctx_fixed_reluctant AS
 SELECT count(*) OVER w
 FROM generate_series(1, 50) AS s(v)
 WINDOW w AS (
@@ -1055,7 +1049,7 @@ WINDOW w AS (
     PATTERN ((A+ B){2}?)
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_fixed_reluctant'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_fixed_reluctant'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -1067,10 +1061,10 @@ WINDOW w AS (
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0
 );');
 
--- Alternation, non-absorbable branch match survives absorption: A+ B | C
--- The dominating A+ run absorbs redundant contexts, but the recorded C matches
--- are not absorbable, so they survive (2 matched, not 0)
-CREATE VIEW rpr_ev_ctx_absorb_alt_nonabsorb AS
+-- Alternation, a branch match beside an unfinished run: A+ B | C
+-- The A+ run never completes, but the recorded C matches are kept (2 matched,
+-- not 0)
+CREATE VIEW rpr_ev_ctx_alt_branch_beside_run AS
 WITH d(id, flags) AS (
     VALUES (1, ARRAY['A']), (2, ARRAY['A', 'C']), (3, ARRAY['A']),
            (4, ARRAY['A']), (5, ARRAY['A', 'C']), (6, ARRAY['A']))
@@ -1083,7 +1077,7 @@ WINDOW w AS (
     PATTERN (A+ B | C)
     DEFINE A AS 'A' = ANY(flags), B AS 'B' = ANY(flags), C AS 'C' = ANY(flags)
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_alt_nonabsorb'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_alt_branch_beside_run'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 WITH d(id, flags) AS (
@@ -1099,10 +1093,10 @@ WINDOW w AS (
     DEFINE A AS ''A'' = ANY(flags), B AS ''B'' = ANY(flags), C AS ''C'' = ANY(flags)
 );');
 
--- Alternation, both branches absorbable: A+ C | B+
--- A+ C never completes (C absent) so its A+ run absorbs redundant contexts;
--- the finalized B+ matches on the other branch survive (2 matched, not 0)
-CREATE VIEW rpr_ev_ctx_absorb_alt_both AS
+-- Alternation, both branches unbounded: A+ C | B+
+-- A+ C never completes (C absent); the finalized B+ matches on the other
+-- branch are kept (2 matched, not 0)
+CREATE VIEW rpr_ev_ctx_alt_both_unbounded AS
 WITH d(id, flags) AS (
     VALUES (1, ARRAY['A', 'B']), (2, ARRAY['A', 'B']), (3, ARRAY['A', 'B']),
            (4, ARRAY['A']), (5, ARRAY['A']), (6, ARRAY['A', 'B']),
@@ -1116,7 +1110,7 @@ WINDOW w AS (
     PATTERN (A+ C | B+)
     DEFINE A AS 'A' = ANY(flags), B AS 'B' = ANY(flags), C AS 'C' = ANY(flags)
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_absorb_alt_both'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_alt_both_unbounded'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 WITH d(id, flags) AS (
@@ -1441,10 +1435,10 @@ WINDOW w AS (
     DEFINE A AS v % 2 = 1, B AS v % 2 = 0
 )');
 
--- Absorbed contexts and a navigation, neither of which the case above emits,
--- so without this the XML spelling of the absorbed length group and of Nav
+-- Skipped contexts and a navigation, neither of which the case above emits,
+-- so without this the XML spelling of the skipped length group and of Nav
 -- Mark goes unchecked.
-CREATE VIEW rpr_ev_xml_absorb AS
+CREATE VIEW rpr_ev_xml_skip_nav AS
 SELECT count(*) OVER w
 FROM generate_series(1, 100) AS s(v)
 WINDOW w AS (
@@ -1453,7 +1447,7 @@ WINDOW w AS (
     PATTERN (A+ B+)
     DEFINE A AS v % 10 <> 0 AND PREV(v) IS NOT NULL, B AS v % 10 = 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_xml_absorb'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_xml_skip_nav'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT XML)
 SELECT count(*) OVER w
@@ -1985,8 +1979,8 @@ WINDOW w AS (
     DEFINE A AS v % 2 = 1, B AS v % 2 = 0
 );');
 
--- Large dataset with absorption
-CREATE VIEW rpr_ev_perf_large_absorb AS
+-- Large dataset with an unbounded pattern
+CREATE VIEW rpr_ev_perf_large_overlap AS
 SELECT count(*) OVER w
 FROM generate_series(1, 1000) AS s(v)
 WINDOW w AS (
@@ -1995,7 +1989,7 @@ WINDOW w AS (
     PATTERN (A+ B)
     DEFINE A AS v % 100 <> 0, B AS v % 100 = 0
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_perf_large_absorb'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_perf_large_overlap'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w
@@ -2210,8 +2204,8 @@ WINDOW w AS (
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0
 );');
 
--- Verify context count with known absorption
-CREATE VIEW rpr_ev_reg_ctx_absorb AS
+-- Verify the context counts
+CREATE VIEW rpr_ev_reg_ctx_overlap AS
 SELECT count(*) OVER w
 FROM generate_series(1, 30) AS s(v)
 WINDOW w AS (
@@ -2220,7 +2214,7 @@ WINDOW w AS (
     PATTERN (A+ B C)
     DEFINE A AS v % 10 IN (1,2,3,4,5,6,7), B AS v % 10 = 8, C AS v % 10 = 9
 );
-SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_reg_ctx_absorb'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_reg_ctx_overlap'), E'\n')) AS line WHERE line ~ 'PATTERN';
 SELECT rpr_explain_filter('
 EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT count(*) OVER w

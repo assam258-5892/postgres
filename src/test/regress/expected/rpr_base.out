@@ -18,8 +18,8 @@
 --
 -- Planner Layer:
 --   Pattern Optimization Tests
---   Absorption Flag Display Tests
---   Absorption Analysis Tests
+--   Pattern Display Tests
+--   Overlapping Context Tests
 --   Edge Case Tests
 --   Optimization Fallback Tests
 --   Planner Integration Tests
@@ -6737,13 +6737,13 @@ FROM (VALUES
 ------------------------------------------------------------------------------------------------------------
  WindowAgg
    Window: w3 AS (ORDER BY "*VALUES*".column1 ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a*# | b*# | c)+
+   Pattern: (a* | b* | c)+
    ->  WindowAgg
          Window: w2 AS (ORDER BY "*VALUES*".column1 ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-         Pattern: (a | b*# | c)
+         Pattern: (a | b* | c)
          ->  WindowAgg
                Window: w1 AS (ORDER BY "*VALUES*".column1 ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-               Pattern: (a*# | b*# | c)
+               Pattern: (a* | b* | c)
                ->  Sort
                      Sort Key: "*VALUES*".column1
                      ->  Values Scan on "*VALUES*"
@@ -6755,7 +6755,7 @@ FROM (VALUES
 -----------------------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY "*VALUES*".column1 ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a*# | a)
+   Pattern: (a* | a)
    ->  Sort
          Sort Key: "*VALUES*".column1
          ->  Values Scan on "*VALUES*"
@@ -7613,7 +7613,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a+#
+   Pattern: a+
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -7629,7 +7629,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a{2,}#
+   Pattern: a{2,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -7647,7 +7647,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a{2147483646,}#
+   Pattern: a{2147483646,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -7678,7 +7678,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~){2,}#
+   Pattern: (a b){2,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -7694,7 +7694,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~){3,}#
+   Pattern: (a b){3,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -7713,7 +7713,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~){2147483646,}#
+   Pattern: (a b){2147483646,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -7728,7 +7728,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~){2,}#
+   Pattern: (a b){2,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -7743,7 +7743,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~){3,}#
+   Pattern: (a b){3,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -7996,7 +7996,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a{2}~){2,}#
+   Pattern: (a{2}){2,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8012,7 +8012,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a{2,}#
+   Pattern: a{2,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8028,7 +8028,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a+#
+   Pattern: a+
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8093,7 +8093,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a*#
+   Pattern: a*
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8108,7 +8108,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a*#
+   Pattern: a*
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8123,7 +8123,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a+#
+   Pattern: a+
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8139,7 +8139,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a{3,}#
+   Pattern: a{3,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8154,7 +8154,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a{6,}#
+   Pattern: a{6,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8170,7 +8170,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a{2,}#
+   Pattern: a{2,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8297,7 +8297,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a{2,}#
+   Pattern: a{2,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8345,7 +8345,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~)+# (a b c)+
+   Pattern: (a b)+ (a b c)+
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8360,7 +8360,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~){2,}#
+   Pattern: (a b){2,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8375,7 +8375,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~){2,}#
+   Pattern: (a b){2,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8391,7 +8391,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~){3,}# c
+   Pattern: (a b){3,} c
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8459,7 +8459,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a+# b* c?){2,}
+   Pattern: (a+ b* c?){2,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -8957,7 +8957,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a*#
+   Pattern: a*
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -9060,22 +9060,6 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
          ->  Seq Scan on rpr_plan
 (6 rows)
 
--- Reluctant optimization bypass: absorption flags
--- A+? with SKIP PAST LAST ROW - no absorption markers (greedy A+ gets a+#)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A+?) DEFINE A AS val > 0);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a+?
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
 -- Duplicate GROUP removal: ((A | B)+ | (A | B)+) -> (a | b)+
 EXPLAIN (COSTS OFF)
 SELECT COUNT(*) OVER w FROM rpr_plan
@@ -9100,7 +9084,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a+#
+   Pattern: a+
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -9115,7 +9099,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a{7,}#
+   Pattern: a{7,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -9131,7 +9115,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~){5,}#
+   Pattern: (a b){5,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -9163,7 +9147,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a+#
+   Pattern: a+
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -9214,301 +9198,16 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: ((a+# b | c) d | a b c)
+   Pattern: ((a+ b | c) d | a b c)
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
 (6 rows)
 
 -- ============================================================
--- Absorption Flag Display Tests
+-- Pattern Display Tests
 -- ============================================================
--- Tests absorption marker display in EXPLAIN output
--- Markers: ~ = branch element, # = comparison point
--- Simple VAR: A+ -> a+# (comparison point)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A+) DEFINE A AS val > 0);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a+#
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- GROUP unbounded: (A B)+ -> (a~ b~)+# (branch + comparison)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A B)+) DEFINE A AS val <= 50, B AS val > 50);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~)+#
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- ALT both absorbable: A+ | B+ -> (a+# | b+#)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ | B+) DEFINE A AS val <= 50, B AS val > 50);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a+# | b+#)
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- ALT one absorbable: A+ | B -> (a+# | b)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ | B) DEFINE A AS val <= 50, B AS val > 50);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a+# | b)
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- Sequence with absorbable start: A+ B -> a+# b
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS val <= 50, B AS val > 50);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a+# b
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- Complex nested: ((A+ B) | C) D | A B C - deeply nested ALT
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (((A+ B) | C) D | A B C)
-             DEFINE A AS val <= 30, B AS val <= 60, C AS val <= 80, D AS val > 80);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: ((a+# b | c) d | a b c)
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- ALT branch tail not over-marked: A | (B C)+ (D E)+ -> (a | (b~ c~)+# (d e)+)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A | (B C)+ (D E)+)
-             DEFINE A AS val <= 20, B AS val <= 40, C AS val <= 60, D AS val <= 80, E AS val > 80);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a | (b~ c~)+# (d e)+)
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- Nested unbounded: (A+ | B)+ -> (a+# | b)+ (first iteration absorbable)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A+ | B)+)
-             DEFINE A AS val <= 50, B AS val > 50);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a+# | b)+
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- ALT inside unbounded GROUP: (A+ B | A B)* -> (a+# b | a b)*
--- (first iteration absorbable)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A+ B | A B)*)
-             DEFINE A AS val <= 50, B AS val > 50);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a+# b | a b)*
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- Fixed-length group absorbable: (A{2} B{3})+ -> (a{2}~ b{3}~)+#
--- All children have min == max, equivalent to unrolling to {1,1}
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A{2} B{3})+)
-             DEFINE A AS val <= 50, B AS val > 50);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a{2}~ b{3}~)+#
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- Nested fixed-length group: (A (B C){2} D)+ -> absorbable
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A (B C){2} D)+)
-             DEFINE A AS val <= 20, B AS val <= 40, C AS val <= 60, D AS val > 60);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ (b~ c~){2}~ d~)+#
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- Nested fixed-length with inner quantifier: ((A{2} B{3}){2})+ -> absorbable
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (((A{2} B{3}){2})+)
-             DEFINE A AS val <= 50, B AS val > 50);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: ((a{2}~ b{3}~){2}~)+#
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- Non-absorbable fixed-length: (A B{2,5})+ -> no markers (min != max)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A B{2,5})+)
-             DEFINE A AS val <= 50, B AS val > 50);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a b{2,5})+
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- Non-absorbable fixed-length: (A B?)+ -> no markers (min != max)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A B?)+)
-             DEFINE A AS val <= 50, B AS val > 50);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a b?)+
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- Non-absorbable (unbounded not at start): A B+ -> a b+ (no markers)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A B+) DEFINE A AS val <= 50, B AS val > 50);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a b+
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- Non-absorbable (no unbounded branch):
--- (A | B){2,} -> (a | b){2,} (no markers)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A | B){2,}) DEFINE A AS val <= 50, B AS val > 50);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a | b){2,}
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- Non-absorbable (SKIP TO NEXT ROW): A+ -> a+ (no markers)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP TO NEXT ROW PATTERN (A+) DEFINE A AS val > 0);
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a+
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- Non-absorbable (limited frame): A+ -> a+ (no markers)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND 10 FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A+) DEFINE A AS val > 0);
-                                    QUERY PLAN                                    
-----------------------------------------------------------------------------------
- WindowAgg
-   Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND '10'::bigint FOLLOWING)
-   Pattern: a+
-   ->  Sort
-         Sort Key: id
-         ->  Seq Scan on rpr_plan
-(6 rows)
-
--- A marker on a quoted variable name lands outside the closing quote: a
--- keyword name takes the comparison point, "select"+ -> "select"+#
+-- A keyword variable name keeps its quotes: "select"+ B -> "select"+ b
 EXPLAIN (COSTS OFF)
 SELECT COUNT(*) OVER w FROM rpr_plan
 WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -9518,14 +9217,13 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: "select"+# b
+   Pattern: "select"+ b
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
 (6 rows)
 
--- The same for the branch marker, on a name quoted for its space:
--- ("My Var" A)+ -> ("My Var"~ a~)+#
+-- The same for a name quoted for its space: ("My Var" A)+ -> ("My Var" a)+
 EXPLAIN (COSTS OFF)
 SELECT COUNT(*) OVER w FROM rpr_plan
 WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -9535,7 +9233,7 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: ("My Var"~ a~)+# b
+   Pattern: ("My Var" a)+ b
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_plan
@@ -9561,10 +9259,11 @@ WINDOW w AS (
 (6 rows)
 
 -- ============================================================
--- Absorption Analysis Tests
+-- Overlapping Context Tests
 -- ============================================================
--- Tests context absorption optimization (O(n^2) -> O(n))
--- Simple Absorbable Pattern: A+ B
+-- Patterns where a context started on a later row reaches the same states
+-- as an earlier one
+-- Unbounded VAR first: A+ B
 -- Pattern starts with unbounded VAR
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
@@ -9589,7 +9288,7 @@ WINDOW w AS (
  10 | 100 |   0
 (10 rows)
 
--- Absorbable GROUP Pattern: (A B)+ C
+-- Unbounded GROUP first: (A B)+ C
 -- Pattern starts with unbounded GROUP
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
@@ -9614,7 +9313,7 @@ WINDOW w AS (
  10 | 100 |   0
 (10 rows)
 
--- Non-Absorbable: Unbounded Not at Start
+-- Unbounded Not at Start
 -- Pattern: A B+ (unbounded not at start)
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
@@ -9639,8 +9338,8 @@ WINDOW w AS (
  10 | 100 |   0
 (10 rows)
 
--- ALT with Absorbable Branches
--- Pattern: (A+ | B+) C - both branches absorbable
+-- ALT with Unbounded Branches
+-- Pattern: (A+ | B+) C
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
 WINDOW w AS (
@@ -9665,7 +9364,7 @@ WINDOW w AS (
 (10 rows)
 
 -- ALT with Mixed Branches
--- Pattern: (A+ | B C)+ - only first branch absorbable
+-- Pattern: (A+ | B C)+ - only the first branch is unbounded
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
 WINDOW w AS (
@@ -9689,7 +9388,7 @@ WINDOW w AS (
  10 | 100 |   0
 (10 rows)
 
--- Non-Absorbable: ALT Inside GROUP
+-- ALT Inside GROUP
 -- Pattern: (A | B){2,} - ALT inside unbounded GROUP
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
@@ -9714,8 +9413,8 @@ WINDOW w AS (
  10 | 100 |   0
 (10 rows)
 
--- Nested Unbounded: only the inner GROUP is absorbable
--- Pattern: ((A B)+ C)+ - inner (A B)+ absorbable on the first iteration
+-- Nested Unbounded GROUPs
+-- Pattern: ((A B)+ C)+
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
 WINDOW w AS (
@@ -9739,7 +9438,7 @@ WINDOW w AS (
  10 | 100 |   0
 (10 rows)
 
--- Non-Absorbable: Unbounded Element Inside GROUP
+-- Unbounded Element Inside GROUP
 -- Pattern: (A B+){2,} - unbounded inside GROUP
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
@@ -9764,8 +9463,7 @@ WINDOW w AS (
  10 | 100 |   0
 (10 rows)
 
--- Runtime Conditions: SKIP TO NEXT ROW
--- Absorption disabled with SKIP TO NEXT ROW
+-- SKIP TO NEXT ROW: every row starts its own match
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
 WINDOW w AS (
@@ -9789,8 +9487,7 @@ WINDOW w AS (
  10 | 100 |   0
 (10 rows)
 
--- Runtime Conditions: Limited Frame
--- Absorption disabled with limited frame end
+-- Limited Frame: a match cannot run past the frame end
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
 WINDOW w AS (
@@ -9814,10 +9511,10 @@ WINDOW w AS (
  10 | 100 |   0
 (10 rows)
 
--- ALT Non-Absorbable Branch Match: A+ B | C
--- C match on the non-absorbable branch (id=2, id=5) must survive absorption of
--- the dominating A+ run, which never completes a match (B is never present)
-WITH test_nonabsorbable_branch AS (
+-- ALT Branch Match Beside an Unfinished Run: A+ B | C
+-- The C matches (id=2, id=5) are kept although the A+ run that started
+-- earlier never completes a match (B is never present)
+WITH test_branch_beside_run AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['A', 'C']),
@@ -9830,7 +9527,7 @@ WITH test_nonabsorbable_branch AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_nonabsorbable_branch
+FROM test_branch_beside_run
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -9929,11 +9626,10 @@ WINDOW w AS (
  10 | 100 |   0
 (10 rows)
 
--- ALT Both Branches Absorbable: A+ C | B+
--- A+ C never completes (C absent) so its A+ run keeps expanding and dominates;
--- a finalized B+ match on the other branch
--- (id=1, id=6) must survive absorption
-WITH test_absorbable_branches AS (
+-- ALT Both Branches Unbounded: A+ C | B+
+-- A+ C never completes (C absent), so its A+ run keeps going; the finalized
+-- B+ match on the other branch (id=1, id=6) is kept
+WITH test_unbounded_branches AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A', 'B']),
         (2, ARRAY['A', 'B']),
@@ -9949,7 +9645,7 @@ WITH test_absorbable_branches AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_absorbable_branches
+FROM test_unbounded_branches
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -10243,7 +9939,7 @@ WINDOW w AS (
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a{2000000000,}#){2000000000,}
+   Pattern: (a{2000000000,}){2000000000,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_fallback
@@ -10284,7 +9980,7 @@ WINDOW w AS (
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a{1073741824,}# a{1073741823,}
+   Pattern: a{1073741824,} a{1073741823,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_fallback
@@ -10305,7 +10001,7 @@ WINDOW w AS (
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a{1073741825,}# a{1073741823,}
+   Pattern: a{1073741825,} a{1073741823,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_fallback
@@ -10381,7 +10077,7 @@ WINDOW w AS (
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: a{2,}#
+   Pattern: a{2,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_fallback
@@ -10400,7 +10096,7 @@ WINDOW w AS (
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~){1073741824,}# (a b){1073741823,}
+   Pattern: (a b){1073741824,} (a b){1073741823,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_fallback
@@ -10477,7 +10173,7 @@ WINDOW w AS (
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~){2147483646,}#
+   Pattern: (a b){2147483646,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_fallback
@@ -10532,7 +10228,7 @@ WINDOW w AS (
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~){2147483646,}# a b
+   Pattern: (a b){2147483646,} a b
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_fallback
@@ -10550,7 +10246,7 @@ WINDOW w AS (
 -------------------------------------------------------------------------------
  WindowAgg
    Window: w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: (a~ b~){2147483646,}#
+   Pattern: (a b){2147483646,}
    ->  Sort
          Sort Key: id
          ->  Seq Scan on rpr_fallback
@@ -12278,7 +11974,7 @@ WINDOW w AS (ORDER BY a + b
  WindowAgg
    Output: ((a + b)), count(*) OVER w
    Window: w AS (ORDER BY ((rpr_gexp.a + rpr_gexp.b)) ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-   Pattern: x+#
+   Pattern: x+
    ->  Sort
          Output: ((a + b))
          Sort Key: ((rpr_gexp.a + rpr_gexp.b))

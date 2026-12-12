@@ -12,8 +12,8 @@
 --   control which pattern variables match at each row.
 --
 -- Test Coverage:
---   Basic NFA Flow (match->absorb->advance)
---   Absorption Optimization
+--   Basic NFA Flow (match->advance)
+--   Overlapping Contexts
 --   Context Lifecycle Management
 --   Advance Phase (Epsilon Transitions)
 --   Match Phase (Variable Matching)
@@ -29,7 +29,7 @@
 --   Frame Boundary Variations
 --   Special Partition Cases
 --   DEFINE Special Cases
---   Absorption Dynamic Flags
+--   Branches Ending at Different Rows
 --   Zero-Consumption Cycle Detection
 --   Standard Clause 7: Formal Pattern Matching Rules
 --
@@ -157,17 +157,15 @@ WINDOW w AS (
 );
 
 -- ============================================================
--- Absorption Optimization
--- ============================================================
+-- Overlapping Contexts
 
 -- Every test in this section uses SKIP PAST LAST ROW with an unbounded
--- frame, the only setting in which buildRPRPattern() enables absorption,
--- so absorbable shapes are really absorbed and the non-absorbable ones are
--- excluded by their structure rather than by the SKIP mode.
+-- frame, so a context started on a later row can reach the states of an
+-- earlier one.
 
--- Absorbable pattern (A+)
--- The contexts started at rows 2-4 are absorbed into row 1's; one match 1-4.
-WITH test_absorbable AS (
+-- Unbounded VAR (A+)
+-- Rows 2-4 start inside row 1's match; one match 1-4.
+WITH test_overlap_plus AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['A']),
@@ -179,7 +177,7 @@ WITH test_absorbable AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_absorbable
+FROM test_overlap_plus
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -189,10 +187,10 @@ WINDOW w AS (
         A AS 'A' = ANY(flags)
 );
 
--- Mixed absorbable/non-absorbable ((A+) | B)
--- Only the A+ branch is absorbable: rows 2-3 are absorbed into the 1-3
--- match, and the context of row 4 still matches through the B branch.
-WITH test_mixed_absorption AS (
+-- Mixed branches ((A+) | B)
+-- Rows 2-3 start inside the 1-3 match of the A+ branch, and the context of
+-- row 4 still matches through the B branch.
+WITH test_mixed_branches AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['A']),
@@ -204,7 +202,7 @@ WITH test_mixed_absorption AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_mixed_absorption
+FROM test_mixed_branches
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -215,9 +213,9 @@ WINDOW w AS (
         B AS 'B' = ANY(flags)
 );
 
--- State coverage (same elemIdx, different count)
--- A{2,} is absorbable: row 2's A state (count 1) is covered by row 1's
--- (count 2), even below the minimum, and likewise for row 3.
+-- Same element, different count: A{2,}
+-- Row 2's A state (count 1) runs one count behind row 1's (count 2), even
+-- below the minimum, and likewise for row 3.
 WITH test_state_coverage AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
@@ -241,11 +239,10 @@ WINDOW w AS (
         B AS 'B' = ANY(flags)
 );
 
--- Reluctant pattern (A+?) - not absorbable
--- Compare with greedy A+ above: the settings allow absorption, but a
--- reluctant quantifier is never absorbable, and each context stops at its
--- one-row minimum, so rows 1-4 each start their own match.
-WITH test_reluctant_absorption AS (
+-- Reluctant pattern (A+?)
+-- Compare with greedy A+ above: each context stops at its one-row minimum,
+-- so rows 1-4 each start their own match.
+WITH test_reluctant_plus_rows AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['A']),
@@ -257,7 +254,7 @@ WITH test_reluctant_absorption AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_reluctant_absorption
+FROM test_reluctant_plus_rows
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -267,10 +264,9 @@ WINDOW w AS (
         A AS 'A' = ANY(flags)
 );
 
--- Absorption with fixed suffix: A+ B
--- Rows 2-3 are absorbed while row 1 is still in A+; B then ends the 1-4
--- match, and row 4's context, starting inside it, is skipped.
-WITH test_absorb_suffix AS (
+-- Fixed suffix: A+ B
+-- B ends the 1-4 match, and the contexts started inside it end with it.
+WITH test_overlap_suffix AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['A']),
@@ -280,7 +276,7 @@ WITH test_absorb_suffix AS (
     ) AS t(id, flags)
 )
 SELECT id, flags, first_value(id) OVER w AS match_start, last_value(id) OVER w AS match_end
-FROM test_absorb_suffix
+FROM test_overlap_suffix
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -291,10 +287,9 @@ WINDOW w AS (
         B AS 'B' = ANY(flags)
 );
 
--- Per-branch absorption with ALT: B+ C | B+ D
--- Row 1's B+ states in both branches cover those of rows 2-3, which are
--- absorbed; the D branch ends the 1-4 match.
-WITH test_absorb_alt AS (
+-- Unbounded VAR in both branches: B+ C | B+ D
+-- The D branch ends the 1-4 match; the contexts of rows 2-4 end with it.
+WITH test_overlap_alt AS (
     SELECT * FROM (VALUES
         (1, ARRAY['B']),
         (2, ARRAY['B']),
@@ -304,7 +299,7 @@ WITH test_absorb_alt AS (
     ) AS t(id, flags)
 )
 SELECT id, flags, first_value(id) OVER w AS match_start, last_value(id) OVER w AS match_end
-FROM test_absorb_alt
+FROM test_overlap_alt
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -316,10 +311,9 @@ WINDOW w AS (
         D AS 'D' = ANY(flags)
 );
 
--- Non-absorbable: A B+ (unbounded not in first position)
--- Nothing is absorbed although the settings allow it; the contexts of rows
--- 2-4 are instead skipped as the 1-4 match grows over them.
-WITH test_no_absorb AS (
+-- Unbounded not in first position: A B+
+-- The match is 1-4; the contexts of rows 2-4 start inside it.
+WITH test_unbounded_second AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['B']),
@@ -329,7 +323,7 @@ WITH test_no_absorb AS (
     ) AS t(id, flags)
 )
 SELECT id, flags, first_value(id) OVER w AS match_start, last_value(id) OVER w AS match_end
-FROM test_no_absorb
+FROM test_unbounded_second
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -340,10 +334,10 @@ WINDOW w AS (
         B AS 'B' = ANY(flags)
 );
 
--- GROUP merge enables absorption: (A B) (A B)+ optimized to (A B){2,}
+-- GROUP merge: (A B) (A B)+ optimized to (A B){2,}
 -- The contexts of rows 3 and 5 reach the group END one iteration behind
--- row 1's and are absorbed there; the match is 1-6.
-WITH test_absorb_group AS (
+-- row 1's; the match is 1-6.
+WITH test_overlap_group AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['B']),
@@ -355,7 +349,7 @@ WITH test_absorb_group AS (
     ) AS t(id, flags)
 )
 SELECT id, flags, first_value(id) OVER w AS match_start, last_value(id) OVER w AS match_end
-FROM test_absorb_group
+FROM test_overlap_group
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -367,11 +361,10 @@ WINDOW w AS (
 );
 
 -- Two consecutive unbounded groups: (A B)+ (C D)+
--- The leading group (A B)+ is absorbable (unbounded multi-element); (C D)+ is
--- a distinct sibling group that does not merge with it.  When the leading
--- group exits into the sibling, its body leaf-VAR count must be cleared so it
--- does not leak into the sibling's shared depth slot.
-WITH test_absorb_two_groups AS (
+-- (C D)+ is a distinct sibling group that does not merge with (A B)+.  When
+-- the leading group exits into the sibling, its body leaf-VAR count must be
+-- cleared so it does not leak into the sibling's shared depth slot.
+WITH test_two_groups AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['B']),
@@ -384,7 +377,7 @@ WITH test_absorb_two_groups AS (
     ) AS t(id, flags)
 )
 SELECT id, flags, first_value(id) OVER w AS match_start, last_value(id) OVER w AS match_end
-FROM test_absorb_two_groups
+FROM test_two_groups
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -456,9 +449,9 @@ WINDOW w AS (
         D AS 'D' = ANY(flags)
 );
 
--- Fixed-length group absorption: (A B{2})+ C
+-- Fixed-length group: (A B{2})+ C
 -- B{2} has min == max, equivalent to unrolling to (A B B)+ C
-WITH test_absorb_fixedlen AS (
+WITH test_fixedlen_group AS (
     SELECT * FROM (VALUES
         (1,  ARRAY['A']),
         (2,  ARRAY['B']),
@@ -474,7 +467,7 @@ WITH test_absorb_fixedlen AS (
     ) AS t(id, flags)
 )
 SELECT id, flags, first_value(id) OVER w AS match_start, last_value(id) OVER w AS match_end
-FROM test_absorb_fixedlen
+FROM test_fixedlen_group
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -487,7 +480,7 @@ WINDOW w AS (
 );
 
 -- Consecutive vars merged to fixed-length: (A B B)+ -> (A B{2})+
-WITH test_absorb_consecutive AS (
+WITH test_consecutive_vars AS (
     SELECT * FROM (VALUES
         (1,  ARRAY['A']),
         (2,  ARRAY['B']),
@@ -502,7 +495,7 @@ WITH test_absorb_consecutive AS (
     ) AS t(id, flags)
 )
 SELECT id, flags, first_value(id) OVER w AS match_start, last_value(id) OVER w AS match_end
-FROM test_absorb_consecutive
+FROM test_consecutive_vars
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -513,10 +506,10 @@ WINDOW w AS (
         B AS 'B' = ANY(flags)
 );
 
--- Nested fixed-length group absorption: (A (B C){2} D)+ E
--- Inner group {2} has min == max; absorbable via recursive check
+-- Nested fixed-length group: (A (B C){2} D)+ E
+-- Inner group {2} has min == max
 -- step_size = 1 + (1+1)*2 + 1 = 6
-WITH test_absorb_nested_fixedlen AS (
+WITH test_nested_fixedlen AS (
     SELECT * FROM (VALUES
         (1,  ARRAY['A']),
         (2,  ARRAY['B']),
@@ -535,7 +528,7 @@ WITH test_absorb_nested_fixedlen AS (
     ) AS t(id, flags)
 )
 SELECT id, flags, first_value(id) OVER w AS match_start, last_value(id) OVER w AS match_end
-FROM test_absorb_nested_fixedlen
+FROM test_nested_fixedlen
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -549,9 +542,9 @@ WINDOW w AS (
         E AS 'E' = ANY(flags)
 );
 
--- Doubly nested fixed-length group absorption: (A ((B C{3}){2} D){2} E)+ F
+-- Doubly nested fixed-length group: (A ((B C{3}){2} D){2} E)+ F
 -- step_size = 1 + ((1+3)*2+1)*2 + 1 = 20; 2 iterations + F = 41 rows
-WITH test_absorb_doubly_nested AS (
+WITH test_doubly_nested AS (
     SELECT v AS id, ARRAY[
         CASE
             WHEN v % 41 IN (1, 21)  THEN 'A'
@@ -567,7 +560,7 @@ WITH test_absorb_doubly_nested AS (
     FROM generate_series(1, 82) AS s(v)
 )
 SELECT id, flags, first_value(id) OVER w AS match_start, last_value(id) OVER w AS match_end
-FROM test_absorb_doubly_nested
+FROM test_doubly_nested
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -585,7 +578,7 @@ WINDOW w AS (
 -- 3-level END chain: ((A (B C){2}){2})+
 -- Tests END(BC{2}) -> END(A..{2}) -> END(+) chaining
 -- 2 iterations of +, each 10 rows: (A B C B C)(A B C B C)
-WITH test_absorb_3level_end AS (
+WITH test_3level_end AS (
     SELECT * FROM (VALUES
         (1,  ARRAY['A']),  -- 1st + iter, 1st {2}, A
         (2,  ARRAY['B']),
@@ -611,7 +604,7 @@ WITH test_absorb_3level_end AS (
     ) AS t(id, flags)
 )
 SELECT id, flags, first_value(id) OVER w AS match_start, last_value(id) OVER w AS match_end
-FROM test_absorb_3level_end
+FROM test_3level_end
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -623,9 +616,8 @@ WINDOW w AS (
         C AS 'C' = ANY(flags)
 );
 
--- Multiple unbounded: A+ B+ (first element unbounded enables absorption)
--- Row 2 is absorbed while row 1 is in A+; once in B+ nothing is
--- absorbable, and rows 3-4 are skipped by the 1-4 match instead.
+-- Multiple unbounded: A+ B+
+-- The match is 1-4; the contexts of rows 2-4 start inside it.
 WITH test_multi_unbounded AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
@@ -752,8 +744,8 @@ WINDOW w AS (
 
 -- Reluctant context lifecycle (A+? B with SKIP TO NEXT ROW)
 -- A+? exits early but if B not available, falls back to loop.
--- SKIP TO NEXT ROW disables absorption (and A+? is not absorbable in any
--- case), so the overlapping contexts of rows 1 and 2 both survive.
+-- Under SKIP TO NEXT ROW the overlapping contexts of rows 1 and 2 both
+-- survive.
 WITH test_reluctant_context AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
@@ -1570,10 +1562,9 @@ WINDOW w AS (
         B AS 'B' = ANY(flags)
 );
 
--- Reluctant A+? is never absorbable.  The rows and pattern are those of
--- test_reluctant_absorption, whose results show four one-row matches;
--- here the Pattern line has no absorption marker and no context is
--- absorbed or skipped.
+-- Reluctant A+?: the rows and pattern are those of
+-- test_reluctant_plus_rows, whose results show four one-row matches; no
+-- context is skipped.
 SELECT rpr_nfa_counters($$
 WITH test_reluctant_stats AS (
     SELECT * FROM (VALUES
@@ -1597,11 +1588,10 @@ WINDOW w AS (
         A AS 'A' = ANY(flags)
 )$$);
 
--- Absorbed contexts: greedy A+ over the same rows (as test_absorbable).
--- The Pattern line marks A+ absorbable, and the contexts of rows 2-4 are
--- absorbed into row 1's, which matches 1-4.
+-- Greedy A+ over the same rows (as test_overlap_plus): the contexts of rows
+-- 2-4 start inside row 1's match, which is 1-4.
 SELECT rpr_nfa_counters($$
-WITH test_absorbed AS (
+WITH test_greedy_plus AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['A']),
@@ -1613,7 +1603,7 @@ WITH test_absorbed AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_absorbed
+FROM test_greedy_plus
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -1623,11 +1613,10 @@ WINDOW w AS (
         A AS 'A' = ANY(flags)
 )$$);
 
--- The same query with SKIP TO NEXT ROW: absorption is disabled, so the
--- pattern carries no marker, nothing is absorbed, and each of rows 1-4
--- gets its own match.
+-- The same query with SKIP TO NEXT ROW: each of rows 1-4 gets its own
+-- match.
 SELECT rpr_nfa_counters($$
-WITH test_absorbed AS (
+WITH test_greedy_plus AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['A']),
@@ -1639,7 +1628,7 @@ WITH test_absorbed AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_absorbed
+FROM test_greedy_plus
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -1649,10 +1638,9 @@ WINDOW w AS (
         A AS 'A' = ANY(flags)
 )$$);
 
--- Skipped contexts: A B C is not absorbable, so the contexts started at
--- rows 2 and 3 are still live when row 1's match ends at row 3.
--- SKIP PAST LAST ROW frees both as skipped (lengths 2 and 1); row 4 has no
--- match.
+-- Skipped contexts: the contexts started at rows 2 and 3 are still live
+-- when row 1's A B C match ends at row 3.  SKIP PAST LAST ROW frees both as
+-- skipped (lengths 2 and 1); row 4 has no match.
 WITH test_skipped AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
@@ -1960,10 +1948,7 @@ WINDOW w AS (
 );
 
 -- A{3,5}? B (reluctant bounded mid-band): the VAR-level count
--- cycles through 3, 4, 5 within a single match attempt.  Exercises
--- a reluctant bounded quantifier that absorbability analysis excludes
--- (reluctant quantifiers are never absorbable, so A stays
--- non-absorbable).
+-- cycles through 3, 4, 5 within a single match attempt.
 WITH test_reluctant_mid_band AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
@@ -4034,11 +4019,11 @@ WINDOW w AS (
         A AS false  -- All rows fail
 );
 
--- Partition end with absorbable pattern
+-- Partition end with an unbounded pattern
 -- SKIP PAST LAST ROW + unbounded frame + all rows match A
--- Newer contexts are absorbed row by row; the !rpr_prepare_row() path at
--- partition end only finalizes the remaining contexts.
-WITH test_absorb_partition_end AS (
+-- The !rpr_prepare_row() path at partition end only finalizes the remaining
+-- contexts.
+WITH test_partition_end_plus AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['A']),
@@ -4050,7 +4035,7 @@ WITH test_absorb_partition_end AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_absorb_partition_end
+FROM test_partition_end_plus
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -4091,14 +4076,12 @@ WINDOW w AS (
 );
 
 -- ============================================================
--- Absorption Dynamic Flags
--- ============================================================
+-- Branches Ending at Different Rows
 
--- Partial absorbable pattern ((A+) B)
--- Each A row's advance adds a non-absorbable B state beside A+; it dies on
--- the next A row before the absorb phase, so the contexts of rows 2-3 are
--- still absorbed.  Row 4's context is skipped by the 1-4 match.
-WITH test_partial_absorbable AS (
+-- Unbounded VAR then a fixed element ((A+) B)
+-- Each A row's advance adds a B state beside A+; it dies on the next A row.
+-- Row 4's context is skipped by the 1-4 match.
+WITH test_plus_then_fixed AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['A']),
@@ -4110,7 +4093,7 @@ WITH test_partial_absorbable AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_partial_absorbable
+FROM test_plus_then_fixed
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -4121,10 +4104,10 @@ WINDOW w AS (
         B AS 'B' = ANY(flags)
 );
 
--- Dynamic flag update ((A+) | B)
--- A new context starts with states in both branches; once its B state dies
--- it becomes absorbable, so rows 2-3 are absorbed into the 1-3 match.
--- Rows 4 and 6 then match through B, and row 5 alone through A+.
+-- Branches of different lengths ((A+) | B)
+-- A new context starts with states in both branches; rows 2-3 start inside
+-- the 1-3 match.  Rows 4 and 6 then match through B, and row 5 alone
+-- through A+.
 WITH test_dynamic_flags AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
@@ -4149,10 +4132,9 @@ WINDOW w AS (
         B AS 'B' = ANY(flags)
 );
 
--- Non-absorbable context during absorption
--- Pattern (A B)+ C: A,B in absorbable group, C is not.
--- When END exits to C, the cloned state becomes non-absorbable.
-WITH test_non_absorbable AS (
+-- Group then a fixed element: (A B)+ C
+-- When END exits to C, the state leaves the group.
+WITH test_group_then_fixed AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['B']),
@@ -4165,7 +4147,7 @@ WITH test_non_absorbable AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_non_absorbable
+FROM test_group_then_fixed
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -4177,9 +4159,9 @@ WINDOW w AS (
         C AS 'C' = ANY(flags)
 );
 
--- Loop-backs to A from inside (A B)* and through C differ only in isAbsorbable;
--- the count floor of 1 keeps their counts apart (checked by the Assert in
--- nfa_states_equal()).  No E, so nothing matches.
+-- Loop-backs to A from inside (A B)* and through C: the count floor of 1
+-- keeps "entered" apart from "completed an iteration" (checked by the Assert
+-- in nfa_states_equal()).  No E, so nothing matches.
 WITH test_count_floor AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A','B','C']),
@@ -4206,11 +4188,9 @@ WINDOW w AS (
         E AS 'E' = ANY(flags)
 );
 
--- Absorption skipped when no absorbable state remains
--- Pattern (A B)+ C D with SKIP PAST LAST ROW
--- After reaching C (non-absorbable), no absorbable state remains.
--- On next row (D), the early return fires.
-WITH test_absorption_early_return AS (
+-- Group then two fixed elements: (A B)+ C D with SKIP PAST LAST ROW
+-- After reaching C the state has left the group; D then ends the match.
+WITH test_group_then_two AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['B']),
@@ -4224,7 +4204,7 @@ WITH test_absorption_early_return AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_absorption_early_return
+FROM test_group_then_two
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -4237,11 +4217,9 @@ WINDOW w AS (
         D AS 'D' = ANY(flags)
 );
 
--- Coverage failure: older can't cover newer's states
--- Pattern A+ | B+ with SKIP PAST LAST ROW.
+-- Older context lacks a branch: A+ | B+ with SKIP PAST LAST ROW.
 -- Row 1: only A -> Ctx1 takes A branch only (B fails).
 -- Row 2: A and B -> Ctx2 takes both branches.
--- Absorption: Ctx1 has A but no B -> can't cover Ctx2's B state -> fails.
 WITH test_coverage_fail AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A', '_']),
@@ -4265,11 +4243,9 @@ WINDOW w AS (
         B AS 'B' = ANY(flags)
 );
 
--- Absorb skips completed context (older->states==NULL)
--- Pattern A+ | B+ with SKIP PAST LAST ROW.
+-- Older context already ended: A+ | B+ with SKIP PAST LAST ROW.
 -- Row 1: A only -> Ctx1 takes A branch.
--- Row 2: B only -> Ctx1 A fails (completed).
--- Ctx2 takes B branch. Absorption: Ctx1 states==NULL -> skip.
+-- Row 2: B only -> Ctx1 A fails (completed).  Ctx2 takes B branch.
 WITH test_older_completed AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
@@ -4292,13 +4268,10 @@ WINDOW w AS (
         B AS 'B' = ANY(flags)
 );
 
--- Absorb skips a context with no absorbable state
--- Pattern A+ | B C with SKIP PAST LAST ROW (only A+ branch absorbable).
--- Row 1: B only -> Ctx1 takes B branch (non-absorbable), advances to C.
--- Row 2: C,A -> Ctx1 C matches (no absorbable state).
--- Ctx2 takes A (absorbable).
--- Absorption: Ctx1 has no absorbable state -> skip.
-WITH test_older_non_absorbable AS (
+-- Older context on a fixed branch: A+ | B C with SKIP PAST LAST ROW.
+-- Row 1: B only -> Ctx1 takes B branch, advances to C.
+-- Row 2: C,A -> Ctx1 C matches.  Ctx2 takes A.
+WITH test_older_fixed_branch AS (
     SELECT * FROM (VALUES
         (1, ARRAY['B', '_']),
         (2, ARRAY['C', 'A']),
@@ -4309,7 +4282,7 @@ WITH test_older_non_absorbable AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_older_non_absorbable
+FROM test_older_fixed_branch
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -4321,10 +4294,9 @@ WINDOW w AS (
         C AS 'C' = ANY(flags)
 );
 
--- Reluctant branch in ALT not absorbable: (A+?) | B
--- A+? is reluctant so not absorbable, even with SKIP PAST LAST ROW.
+-- Reluctant branch in ALT: (A+?) | B
 -- Compare with greedy (A+) | B above: rows 1-4 each match one row here.
-WITH test_reluctant_alt_absorption AS (
+WITH test_reluctant_alt_branch AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['A']),
@@ -4336,7 +4308,7 @@ WITH test_reluctant_alt_absorption AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_reluctant_alt_absorption
+FROM test_reluctant_alt_branch
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING

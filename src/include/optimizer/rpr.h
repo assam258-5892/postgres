@@ -49,21 +49,11 @@
 											 * empty match */
 #define RPR_ELEM_EMPTY_PREFERRED	0x04	/* END: group body prefers the
 											 * empty match */
-/*
- * The two absorption flags below are explained in README.rpr V-7
- * ("Absorbability Analysis"), with worked examples in Appendix B; the
- * analysis that sets them is computeAbsorbability() in
- * optimizer/plan/rpr.c.
- */
-#define RPR_ELEM_ABSORBABLE_BRANCH	0x08	/* element in absorbable region */
-#define RPR_ELEM_ABSORBABLE			0x10	/* absorption comparison point */
 
 /* Accessor macros for RPRPatternElement */
 #define RPRElemIsReluctant(e)			(((e)->flags & RPR_ELEM_RELUCTANT) != 0)
 #define RPRElemCanEmptyLoop(e)			(((e)->flags & RPR_ELEM_EMPTY_LOOP) != 0)
 #define RPRElemIsEmptyPreferred(e)		(((e)->flags & RPR_ELEM_EMPTY_PREFERRED) != 0)
-#define RPRElemIsAbsorbableBranch(e)	(((e)->flags & RPR_ELEM_ABSORBABLE_BRANCH) != 0)
-#define RPRElemIsAbsorbable(e)			(((e)->flags & RPR_ELEM_ABSORBABLE) != 0)
 #define RPRElemIsVar(e)			((e)->varId <= RPR_VARID_MAX)
 #define RPRElemIsBegin(e)		((e)->varId == RPR_VARID_BEGIN)
 #define RPRElemIsEnd(e)			((e)->varId == RPR_VARID_END)
@@ -92,13 +82,10 @@
  * unbounded quantifier's count stops at Max(min, 1).  Above min neither
  * RPRElemCanLoop() nor RPRElemCanExit() depends on the value, so two states
  * that differ only there have the same future; stopping the count there
- * makes nfa_states_equal() merge them and nfa_states_covered() compare them
- * as equal (see the commentary at nfa_states_equal()).  The floor of 1
- * keeps a min-0 group's "entered, nothing completed yet" apart from
- * "completed an iteration": the isAbsorbable derivation relies on the END
- * counts alone to tell those apart.  A VAR gets the same floor for
- * uniformity, so a VAR that has matched is never confused with a fresh
- * arrival.
+ * makes nfa_states_equal() merge them (see the commentary at
+ * nfa_states_equal()).  The floor of 1 keeps a min-0 group's "entered,
+ * nothing completed yet" apart from "completed an iteration", and a VAR
+ * that has matched apart from a fresh arrival.
  */
 #define RPRCountIncrement(e, count)	\
 	do { \

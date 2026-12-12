@@ -10,23 +10,6 @@
  *   1. Pattern Optimization: Simplifies patterns before compilation
  *      (e.g., flatten nested SEQ/ALT, merge consecutive vars)
  *   2. Pattern Compilation: Converts parse tree to flat element array for NFA
- *   3. Absorption Analysis: Computes flags for O(n^2)->O(n) optimization
- *
- * Context Absorption Optimization:
- *   When a pattern starts with a greedy unbounded element (e.g., A+ or (A B)+),
- *   newer contexts cannot produce longer matches than older contexts.
- *   By absorbing (eliminating) redundant newer contexts, we reduce
- *   complexity from O(n^2) to O(n) for patterns like A+ B.
- *
- *   The absorption analysis uses two element flags:
- *   - RPR_ELEM_ABSORBABLE: marks WHERE to compare (comparison point)
- *   - RPR_ELEM_ABSORBABLE_BRANCH: marks the absorbable region
- *
- *   EXPLAIN shows both on the Pattern: line, # for the comparison point and
- *   ~ for the region.
- *
- *   See computeAbsorbability() and the detailed comments before
- *   isUnboundedStart() for the full design explanation.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -86,14 +69,6 @@ static RPRElemFlags fillRPRPatternAlt(RPRPatternNode *node, RPRPattern *pat,
 static RPRElemFlags fillRPRPattern(RPRPatternNode *node, RPRPattern *pat,
 								   int *idx, RPRDepth depth);
 static void finalizeRPRPattern(RPRPattern *result);
-
-static bool isFixedLengthChildren(RPRPattern *pattern,
-								  RPRPatternElement *elem);
-static bool isUnboundedStart(RPRPattern *pattern, RPRPatternElement *elem);
-static void computeAbsorbabilityRecursive(RPRPattern *pattern,
-										  RPRPatternElement *elem,
-										  bool *hasAbsorbable);
-static void computeAbsorbability(RPRPattern *pattern);
 
 /*
  * rprNodeRowCount
@@ -1638,9 +1613,8 @@ fillRPRPattern(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth depth)
  *		Finalize pattern structure after filling elements.
  *
  * This performs:
- *   1. Initialize absorption flag to false
- *   2. Set up next pointers for sequential flow
- *   3. Add FIN marker at the end
+ *   1. Set up next pointers for sequential flow
+ *   2. Add FIN marker at the end
  */
 static void
 finalizeRPRPattern(RPRPattern *result)
@@ -1648,9 +1622,6 @@ finalizeRPRPattern(RPRPattern *result)
 	int			finIdx = result->numElements - 1;
 	int			i;
 	RPRPatternElement *finElem;
-
-	/* Initialize absorption flag */
-	result->isAbsorbable = false;
 
 	/* Set up next pointers for elements that don't have one */
 	for (i = 0; i < finIdx; i++)
@@ -1676,350 +1647,6 @@ finalizeRPRPattern(RPRPattern *result)
 	finElem->jump = RPR_ELEMIDX_INVALID;
 }
 
-/*-------------------------------------------------------------------------
- * CONTEXT ABSORPTION: TWO-FLAG DESIGN
- *-------------------------------------------------------------------------
- *
- * Context absorption eliminates redundant match searches by absorbing newer
- * contexts that cannot produce longer matches than older contexts. This
- * achieves O(n^2) -> O(n) performance improvement for patterns like A+ B.
- *
- * Core Insight:
- *   For pattern A+ B, if Ctx1 starts at row 0 and Ctx2 starts at row 1,
- *   both matching A continuously, Ctx1 will always have more A matches.
- *   When B finally appears, Ctx1's match (0 to current) is always longer
- *   than Ctx2's match (1 to current). So Ctx2 can be safely eliminated.
- *
- * Two Flags:
- *   1. RPR_ELEM_ABSORBABLE - "Absorption comparison point"
- *      WHERE contexts can be compared for absorption.
- *      - Simple unbounded VAR (A+): the VAR element itself
- *      - Unbounded GROUP ((A B)+): the END element only
- *
- *   2. RPR_ELEM_ABSORBABLE_BRANCH - "Absorbable region marker"
- *      ALL elements within the absorbable region.
- *      - Used for tracking state.isAbsorbable at runtime
- *      - States leaving this region become non-absorbable permanently
- *
- * Why Two Flags?
- *   For pattern "(A B)+", contexts at different positions (one at A,
- *   another at B) cannot be compared - they must synchronize at END.
- *
- *   Example: "(A B)+" with input A B A B A B...
- *     Row 0 (A): Ctx1 starts, matches A
- *     Row 1 (B): Ctx1 matches B -> END (count=1)
- *     Row 2 (A): Ctx1 loops to A, Ctx2 starts at A
- *     Row 3 (B): Ctx1 at END (count=2), Ctx2 at END (count=1)
- *                -> Both at END, comparable! Ctx1 absorbs Ctx2.
- *
- *   Contexts synchronize at END every group-length rows. Therefore:
- *   - ABSORBABLE marks END as comparison point (where to compare)
- *   - ABSORBABLE_BRANCH keeps state.isAbsorbable=true through A->B->END
- *
- * Pattern Examples:
- *
- *   Pattern: A+ B
- *   Element 0 (A): ABSORBABLE | ABSORBABLE_BRANCH  <- comparison point
- *   Element 1 (B): (none)
- *   -> Compare at A every row. When contexts move to B, absorption stops.
- *
- *   Pattern: (A B)+ C
- *   Element 0 (BEGIN): ABSORBABLE_BRANCH
- *   Element 1 (A): ABSORBABLE_BRANCH
- *   Element 2 (B): ABSORBABLE_BRANCH
- *   Element 3 (END): ABSORBABLE | ABSORBABLE_BRANCH  <- comparison point
- *   Element 4 (C): (none)
- *   -> Compare at END every 2 rows. When contexts move to C, absorption stops.
- *
- *   Pattern: (A+ B+)+ C
- *   Element 0 (BEGIN): ABSORBABLE_BRANCH
- *   Element 1 (A): ABSORBABLE | ABSORBABLE_BRANCH  <- comparison point
- *   Element 2 (B): (none)
- *   Element 3 (END): (none)
- *   Element 4 (C): (none)
- *   -> Compare at A during the first iteration. After moving to B+,
- *      absorption stops.
- *
- * First Unbounded Portion Strategy:
- *   Along one path the algorithm only flags the FIRST unbounded portion
- *   starting from element 0; an alternation is walked branch by branch, so
- *   each branch may contribute one (A+ | B+ gives both). This is sufficient
- *   because:
- *   - Absorption in first portion already achieves O(n) complexity
- *   - Later portions have different synchronization characteristics
- *   - Nested unbounded patterns are too complex for simple absorption
- *   - Complex patterns (nested groups, etc.) naturally die from mismatch
- *
- * Runtime Usage (in execRPR.c):
- *   - state.isAbsorbable = (previous && elem.ABSORBABLE_BRANCH)
- *   - Monotonic: once false, stays false (cannot re-enter region)
- *   - context.hasAbsorbableState: can absorb others (>=1 absorbable state)
- *   - context.allStatesAbsorbable: can be absorbed (ALL states absorbable)
- *   - Absorption check: if Ctx1.hasAbsorbable && Ctx2.allAbsorbable,
- *     compare counts at same elemIdx, absorb if Ctx1.count >= Ctx2.count
- *
- *-------------------------------------------------------------------------
- */
-
-/*
- * isFixedLengthChildren
- *		Check if every element in the body of the group whose BEGIN is given
- *		has a fixed-length quantifier (min == max), nested subgroups included.
- *
- * A fixed-length group is semantically equivalent to unrolling each child
- * to {1,1} copies, which is the existing Case 2 already proven correct
- * for absorption.  This check recognizes fixed-length groups at compile
- * time without actually unrolling them.
- *
- * The body is the run of elements between BEGIN and the END it links to,
- * and is tested in array order.  A group's quantifier sits on its BEGIN as
- * well as on its END, so one test per element covers a nested subgroup as
- * well.  ALT elements are rejected (alternation inside an absorbable group
- * is not supported).
- *
- * Returns true if every element in the body is fixed-length.
- */
-static bool
-isFixedLengthChildren(RPRPattern *pattern, RPRPatternElement *begin)
-{
-	RPRPatternElement *end = &pattern->elements[begin->jump];
-
-	Assert(RPRElemIsBegin(begin) && RPRElemIsEnd(end));
-
-	for (RPRPatternElement *elem = begin + 1; elem < end; elem++)
-	{
-		/* Alternation inside an absorbable group is not supported */
-		if (RPRElemIsAlt(elem))
-			return false;
-
-		if (elem->min != elem->max)
-			return false;
-	}
-
-	return true;
-}
-
-/*
- * isUnboundedStart
- *		Check if elem, a VAR or a group's BEGIN, starts an unbounded greedy
- *		sequence.
- *
- * For context absorption to work, the sequence starting at elem must be:
- *   - Unbounded (max = infinity)
- *   - Greedy (not reluctant)
- *   - At the start of current scope
- *
- * Two cases are handled:
- *   1. Simple VAR: A+ B C - A has max=INF, gets both flags
- *   2. Unbounded GROUP with fixed-length children: (A B{2})+ C
- *      All children must have min == max (recursively for nested subgroups).
- *      This is equivalent to unrolling to {1,1} VARs, e.g., (A B B)+ C.
- *      All elements within the group get ABSORBABLE_BRANCH.
- *      Only the unbounded END gets ABSORBABLE (comparison point).
- *
- *      In the examples below, "step" is the number of VARs in one fully
- *      unrolled iteration of the group (its fixed per-iteration length).
- *      Examples:
- *        (A B{2})+ C          - B{2} has min==max, step=3
- *        (A (B C){2} D)+ E    - nested {2} subgroup, step=6
- *        ((A (B C){2}){2})+   - doubly nested {2}, step=10
- *        (A ((B C{3}){2} D){2} E)+ F  - deep nesting, step=20
- *
- * Returns false for patterns where absorption cannot work:
- *   - A B+ (unbounded not at start)
- *   - A+? B (the unbounded quantifier itself is reluctant)
- *   - (A | B)+ (ALT inside group)
- *   - (A B+)+ (variable-length element inside group)
- *   - (A B{2,5})+ (min != max inside group)
- *
- * The reluctance test covers only the quantifier examined here.  A
- * reluctant quantifier on an enclosing group -- (A+)??, where A+ itself
- * is greedy -- is rejected at that group's BEGIN by
- * computeAbsorbabilityRecursive(), before this function is reached.
- */
-static bool
-isUnboundedStart(RPRPattern *pattern, RPRPatternElement *elem)
-{
-	RPRPatternElement *endElem;
-	RPRPatternElement *e;
-
-	/* Either case needs an unbounded greedy quantifier on elem itself */
-	if (!RPRElemIsUnbounded(elem) || RPRElemIsReluctant(elem))
-		return false;
-
-	/* Case 1: Simple unbounded VAR at start */
-	if (RPRElemIsVar(elem))
-	{
-		/* Set both flags on first element */
-		elem->flags |= RPR_ELEM_ABSORBABLE_BRANCH | RPR_ELEM_ABSORBABLE;
-		return true;
-	}
-
-	/*
-	 * Case 2: Unbounded GROUP with fixed-length children; elem is its BEGIN,
-	 * which carries the group's quantifier and links to its END.  Each child
-	 * must have min == max (recursively for nested subgroups), ensuring a
-	 * fixed step size per iteration so that count-dominance holds.
-	 */
-	Assert(RPRElemIsBegin(elem));
-	if (!isFixedLengthChildren(pattern, elem))
-		return false;
-
-	endElem = &pattern->elements[elem->jump];
-	Assert(RPRElemIsEnd(endElem) && RPRElemIsUnbounded(endElem) &&
-		   !RPRElemIsReluctant(endElem));
-	Assert(endElem->jump == elem->next);
-
-	/* Set ABSORBABLE_BRANCH on all children, ABSORBABLE on END only */
-	for (e = elem + 1; e < endElem; e++)
-		e->flags |= RPR_ELEM_ABSORBABLE_BRANCH;
-	endElem->flags |= RPR_ELEM_ABSORBABLE_BRANCH | RPR_ELEM_ABSORBABLE;
-	return true;
-}
-
-/*
- * computeAbsorbabilityRecursive
- *		Recursively check absorbability starting from the given element.
- *
- * If elem is ALT, recursively checks each branch independently.  Each
- * branch gets its own absorbability status, and if any branch is
- * absorbable, the ALT element itself is marked with
- * RPR_ELEM_ABSORBABLE_BRANCH.
- *
- * If BEGIN, skips to first child -- but only when the group's own
- * quantifier is greedy.  Absorption assumes an earlier context subsumes a
- * later one, which a reluctant group inverts; isUnboundedStart() sees only
- * the quantifier it is handed, so the greedy A+ in (A+)?? needs this check.
- *
- * Otherwise (VAR), checks if the element starts an unbounded sequence via
- * isUnboundedStart.
- */
-static void
-computeAbsorbabilityRecursive(RPRPattern *pattern,
-							  RPRPatternElement *elem,
-							  bool *hasAbsorbable)
-{
-	check_stack_depth();
-
-	if (RPRElemIsAlt(elem))
-	{
-		/* ALT: recursively check each branch via the SEP chain */
-		RPRPatternElement *branch = &pattern->elements[elem->next];
-		RPRElemIdx	sepIdx = elem->jump;
-
-		while (sepIdx != RPR_ELEMIDX_INVALID)
-		{
-			RPRPatternElement *sepElem;
-			bool		branchAbsorbable = false;
-
-			/* Recursively check this branch's content */
-			computeAbsorbabilityRecursive(pattern, branch, &branchAbsorbable);
-			if (branchAbsorbable)
-				*hasAbsorbable = true;
-
-			Assert(sepIdx >= 0 && sepIdx < pattern->numElements);
-			sepElem = &pattern->elements[sepIdx];
-			Assert(RPRElemIsSep(sepElem));
-
-			/* The last branch's SEP has no link, ending the walk */
-			branch = &pattern->elements[sepElem->next];
-			sepIdx = sepElem->jump;
-		}
-
-		/* Mark ALT element if any branch is absorbable */
-		if (*hasAbsorbable)
-			elem->flags |= RPR_ELEM_ABSORBABLE_BRANCH;
-	}
-	else if (RPRElemIsBegin(elem))
-	{
-		/*
-		 * Not an absorbable region.  The group's quantifier sits on its BEGIN
-		 * as well as its END, so this element answers for the group.
-		 */
-		if (RPRElemIsReluctant(elem))
-			return;
-
-		/*
-		 * BEGIN: first try to treat this group as an unbounded group with
-		 * fixed-length children (handles nested fixed-length groups like
-		 * ((A{2} B{3}){2})+).  If that fails, recurse into the first child.
-		 */
-		if (isUnboundedStart(pattern, elem))
-		{
-			*hasAbsorbable = true;
-			elem->flags |= RPR_ELEM_ABSORBABLE_BRANCH;
-		}
-		else
-		{
-			computeAbsorbabilityRecursive(pattern,
-										  &pattern->elements[elem->next],
-										  hasAbsorbable);
-
-			/* Mark BEGIN element if contents are absorbable */
-			if (*hasAbsorbable)
-				elem->flags |= RPR_ELEM_ABSORBABLE_BRANCH;
-		}
-	}
-	else
-	{
-		/*
-		 * A recursion starts only at the first element of a scope, never an
-		 * END: the BEGIN case above covers a group's body through its END.
-		 */
-		Assert(!RPRElemIsEnd(elem));
-
-		/* Non-ALT, non-BEGIN: check if unbounded start */
-		if (isUnboundedStart(pattern, elem))
-			*hasAbsorbable = true;
-	}
-}
-
-/*
- * computeAbsorbability
- *		Determine if pattern supports context absorption optimization.
- *
- * Context absorption eliminates redundant match searches by absorbing
- * newer contexts that cannot produce longer matches than older contexts.
- * This achieves O(n^2) -> O(n) performance improvement.
- *
- * Only greedy unbounded quantifiers at pattern start can be absorbable.
- * Reluctant quantifiers are excluded because they don't maintain monotonic
- * decrease property required for safe absorption -- both the unbounded
- * quantifier itself and any group quantifier enclosing it.
- *
- * This function sets two flags:
- *   RPR_ELEM_ABSORBABLE: Absorption comparison point
- *     - Simple unbounded VAR: the VAR itself (e.g., A in A+)
- *     - Unbounded GROUP: the END element (e.g., END in (A B)+)
- *   RPR_ELEM_ABSORBABLE_BRANCH: All elements in absorbable region
- *     - Simple unbounded VAR: the VAR itself
- *     - Unbounded GROUP: the whole body (including nested subgroups) and the
- *       group's END
- *     - in either case, plus any enclosing BEGIN/ALT on the path to it
- *
- * Examples:
- *   A+ B C         - absorbable (A gets both flags)
- *   (A B)+ C       - absorbable (BEGIN,A,B,END get BRANCH, END gets ABSORBABLE)
- *   A B+           - NOT absorbable (unbounded not at start)
- *   A+? B C        - NOT absorbable (reluctant quantifier)
- *   (A+ B+)+       - only first A+ on first iteration (nested unbounded not supported)
- *   A+ | B+        - both branches absorbable independently
- *   A+ | C D       - only A+ branch absorbable (C D branch not absorbable)
- *   ((A+ B) | C) D - nested ALT: A+ branch is absorbable
- */
-static void
-computeAbsorbability(RPRPattern *pattern)
-{
-	bool		hasAbsorbable = false;
-
-	/* Parser always produces at least one element + FIN */
-	Assert(pattern->numElements >= 2);
-
-	/* Start recursion from first element */
-	computeAbsorbabilityRecursive(pattern, pattern->elements, &hasAbsorbable);
-	pattern->isAbsorbable = hasAbsorbable;
-}
-
 /*
  * buildRPRPattern
  *		Compile pattern parse tree to flat bytecode array.
@@ -2030,7 +1657,6 @@ computeAbsorbability(RPRPattern *pattern)
  *   3. Allocate result structure
  *   4. Fill elements from parse tree (pass 2)
  *   5. Finalize pattern structure
- *   6. Compute context absorption eligibility
  *
  * Called from createplan.c during plan creation.
  */
@@ -2087,39 +1713,6 @@ buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 
 	/* Finalize: set up next pointers, flags, and add FIN marker */
 	finalizeRPRPattern(result);
-
-	/*
-	 * Compute context absorption eligibility. Absorption requires both
-	 * structural absorbability and runtime conditions. Check runtime
-	 * conditions first to avoid unnecessary pattern analysis.
-	 *
-	 * Runtime conditions for absorption:
-	 *
-	 * 1. SKIP TO PAST LAST ROW required (not SKIP TO NEXT ROW): with NEXT
-	 * ROW, matches overlap and every row must report its own match, so
-	 * absorption (sharing one result) is not semantically possible.  A
-	 * completed context does linger until its own start row is queried; that
-	 * is the inherent cost of per-row match reporting, not redundancy
-	 * absorption could remove.
-	 *
-	 * 2. Unbounded frame end required (not ROWS with bounded end): With a
-	 * bounded frame (e.g., ROWS BETWEEN CURRENT ROW AND 10 FOLLOWING),
-	 * matches may be truncated at frame boundaries. This changes the
-	 * absorption semantics - older contexts don't necessarily produce longer
-	 * matches when frame limits apply differently to each context.
-	 *
-	 * 3. No DEFINE may depend on match_start: such a variable is evaluated
-	 * against the start of its own match, so two contexts that differ only in
-	 * where they started can classify the same row differently and the older
-	 * one no longer covers the newer.
-	 */
-	if (rpSkipTo == ST_PAST_LAST_ROW &&
-		(frameOptions & FRAMEOPTION_END_UNBOUNDED_FOLLOWING) &&
-		!hasMatchStartDependent)
-	{
-		/* Runtime conditions met - check structural absorbability */
-		computeAbsorbability(result);
-	}
 
 	return result;
 }

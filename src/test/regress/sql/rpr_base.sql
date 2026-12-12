@@ -18,8 +18,8 @@
 --
 -- Planner Layer:
 --   Pattern Optimization Tests
---   Absorption Flag Display Tests
---   Absorption Analysis Tests
+--   Pattern Display Tests
+--   Overlapping Context Tests
 --   Edge Case Tests
 --   Optimization Fallback Tests
 --   Planner Integration Tests
@@ -5212,13 +5212,6 @@ SELECT COUNT(*) OVER w FROM rpr_plan
 WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
              PATTERN ((A | (B | C))+?) DEFINE A AS val <= 30, B AS val <= 60, C AS val > 60);
 
--- Reluctant optimization bypass: absorption flags
--- A+? with SKIP PAST LAST ROW - no absorption markers (greedy A+ gets a+#)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A+?) DEFINE A AS val > 0);
-
 -- Duplicate GROUP removal: ((A | B)+ | (A | B)+) -> (a | b)+
 EXPLAIN (COSTS OFF)
 SELECT COUNT(*) OVER w FROM rpr_plan
@@ -5283,141 +5276,17 @@ WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
                     C AS val > 50 AND val <= 75, D AS val > 75);
 
 -- ============================================================
--- Absorption Flag Display Tests
+-- Pattern Display Tests
 -- ============================================================
--- Tests absorption marker display in EXPLAIN output
--- Markers: ~ = branch element, # = comparison point
 
--- Simple VAR: A+ -> a+# (comparison point)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A+) DEFINE A AS val > 0);
-
--- GROUP unbounded: (A B)+ -> (a~ b~)+# (branch + comparison)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A B)+) DEFINE A AS val <= 50, B AS val > 50);
-
--- ALT both absorbable: A+ | B+ -> (a+# | b+#)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ | B+) DEFINE A AS val <= 50, B AS val > 50);
-
--- ALT one absorbable: A+ | B -> (a+# | b)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ | B) DEFINE A AS val <= 50, B AS val > 50);
-
--- Sequence with absorbable start: A+ B -> a+# b
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS val <= 50, B AS val > 50);
-
--- Complex nested: ((A+ B) | C) D | A B C - deeply nested ALT
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (((A+ B) | C) D | A B C)
-             DEFINE A AS val <= 30, B AS val <= 60, C AS val <= 80, D AS val > 80);
-
--- ALT branch tail not over-marked: A | (B C)+ (D E)+ -> (a | (b~ c~)+# (d e)+)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A | (B C)+ (D E)+)
-             DEFINE A AS val <= 20, B AS val <= 40, C AS val <= 60, D AS val <= 80, E AS val > 80);
-
--- Nested unbounded: (A+ | B)+ -> (a+# | b)+ (first iteration absorbable)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A+ | B)+)
-             DEFINE A AS val <= 50, B AS val > 50);
-
--- ALT inside unbounded GROUP: (A+ B | A B)* -> (a+# b | a b)*
--- (first iteration absorbable)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A+ B | A B)*)
-             DEFINE A AS val <= 50, B AS val > 50);
-
--- Fixed-length group absorbable: (A{2} B{3})+ -> (a{2}~ b{3}~)+#
--- All children have min == max, equivalent to unrolling to {1,1}
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A{2} B{3})+)
-             DEFINE A AS val <= 50, B AS val > 50);
-
--- Nested fixed-length group: (A (B C){2} D)+ -> absorbable
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A (B C){2} D)+)
-             DEFINE A AS val <= 20, B AS val <= 40, C AS val <= 60, D AS val > 60);
-
--- Nested fixed-length with inner quantifier: ((A{2} B{3}){2})+ -> absorbable
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (((A{2} B{3}){2})+)
-             DEFINE A AS val <= 50, B AS val > 50);
-
--- Non-absorbable fixed-length: (A B{2,5})+ -> no markers (min != max)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A B{2,5})+)
-             DEFINE A AS val <= 50, B AS val > 50);
-
--- Non-absorbable fixed-length: (A B?)+ -> no markers (min != max)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A B?)+)
-             DEFINE A AS val <= 50, B AS val > 50);
-
--- Non-absorbable (unbounded not at start): A B+ -> a b+ (no markers)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A B+) DEFINE A AS val <= 50, B AS val > 50);
-
--- Non-absorbable (no unbounded branch):
--- (A | B){2,} -> (a | b){2,} (no markers)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN ((A | B){2,}) DEFINE A AS val <= 50, B AS val > 50);
-
--- Non-absorbable (SKIP TO NEXT ROW): A+ -> a+ (no markers)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
-             AFTER MATCH SKIP TO NEXT ROW PATTERN (A+) DEFINE A AS val > 0);
-
--- Non-absorbable (limited frame): A+ -> a+ (no markers)
-EXPLAIN (COSTS OFF)
-SELECT COUNT(*) OVER w FROM rpr_plan
-WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND 10 FOLLOWING
-             AFTER MATCH SKIP PAST LAST ROW PATTERN (A+) DEFINE A AS val > 0);
-
--- A marker on a quoted variable name lands outside the closing quote: a
--- keyword name takes the comparison point, "select"+ -> "select"+#
+-- A keyword variable name keeps its quotes: "select"+ B -> "select"+ b
 EXPLAIN (COSTS OFF)
 SELECT COUNT(*) OVER w FROM rpr_plan
 WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
              AFTER MATCH SKIP PAST LAST ROW PATTERN ("select"+ B)
              DEFINE "select" AS val <= 50, B AS val > 50);
 
--- The same for the branch marker, on a name quoted for its space:
--- ("My Var" A)+ -> ("My Var"~ a~)+#
+-- The same for a name quoted for its space: ("My Var" A)+ -> ("My Var" a)+
 EXPLAIN (COSTS OFF)
 SELECT COUNT(*) OVER w FROM rpr_plan
 WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -5435,11 +5304,12 @@ WINDOW w AS (
 );
 
 -- ============================================================
--- Absorption Analysis Tests
+-- Overlapping Context Tests
 -- ============================================================
--- Tests context absorption optimization (O(n^2) -> O(n))
+-- Patterns where a context started on a later row reaches the same states
+-- as an earlier one
 
--- Simple Absorbable Pattern: A+ B
+-- Unbounded VAR first: A+ B
 -- Pattern starts with unbounded VAR
 
 SELECT id, val, COUNT(*) OVER w as cnt
@@ -5452,7 +5322,7 @@ WINDOW w AS (
     DEFINE A AS val <= 50, B AS val > 50
 );
 
--- Absorbable GROUP Pattern: (A B)+ C
+-- Unbounded GROUP first: (A B)+ C
 -- Pattern starts with unbounded GROUP
 
 SELECT id, val, COUNT(*) OVER w as cnt
@@ -5465,7 +5335,7 @@ WINDOW w AS (
     DEFINE A AS val <= 30, B AS val > 30 AND val <= 60, C AS val > 60
 );
 
--- Non-Absorbable: Unbounded Not at Start
+-- Unbounded Not at Start
 -- Pattern: A B+ (unbounded not at start)
 
 SELECT id, val, COUNT(*) OVER w as cnt
@@ -5478,8 +5348,8 @@ WINDOW w AS (
     DEFINE A AS val <= 50, B AS val > 50
 );
 
--- ALT with Absorbable Branches
--- Pattern: (A+ | B+) C - both branches absorbable
+-- ALT with Unbounded Branches
+-- Pattern: (A+ | B+) C
 
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
@@ -5492,7 +5362,7 @@ WINDOW w AS (
 );
 
 -- ALT with Mixed Branches
--- Pattern: (A+ | B C)+ - only first branch absorbable
+-- Pattern: (A+ | B C)+ - only the first branch is unbounded
 
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
@@ -5504,7 +5374,7 @@ WINDOW w AS (
     DEFINE A AS val <= 30, B AS val > 30 AND val <= 60, C AS val > 60
 );
 
--- Non-Absorbable: ALT Inside GROUP
+-- ALT Inside GROUP
 -- Pattern: (A | B){2,} - ALT inside unbounded GROUP
 
 SELECT id, val, COUNT(*) OVER w as cnt
@@ -5517,8 +5387,8 @@ WINDOW w AS (
     DEFINE A AS val <= 50, B AS val > 50
 );
 
--- Nested Unbounded: only the inner GROUP is absorbable
--- Pattern: ((A B)+ C)+ - inner (A B)+ absorbable on the first iteration
+-- Nested Unbounded GROUPs
+-- Pattern: ((A B)+ C)+
 
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
@@ -5530,7 +5400,7 @@ WINDOW w AS (
     DEFINE A AS val <= 30, B AS val > 30 AND val <= 60, C AS val > 60
 );
 
--- Non-Absorbable: Unbounded Element Inside GROUP
+-- Unbounded Element Inside GROUP
 -- Pattern: (A B+){2,} - unbounded inside GROUP
 
 SELECT id, val, COUNT(*) OVER w as cnt
@@ -5543,8 +5413,7 @@ WINDOW w AS (
     DEFINE A AS val <= 50, B AS val > 50
 );
 
--- Runtime Conditions: SKIP TO NEXT ROW
--- Absorption disabled with SKIP TO NEXT ROW
+-- SKIP TO NEXT ROW: every row starts its own match
 
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
@@ -5556,8 +5425,7 @@ WINDOW w AS (
     DEFINE A AS val <= 50, B AS val > 50
 );
 
--- Runtime Conditions: Limited Frame
--- Absorption disabled with limited frame end
+-- Limited Frame: a match cannot run past the frame end
 
 SELECT id, val, COUNT(*) OVER w as cnt
 FROM rpr_plan
@@ -5569,11 +5437,11 @@ WINDOW w AS (
     DEFINE A AS val <= 50, B AS val > 50
 );
 
--- ALT Non-Absorbable Branch Match: A+ B | C
--- C match on the non-absorbable branch (id=2, id=5) must survive absorption of
--- the dominating A+ run, which never completes a match (B is never present)
+-- ALT Branch Match Beside an Unfinished Run: A+ B | C
+-- The C matches (id=2, id=5) are kept although the A+ run that started
+-- earlier never completes a match (B is never present)
 
-WITH test_nonabsorbable_branch AS (
+WITH test_branch_beside_run AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A']),
         (2, ARRAY['A', 'C']),
@@ -5586,7 +5454,7 @@ WITH test_nonabsorbable_branch AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_nonabsorbable_branch
+FROM test_branch_beside_run
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
@@ -5638,12 +5506,11 @@ WINDOW w AS (
     DEFINE A AS val <= 30, B AS val > 30, C AS val > 0
 );
 
--- ALT Both Branches Absorbable: A+ C | B+
--- A+ C never completes (C absent) so its A+ run keeps expanding and dominates;
--- a finalized B+ match on the other branch
--- (id=1, id=6) must survive absorption
+-- ALT Both Branches Unbounded: A+ C | B+
+-- A+ C never completes (C absent), so its A+ run keeps going; the finalized
+-- B+ match on the other branch (id=1, id=6) is kept
 
-WITH test_absorbable_branches AS (
+WITH test_unbounded_branches AS (
     SELECT * FROM (VALUES
         (1, ARRAY['A', 'B']),
         (2, ARRAY['A', 'B']),
@@ -5659,7 +5526,7 @@ WITH test_absorbable_branches AS (
 SELECT id, flags,
        first_value(id) OVER w AS match_start,
        last_value(id) OVER w AS match_end
-FROM test_absorbable_branches
+FROM test_unbounded_branches
 WINDOW w AS (
     ORDER BY id
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING

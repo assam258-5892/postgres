@@ -300,7 +300,7 @@ EXPLAIN (COSTS OFF) SELECT * FROM rpr_ev_opt_mixed;
  Subquery Scan on rpr_ev_opt_mixed
    ->  WindowAgg
          Window: w_rpr AS (ORDER BY s.v ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-         Pattern: a+#
+         Pattern: a+
          ->  WindowAgg
                Window: w_normal AS (ORDER BY s.v ROWS UNBOUNDED PRECEDING)
                ->  Sort
@@ -511,7 +511,7 @@ SELECT count(*), sum(cnt) FROM (
    ->  WindowAgg
          Output: count(*) OVER w
          Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-         Pattern: a+#
+         Pattern: a+
          Nav Mark Lookback: 1
          ->  Seq Scan on public.rpr_integ
                Output: rpr_integ.val
@@ -547,7 +547,7 @@ SELECT count(*), sum(c) FROM (
  Aggregate
    ->  WindowAgg
          Window: w AS (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-         Pattern: a+#
+         Pattern: a+
          ->  Seq Scan on rpr_integ
 (5 rows)
 
@@ -2026,7 +2026,7 @@ LATERAL (
    ->  WindowAgg
          Output: NULL::integer, count(*) OVER w, rpr_lat_i.x
          Window: w AS (ORDER BY rpr_lat_i.x ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-         Pattern: a+#
+         Pattern: a+
          ->  Sort
                Output: rpr_lat_i.x, rpr_lat_i.y
                Sort Key: rpr_lat_i.x
@@ -2072,7 +2072,7 @@ LATERAL (
    ->  WindowAgg
          Output: NULL::integer, count(*) OVER w, rpr_lat_i.x
          Window: w AS (ORDER BY rpr_lat_i.x ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-         Pattern: a+#
+         Pattern: a+
          ->  Sort
                Output: rpr_lat_i.x, rpr_lat_i.y
                Sort Key: rpr_lat_i.x
@@ -2329,7 +2329,7 @@ SELECT cnt FROM (
    ->  WindowAgg
          Output: rpr_over1.a, NULL::integer, count(*) OVER w
          Window: w AS (ORDER BY rpr_over1.a ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-         Pattern: x+#
+         Pattern: x+
          ->  Sort
                Output: rpr_over1.a
                Sort Key: rpr_over1.a
@@ -2665,7 +2665,7 @@ GROUP BY g.n ORDER BY g.n;
                ->  Values Scan on "*VALUES*"
                ->  WindowAgg
                      Window: w AS (ORDER BY rpr_srf.v ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
-                     Pattern: a+#
+                     Pattern: a+
                      Nav Mark Lookback: runtime
                      ->  Sort
                            Sort Key: rpr_srf.v

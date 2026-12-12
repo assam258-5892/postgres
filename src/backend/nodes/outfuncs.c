@@ -764,8 +764,6 @@ _outRPRPattern(StringInfo str, const RPRPattern *node)
 						 (int) elem->next,
 						 (int) elem->jump);
 	}
-
-	WRITE_BOOL_FIELD(isAbsorbable);
 }
 
 

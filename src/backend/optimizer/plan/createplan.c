@@ -2528,7 +2528,8 @@ create_minmaxagg_plan(PlannerInfo *root, MinMaxAggPath *best_path)
  * DefineMetadataContext - context for the DEFINE clause walk below.
  *
  * The walk classifies one thing: which DEFINE variables depend on the match
- * start, which is what buildRPRPattern() needs to decide context absorption.
+ * start, which tells whether contexts started at different rows can share
+ * their states.
  * The trim offsets are not plan-time metadata; the executor records them at
  * init (build_define_offsets) and settles their values per scan
  * (resolve_nav_offsets), both in nodeWindowAgg.c.
@@ -2723,9 +2724,9 @@ create_windowagg_plan(PlannerInfo *root, WindowAggPath *best_path)
 	if (wc->rpPattern)
 	{
 		/*
-		 * Classify which DEFINE variables depend on match_start (for
-		 * absorption suppression in buildRPRPattern).  Nav offsets for
-		 * tuplestore trim are built at executor init and resolved per scan.
+		 * Classify which DEFINE variables depend on match_start (passed to
+		 * buildRPRPattern).  Nav offsets for tuplestore trim are built at
+		 * executor init and resolved per scan.
 		 */
 		compute_define_metadata(wc->defineClause, &matchStartDependent);
 
