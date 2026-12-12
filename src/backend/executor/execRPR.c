@@ -1009,6 +1009,8 @@ nfa_match(WindowAggState *winstate, RPRNFAContext *ctx, RPRVarMatch *varMatched,
 			}
 		}
 	}
+	if (ctx->states == NULL && ctx->matchedState == NULL)
+		winstate->nfaMaybeDead = true;
 }
 
 /*
@@ -1691,6 +1693,8 @@ nfa_advance(WindowAggState *winstate, RPRNFAContext *ctx, int64 currentPos)
 			break;
 		}
 	}
+	if (ctx->states == NULL && ctx->matchedState == NULL)
+		winstate->nfaMaybeDead = true;
 }
 
 /*
@@ -1982,13 +1986,19 @@ ExecRPRProcessRow(WindowAggState *winstate, int64 currentPos)
  *
  * Remove contexts that have failed (no active states and no match).
  * These are contexts that failed during normal processing and should be
- * counted as pruned (if length 1) or mismatched (if length > 1).
+ * counted as pruned (if length 1) or mismatched (if length > 1).  Returns
+ * at once unless nfaMaybeDead says one may have died since the last call.
  */
 void
 ExecRPRCleanupDeadContexts(WindowAggState *winstate, RPRNFAContext *excludeCtx)
 {
 	RPRNFAContext *ctx;
 	RPRNFAContext *next;
+
+	/* Nothing has died since the last walk */
+	if (!winstate->nfaMaybeDead)
+		return;
+	winstate->nfaMaybeDead = false;
 
 	for (ctx = winstate->nfaContext; ctx != NULL; ctx = next)
 	{
