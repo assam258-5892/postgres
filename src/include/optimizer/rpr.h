@@ -93,6 +93,17 @@
 			(count)++; \
 	} while (0)
 
+/*
+ * Number of values e's own count can hold: 0 through max, or through
+ * Max(min, 1) where RPRCountIncrement() stops an unbounded count.  ALT, SEP
+ * and FIN keep no count.
+ */
+#define RPRElemRadix(e)	\
+	((RPRElemIsVar(e) || RPRElemIsBegin(e) || RPRElemIsEnd(e)) ? \
+	 (int64) (RPRElemIsUnbounded(e) ? Max((e)->min, 1) : (e)->max) + 1 : \
+	 (int64) 1)
+
+extern int64 RPRStateBases(const RPRPattern *pattern, int64 *bases);
 extern RPRPattern *buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 								   RPSkipTo rpSkipTo, int frameOptions,
 								   bool hasMatchStartDependent);

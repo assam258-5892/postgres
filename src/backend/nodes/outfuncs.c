@@ -724,7 +724,6 @@ _outRPRPattern(StringInfo str, const RPRPattern *node)
 	WRITE_NODE_TYPE("RPRPATTERN");
 
 	WRITE_INT_FIELD(numVars);
-	WRITE_INT_FIELD(maxDepth);
 	WRITE_INT_FIELD(numElements);
 
 	/*
@@ -764,6 +763,9 @@ _outRPRPattern(StringInfo str, const RPRPattern *node)
 						 (int) elem->next,
 						 (int) elem->jump);
 	}
+
+	WRITE_INT64_FIELD(numStates);
+	WRITE_BOOL_FIELD(isMergeable);
 }
 
 

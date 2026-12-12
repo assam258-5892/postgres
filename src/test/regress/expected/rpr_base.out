@@ -12180,20 +12180,17 @@ ERROR:  too many row pattern variables
 LINE 3: ...V231 V232 V233 V234 V235 V236 V237 V238 V239 V240 V241) DEFI...
                                                              ^
 DETAIL:  The maximum number of row pattern variables is 240.
--- Pattern nesting-depth boundary: 254 levels are accepted, 255 rejected.
+-- Pattern nesting-depth boundary: 254 levels pass the depth check, 255 fail it.
 -- The depth is checked at parse time on the pattern as written, before any
 -- optimization.
 -- ECHO is silenced so the generated deeply nested patterns do not flood the
 -- expected output.
---   254 nested GROUP{3,7}? -> depth 254 = maximum, accepted.
+--   254 nested GROUP{3,7}? -> depth 254 = maximum, then rejected because
+--                             its bounds overflow the state numbering.
 --   255 nested GROUP{3,7}? -> depth 255 > maximum, rejected.
 \set ECHO none
- id | val | count 
-----+-----+-------
-  1 |  10 |     0
-  2 |  20 |     0
-(2 rows)
-
+ERROR:  pattern too complex
+DETAIL:  The quantifier bounds of the pattern yield more than 9223372036854775807 states.
 ERROR:  pattern nesting too deep
 LINE 3: ...((((((((((((((((((((((((((((((((((((((((((((((((((A{3,7}?){3...
                                                              ^
@@ -12230,14 +12227,11 @@ ERROR:  pattern nesting too deep
 LINE 6: ...A | (A | (A | (A | (A | (A | (A | (A | (A | (A | (A)))))))))...
                                                              ^
 DETAIL:  Pattern nesting depth 255 exceeds maximum 254.
--- Merging (A | B) (A | B) into (A | B){2} keeps the depth: 253 pass, 254 fail.
+-- Merging (A | B) (A | B) into (A | B){2} keeps the depth: 253 pass the depth
+-- checks and then overflow the state numbering, 254 fail them.
 \set ECHO none
- id | count 
-----+-------
-  1 |     0
-  2 |     0
-(2 rows)
-
+ERROR:  pattern too complex
+DETAIL:  The quantifier bounds of the pattern yield more than 9223372036854775807 states.
 ERROR:  pattern nesting too deep
 LINE 6: ...((((((((((((((((((((((((((((((((((((((((((((((((((A | B) (A ...
                                                              ^

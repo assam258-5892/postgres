@@ -2575,13 +2575,16 @@ typedef enum WindowAggStatus
 /*
  * RPRNFAState - single NFA state for pattern matching
  *
- * counts[] tracks repetition counts at each nesting depth.
+ * stateNo numbers the element together with the counts of the element and
+ * its enclosing groups (see RPRStateBases()), so two states are equal
+ * exactly when their stateNo is.  elemIdx follows from it and is kept so
+ * the element need not be looked up.
  */
 typedef struct RPRNFAState
 {
 	struct RPRNFAState *next;	/* next state in linked list */
 	int16		elemIdx;		/* current pattern element index */
-	int32		counts[FLEXIBLE_ARRAY_MEMBER];	/* repetition counts by depth */
+	int64		stateNo;		/* element and counts, numbered */
 } RPRNFAState;
 
 /*
@@ -2608,6 +2611,8 @@ typedef struct RPRNFAContext
 
 	bool		matchUpdated;	/* matchedState was set or replaced during the
 								 * advance now running */
+	bool		lostToOlder;	/* a state was dropped as one an older context
+								 * already holds */
 } RPRNFAContext;
 
 /*
@@ -2711,7 +2716,17 @@ typedef struct WindowAggState
 								 * and no match since the last
 								 * ExecRPRCleanupDeadContexts() */
 	RPRNFAState *nfaStateFree;	/* recycled NFA state nodes */
-	Size		nfaStateSize;	/* pre-calculated RPRNFAState size */
+	int64	   *nfaStateBase;	/* first state number of each element */
+	uint32	   *nfaStateStamp;	/* per state number, the stamp of the advance
+								 * that last held it; NULL when the pattern
+								 * has too many states for the array */
+	uint32		nfaStampNext;	/* last stamp handed out */
+	uint32		nfaStampStep;	/* first stamp of the current set */
+	uint32		nfaStampCtx;	/* stamp of the context now advancing */
+	int64		nfaStampRow;	/* row the current set was built on, or
+								 * PG_INT64_MIN if it must be started afresh */
+	RPRNFAState *nfaAppendTail; /* last state of the list nfa_advance() is
+								 * building */
 	RPRVarMatch *nfaVarMatched; /* per-row tri-state cache: varMatched[varId]
 								 * for varId < list_length(defineClauseExprs),
 								 * evaluated lazily */
@@ -2737,6 +2752,7 @@ typedef struct WindowAggState
 	int64		nfaContextsTotalCreated;	/* total contexts allocated */
 	int64		nfaContextsSkipped; /* contexts skipped (SKIP PAST LAST ROW) */
 	int64		nfaContextsPruned;	/* contexts pruned on first row */
+	int64		nfaContextsMerged;	/* contexts left empty by merging */
 	int64		nfaMatchesSucceeded;	/* successful pattern matches */
 	int64		nfaMatchesFailed;	/* failed pattern matches */
 	NFALengthStats nfaMatchLen; /* successful match length stats */

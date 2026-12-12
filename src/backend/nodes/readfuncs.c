@@ -564,7 +564,6 @@ _readRPRPattern(ReadNodeContext *ctx)
 	READ_LOCALS(RPRPattern);
 
 	READ_INT_FIELD(numVars);
-	READ_INT_FIELD(maxDepth);
 	READ_INT_FIELD(numElements);
 
 	/*
@@ -644,6 +643,9 @@ _readRPRPattern(ReadNodeContext *ctx)
 				elog(ERROR, "unexpected end of RPRPattern elements");
 		}
 	}
+
+	READ_INT64_FIELD(numStates);
+	READ_BOOL_FIELD(isMergeable);
 
 	READ_DONE();
 }

@@ -728,7 +728,8 @@ V-2. The 5 Phases of buildRPRPattern()
   Phase 2: Statistics collection (scanRPRPattern)
   Phase 3: Memory allocation (makeRPRPattern)
   Phase 4: NFA element fill (fillRPRPattern)
-  Phase 5: Finalization (finalizeRPRPattern)
+  Phase 5: Finalization (finalizeRPRPattern), then state numbering
+           (RPRStateBases, VI-1) and the merge test (isMergeable, IX-5)
 
 Phase 2 also rejects a pattern too large for the element array and keeps
 a depth test as a guard.  The depth test is made on entry to each node,
@@ -842,8 +843,8 @@ depth test in validateRPRPattern() (III-3) must follow as well.
 
 The rule is that only a group adds a level: BEGIN and END sit at the
 group's depth with the body at depth + 1, and every other element sits
-at the depth it was given.  counts[] (VI-1) is indexed by depth, so a
-group's count lives at its markers' depth and a VAR's at its own.  An
+at the depth it was given.  A state keeps one count per depth (VI-1), so
+a group's count lives at its markers' depth and a VAR's at its own.  An
 alternation keeps no count, and a state follows one branch only, so
 its branches share the slots as sequence siblings do.
 
@@ -1067,35 +1068,49 @@ A single NFA state represents "how far the pattern has progressed."
   Field         Description
   -----------------------------------------------------------
   elemIdx       Index of the current pattern element
-  counts[]      Repetition count per group depth
+  stateNo       The element and its counts, numbered
   next          Next state in the linked list
 
-The size of the counts array is rpPattern->maxDepth (= maximum group
-nesting depth + 1), allocated as a flexible array member at the end of
-the struct.
+A state sits on one element and carries the counts of that element and of
+the groups enclosing it.  RPRStateBases() numbers every such combination at
+plan time: each element owns a contiguous block of numbers, one per
+combination of those counts, read as a mixed-radix number with the
+outermost group most significant and the element's own count least.  The
+radix of an element, RPRElemRadix(), is the number of values its count can
+hold: 0 through max, or through Max(min, 1) where an unbounded count stops
+(see the count clamp below); ALT, SEP and FIN keep no count.  So
+
+  stateNo = bases[elemIdx] + ((c0 * R1 + c1) * ...) * R(elem) + own count
+
+rpPattern->numStates is the size of the numbering.  A pattern whose bounds
+would overflow int64 is rejected when it is built ("pattern too complex"),
+which in practice caps the nesting of quantified groups far below the depth
+limit of V-2.  elemIdx follows from stateNo and is kept so that the
+element need not be looked up.
 
 Example: In PATTERN ((A B)+ C), a state waiting for B in the 3rd iteration
 
   Element array: [0:BEGIN(d0) 1:A(d1) 2:B(d1) 3:END(d0) 4:C(d0) 5:FIN]
 
   elemIdx = 2 (B, depth 1)
-  counts[0] = 1 (depth 0: depth of END. The group completed 2 iterations, but
-                 the count of an unbounded quantifier stops at Max(min, 1)
-                 = 1; see the count clamp below)
-  counts[1] = 0 (depth 1: shared by A and B. A zeroed its own slot when it
-                 exited, per the count-clear policy, so a state parked on B
-                 always enters with zero)
+  group count = 1 (the group completed 2 iterations, but the count of an
+                   unbounded quantifier stops at Max(min, 1) = 1; see the
+                   count clamp below)
+  own count   = 0 (A cleared its count when it exited, per the count-clear
+                   policy, so a state parked on B always enters with zero)
+  stateNo     = bases[2] + 1 * R(B) + 0
 
-  Counts are indexed by depth, not by elemIdx.  counts[0] is counted through
-  RPRCountIncrement() when passing through END(depth 0), and the group
-  repetition count is preserved even when the state is at B(depth 1).
+  nfa_state_count() reads a state's own count back as the least significant
+  digit, nfa_state_set_count() replaces it, and nfa_state_move() carries the
+  enclosing counts over to another element: one level in (into a group's
+  body), on the same level, or one level out (onto the END closing the
+  group, whose own count becomes the group's).
 
 Definition of two states being "equal":
 
   Two states are equal if they have the same elemIdx and the same counts
-  up to the depth of that element.
-  nfa_states_equal() compares counts[0..elem->depth] using memcmp.
-  Only counts at or below the depth of the current element are meaningful.
+  of that element and of its enclosing groups, that is, the same stateNo.
+  nfa_states_equal() compares stateNo.
 
 Every increment goes through RPRCountIncrement(), which decides where a
 count stops.  A bounded quantifier's count never passes max, since the
@@ -1103,13 +1118,13 @@ element has to exit there (callers assert RPRElemWithinMax), so it cannot
 overflow.  An unbounded quantifier's count stops at Max(min, 1).  Above min
 neither RPRElemCanLoop() nor RPRElemCanExit() depends on the value, so two
 states that differ only there have the same future; stopping the count
-there makes nfa_states_equal() merge them.  Without the clamp a diverging unbounded pattern
-that never reaches FIN keeps O(n^2) states that differ only above min
-and rechecks each of them in the linear scan of nfa_append_state_unique()
--- (A{2,} B)+ C with C never true is such a pattern.  The floor of 1 keeps a
+there makes nfa_states_equal() merge them, and it keeps the numbering
+small.  Without the clamp a diverging unbounded pattern that never reaches
+FIN keeps O(n^2) states that differ only above min -- (A{2,} B)+ C with C
+never true is such a pattern.  The floor of 1 keeps a
 min-0 group's "entered, nothing completed yet" (count 0) apart from
 "completed an iteration" (count 1), and a VAR that has matched apart from a
-fresh arrival.  Every other reader of counts[] that
+fresh arrival.  Every other reader of a count that
 decides something is unaffected by the clamp; the list is in the comment at
 nfa_states_equal().
 
@@ -1130,6 +1145,8 @@ start row."
                         itself is never read)
   matchUpdated          Whether the advance now running already recorded
                         a match (at most one per advance)
+  lostToOlder           Whether a state was dropped as one an older
+                        context already holds (IX-5)
   next, prev            Doubly-linked list
 
 Since the NFA is nondeterministic, multiple states can coexist
@@ -1143,7 +1160,7 @@ two states coexist within the context:
   State 1: elemIdx=5 (waiting for C, via branch A)
   State 2: elemIdx=5 (waiting for C, via branch B)
 
-In this case, since the (elemIdx, counts) of the two states are equal,
+In this case, since the stateNo of the two states are equal,
 nfa_append_state_unique() retains only State 1 (branch A), which was
 added first.
 Because DFS processes the first branch of ALT first, the state via A
@@ -1159,7 +1176,15 @@ VI-3. RPR Fields of WindowAggState
   nfaVisitedEnds                Nullable ENDs this DFS reached (cycle check)
   nfaVisitedMinWord             Lowest bitmapword index touched since reset
   nfaVisitedMaxWord             Highest bitmapword index touched since reset
-  nfaStateSize                  Precomputed size of RPRNFAState
+  nfaStateBase                  First state number of each element
+  nfaStateStamp                 Per state number, the stamp of the advance
+                                that last held it; NULL when the pattern
+                                has more than RPR_STATE_SET_MAX states
+  nfaStampNext / nfaStampCtx    Last stamp handed out; stamp of the context
+                                now advancing
+  nfaStampStep / nfaStampRow    First stamp of the current set; the row it
+                                was built on
+  nfaAppendTail                 Last state of the list nfa_advance() builds
   defineMatchStartDependent     DEFINE vars needing per-context evaluation
                                 (match_start_dependent)
   nfaLastProcessedRow           Last row processed by NFA (-1 = none)
@@ -1704,7 +1729,7 @@ IX-4. Per-Element advance Behavior
     If the RPR_ELEM_EMPTY_LOOP flag is set:
       In addition to loop-back, also add a fast-forward exit path.  This
       is because the body may produce an empty match, causing count to
-      never reach min.  fast-forward resets counts[depth] to 0 and exits
+      never reach min.  fast-forward clears the group's count and exits
       via next (treating the remaining required iterations as empty
       matches).
 
@@ -1721,8 +1746,8 @@ IX-4. Per-Element advance Behavior
   count >= max:
     Unconditional exit (move via next)
 
-  On exit: reset counts[depth] = 0, and if the next element is an outer END,
-  increment the count at the outer depth.
+  On exit: clear the count at this depth, and if the next element is an
+  outer END, increment the count at the outer depth.
 
 (d) VAR (nfa_advance_var)
 
@@ -1741,8 +1766,8 @@ IX-4. Per-Element advance Behavior
   count >= max:
     Unconditional exit (move via next)
 
-  On exit: reset counts[depth] = 0, and if the next element is an outer END,
-  increment the count at the outer depth, as in (c).
+  On exit: clear the count at this depth, and if the next element is an
+  outer END, increment the count at the outer depth, as in (c).
 
   Every exit and skip in the advance phase goes through
   nfa_state_exit_to(), which clears the exited depth slot and counts one
@@ -1784,15 +1809,37 @@ IX-4. Per-Element advance Behavior
 IX-5. State Deduplication: nfa_append_state_unique()
 
 When adding a new state to a context, it is compared against existing
-states;
-if an identical state already exists, it is not added.
+states; if an identical state already exists, it is not added.
 
-Comparison criteria: elemIdx + counts[0..elem->depth] (see VI-1)
+Comparison criteria: stateNo (see VI-1)
 
 This deduplication is the core mechanism that suppresses NFA state
 explosion.
 Because DFS order causes preferred-branch states to be added first,
 identical states from lower-priority branches are automatically discarded.
+
+When the pattern has at most RPR_STATE_SET_MAX (2^20) states,
+ExecRPRInitStates() allocates nfaStateStamp, an array indexed by state
+number, and the test is one array read.  nfa_stamp_begin() hands each
+context about to advance a new stamp (nfaStampCtx); a state is present when
+its slot holds a stamp at or above nfaStampStep, the first stamp of the
+current set, and adding it writes nfaStampCtx there.  The stamps grow, so a
+new set needs no clearing; on wraparound the array is zeroed and the
+numbering starts over.  A pattern with more states keeps no array and scans
+the context's own list instead.
+
+Merging across contexts.  When the pattern is mergeable (rpPattern->
+isMergeable: SKIP PAST LAST ROW, a frame running to the partition end, and
+no DEFINE that reads the match start), equal states have equal futures in
+every context, whichever row it started on.  The set then spans every
+context advanced on the same row, oldest first: nfa_stamp_begin() starts a
+new set only on a new row.  A newer context therefore drops a state an
+older one already holds -- the older context would produce the same match
+and outrank it -- and sets lostToOlder.  Right after its advance, a context left with
+neither states nor a match of its own, having lost a state to an older one,
+is freed and counted as merged (Contexts Merged in EXPLAIN).  Without the
+stamp array nothing is merged across contexts.  A context with a recorded
+match keeps it; the SKIP logic decides it (X-2).
 
 IX-6. Cycle Detection: nfaVisitedEnds
 
@@ -1835,7 +1882,7 @@ To prevent this:
 
   Nothing else is marked, because nothing else can cycle.  A revisit is
   a cycle only when it carries no progress, and a state is really
-  (elemIdx, counts) -- the identity nfa_append_state_unique() compares.
+  stateNo -- the identity nfa_append_state_unique() compares.
   A VAR consumes a row, and so does every derivation of a body that
   cannot match empty; a loop-back into either is progress, not a cycle.
   Marking them would discard legitimate re-entry and lose the match
@@ -2044,7 +2091,10 @@ XI-4. Execution Trace
 The trace lists every variable's DEFINE value together for readability.  In
 the lazy model each variable is evaluated only when a state consumes it
 (nfa_eval_var_match); a variable no state tests at a row stays
-RPR_VAR_UNEVALUATED.
+RPR_VAR_UNEVALUATED.  A state is written {elemIdx, counts=[own count]}; its
+stateNo is bases[elemIdx] + count, so A owns numbers 0-1 and B 2-3.  The
+window is mergeable (IX-5): SKIP PAST LAST ROW, a frame to the partition
+end, and PREV does not read the match start.
 
 --- Row 0 (price=100) ---
 
@@ -2114,15 +2164,15 @@ RPR_VAR_UNEVALUATED.
     C1.states = [{elemIdx=0, counts=[1]}]
     C2.states = [{elemIdx=0, counts=[1]}]
 
-    Phase 2 (Advance), in C1 and again in C2:
+    Phase 2 (Advance), C1 first:
       {elemIdx=0, counts=[1]}: Greedy -> loop + exit
         Loop: {elemIdx=0, counts=[1]}
         Exit: reset counts[0]=0, next(=1) -> {elemIdx=1, counts=[0]}
     C1.states = [{elemIdx=0, counts=[1]}, {elemIdx=1, counts=[0]}]
-    C2.states = [{elemIdx=0, counts=[1]}, {elemIdx=1, counts=[0]}]
 
-    C2 now holds the same states as C1, and nothing collapses them; C2
-    runs on until C1's match frees it.
+    C2 then reaches the same two states, stateNo 1 and 2, which C1 already
+    holds in this row's set; both are dropped and C2 is left with neither
+    states nor a match.  C2 is freed and counted as merged.
 
   Context C3 created (matchStartRow=3).
 
@@ -2134,7 +2184,7 @@ RPR_VAR_UNEVALUATED.
     varMatched = [false, true]
 
   ExecRPRProcessRow(3):
-    Phase 1 (Match), in C1 (C2 goes the same way):
+    Phase 1 (Match):
       {elemIdx=0, counts=[1]}: A does not match -> removed
       {elemIdx=1, counts=[0]}: B matches -> counts=[1]
     C1.states = [{elemIdx=1, counts=[1]}]
@@ -2157,8 +2207,8 @@ RPR_VAR_UNEVALUATED.
 --- Row 4 (price=130) ---
 
   update_reduced_frame(4) called.
-  C2 and C3 were freed when C1 recorded its match: under SKIP PAST LAST ROW
-  every context that started within the match's range is freed there.
+  C3 was freed when C1 recorded its match: under SKIP PAST LAST ROW every
+  context that started within the match's range is freed there.
   C4 is the head context and starts at 4, so it is the target.
 
   DEFINE values, row 4:
@@ -2357,15 +2407,17 @@ matched, with length matchEndRow - matchStartRow + 1 (0 for an empty match),
 or else as failed.  ExecRPRCleanupDeadContexts() counts a context that died
 without a recorded match as failed, unless it never processed its start row,
 as with one created for a row beyond the partition.  SKIP PAST LAST ROW
-counts the contexts it
-frees because they start inside a recorded match as skipped (X-2).
+counts the contexts it frees because they start inside a recorded match as
+skipped (X-2), and a context freed because its states all went to older
+contexts counts as merged (IX-5).
 ExecRPRRecordContextFailure() reports a failure of length 1 as pruned and any
 other as mismatched, so the pruned counter is not SKIP pruning.  Every length
 but a match's is lastProcessedRow - matchStartRow + 1.  Matched, mismatched
 and skipped carry min/max/avg lengths, shown only when the count is
 nonzero.  The text format folds these into the NFA States, NFA Contexts and
 NFA lines and prints the skipped line only when that count is nonzero;
-the other formats emit every count as its own property.
+the other formats emit every count as its own property.  Merged contexts
+appear in every format only when their count is nonzero.
 
 Chapter XIII  Summary of Key Design Decisions
 ============================================================================
@@ -2408,9 +2460,8 @@ XIII-4. Memory Pool Management
   that is freed in release_partition.
 
   NFA states are created and destroyed in large numbers per row, so the
-  free list avoids palloc/pfree overhead.  Their size varies (the
-  counts[] array), but maxDepth is fixed within a single query, so all
-  states have the same size.
+  free list avoids palloc/pfree overhead.  Every state has the same fixed
+  size: an element index and a state number.
 
 XIII-5. Execution Optimization Summary
 
@@ -2444,9 +2495,10 @@ XIII-5. Execution Optimization Summary
 
   (3) State Deduplication (IX-5)
 
-    During advance, DFS may generate states with the same (elemIdx, counts)
-    combination through multiple paths.  nfa_append_state_unique() blocks
-    duplicate addition during advance.
+    During advance, DFS may generate states with the same stateNo through
+    multiple paths.  nfa_append_state_unique() blocks duplicate addition
+    during advance, with one read of the stamp array when the pattern has
+    at most RPR_STATE_SET_MAX states.
 
     Significance: Prevents exponential growth of the state count in
     ALT branches and quantifier expansion. Since DFS order causes the
@@ -2507,6 +2559,17 @@ XIII-5. Execution Optimization Summary
     Significance: Prunes subsequent contexts whose start rows overlap
     with a prior match range, avoiding unnecessary processing.
 
+  (8) Cross-Context Merge (IX-5)
+
+    When the window is mergeable, the stamp set of IX-5 spans every
+    context advanced on a row, oldest first, so a newer context drops the
+    states an older one already holds and is freed once it has nothing
+    left of its own.
+
+    Significance: Contexts that have caught up with an older one stop
+    costing anything, so a long run of overlapping start rows keeps few
+    live contexts.
+
 Appendix A. Data Structure Relationship Diagram
 ============================================================================
 
@@ -2531,7 +2594,8 @@ Appendix A. Data Structure Relationship Diagram
     +--- rpPattern: RPRPattern*
          |--- numVars: int
          |--- varNames: char**
-         |--- maxDepth: RPRDepth
+         |--- numStates: int64 (size of the state numbering)
+         |--- isMergeable: bool (contexts may share states; IX-5)
          |--- numElements: int
          +--- elements: RPRPatternElement[]  (flat array)
               |--- varId      (1B)
@@ -2554,15 +2618,17 @@ Appendix A. Data Structure Relationship Diagram
     |--- nfaVisitedMinWord / nfaVisitedMaxWord: int16
     |        (touched-word range for fast reset)
     |--- nfaLastProcessedRow: int64 (-1 = none)
-    |--- nfaStateSize: Size (pre-calculated RPRNFAState allocation size)
+    |--- nfaStateBase: int64[] (first state number of each element)
+    |--- nfaStateStamp: uint32[] (per state number; NULL when too many)
     |--- nfaContext <-> nfaContextTail (doubly-linked list)
     |   +--- RPRNFAContext
     |       |--- states: RPRNFAState* (linked list)
     |       |   |--- elemIdx
-    |       |   +--- counts[]
+    |       |   +--- stateNo
     |       |--- matchStartRow, matchEndRow
     |       |--- lastProcessedRow
-    |       +--- matchedState (the FIN-arriving state, moved here)
+    |       |--- matchedState (the FIN-arriving state, moved here)
+    |       +--- lostToOlder (a state went to an older context)
     |--- nfaContextFree (recycling pool)
     +--- nfaStateFree (recycling pool)
 

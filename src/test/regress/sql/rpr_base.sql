@@ -7204,12 +7204,13 @@ SELECT format($$SELECT COUNT(*) OVER w FROM rpr_errors
      FROM generate_series(1, 240) i)) \gexec
 \set ECHO all
 
--- Pattern nesting-depth boundary: 254 levels are accepted, 255 rejected.
+-- Pattern nesting-depth boundary: 254 levels pass the depth check, 255 fail it.
 -- The depth is checked at parse time on the pattern as written, before any
 -- optimization.
 -- ECHO is silenced so the generated deeply nested patterns do not flood the
 -- expected output.
---   254 nested GROUP{3,7}? -> depth 254 = maximum, accepted.
+--   254 nested GROUP{3,7}? -> depth 254 = maximum, then rejected because
+--                             its bounds overflow the state numbering.
 --   255 nested GROUP{3,7}? -> depth 255 > maximum, rejected.
 \set ECHO none
 SELECT format($$SELECT id, val, COUNT(*) OVER w FROM rpr_errors
@@ -7258,7 +7259,8 @@ SELECT format($$EXPLAIN (COSTS OFF) SELECT count(*) OVER w
   repeat('A | (', 255), repeat(')', 255)) \gexec
 \set ECHO all
 
--- Merging (A | B) (A | B) into (A | B){2} keeps the depth: 253 pass, 254 fail.
+-- Merging (A | B) (A | B) into (A | B){2} keeps the depth: 253 pass the depth
+-- checks and then overflow the state numbering, 254 fail them.
 \set ECHO none
 SELECT format($$SELECT id, count(*) OVER w
   FROM (VALUES

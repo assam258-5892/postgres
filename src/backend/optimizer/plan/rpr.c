@@ -54,11 +54,11 @@ static RPRPatternNode *optimizeGroupPattern(RPRPatternNode *pattern);
 static RPRPatternNode *optimizeRPRPattern(RPRPatternNode *pattern);
 static void scanRPRPatternRecursive(RPRPatternNode *node, char **varNames,
 									int *numVars, int *numElements,
-									RPRDepth depth, RPRDepth *maxDepth);
+									RPRDepth depth);
 static void scanRPRPattern(RPRPatternNode *node, char **varNames, int *numVars,
-						   int *numElements, RPRDepth *maxDepth);
+						   int *numElements);
 static RPRPattern *makeRPRPattern(int numVars, int numElements,
-								  RPRDepth maxDepth, char **varNamesStack);
+								  char **varNamesStack);
 static RPRVarId getVarIdFromPattern(RPRPattern *pat, const char *varName);
 static RPRElemFlags fillRPRPatternVar(RPRPatternNode *node, RPRPattern *pat,
 									  int *idx, RPRDepth depth);
@@ -1109,7 +1109,7 @@ optimizeRPRPattern(RPRPatternNode *pattern)
  */
 static void
 scanRPRPatternRecursive(RPRPatternNode *node, char **varNames, int *numVars,
-						int *numElements, RPRDepth depth, RPRDepth *maxDepth)
+						int *numElements, RPRDepth depth)
 {
 	int			i;
 
@@ -1127,9 +1127,6 @@ scanRPRPatternRecursive(RPRPatternNode *node, char **varNames, int *numVars,
 	if (depth >= RPR_DEPTH_MAX)
 		elog(ERROR, "pattern nesting depth %d exceeds maximum %d",
 			 depth, RPR_DEPTH_MAX - 1);
-
-	/* Track maximum depth */
-	*maxDepth = Max(*maxDepth, depth);
 
 	switch (node->nodeType)
 	{
@@ -1159,7 +1156,7 @@ scanRPRPatternRecursive(RPRPatternNode *node, char **varNames, int *numVars,
 			foreach_node(RPRPatternNode, child, node->children)
 			{
 				scanRPRPatternRecursive(child, varNames,
-										numVars, numElements, depth, maxDepth);
+										numVars, numElements, depth);
 			}
 			break;
 
@@ -1176,7 +1173,7 @@ scanRPRPatternRecursive(RPRPatternNode *node, char **varNames, int *numVars,
 			foreach_node(RPRPatternNode, child, node->children)
 			{
 				scanRPRPatternRecursive(child, varNames,
-										numVars, numElements, depth + 1, maxDepth);
+										numVars, numElements, depth + 1);
 			}
 
 			/* Add END element if group has non-trivial quantifier (not {1,1}) */
@@ -1194,7 +1191,7 @@ scanRPRPatternRecursive(RPRPatternNode *node, char **varNames, int *numVars,
 				/* Each branch is terminated by a SEP branch-separator marker */
 				(*numElements)++;
 				scanRPRPatternRecursive(child, varNames,
-										numVars, numElements, depth, maxDepth);
+										numVars, numElements, depth);
 			}
 			break;
 	}
@@ -1205,17 +1202,16 @@ scanRPRPatternRecursive(RPRPatternNode *node, char **varNames, int *numVars,
  *		Scan pattern parse tree (pass 1 entry point).
  *
  * Collects unique variable names (appending to those from DEFINE clause),
- * counts total elements (including FIN marker), and tracks maximum depth.
+ * counts total elements (including FIN marker), and checks nesting depth.
  * Reports error if element count exceeds RPR_ELEMIDX_MAX.
  */
 static void
 scanRPRPattern(RPRPatternNode *node, char **varNames, int *numVars,
-			   int *numElements, RPRDepth *maxDepth)
+			   int *numElements)
 {
 	*numElements = 0;
-	*maxDepth = 0;
 
-	scanRPRPatternRecursive(node, varNames, numVars, numElements, 0, maxDepth);
+	scanRPRPatternRecursive(node, varNames, numVars, numElements, 0);
 
 	(*numElements)++;			/* +1 for FIN marker */
 
@@ -1235,18 +1231,13 @@ scanRPRPattern(RPRPatternNode *node, char **varNames, int *numVars,
  * the elements array. The elements array is zero-initialized.
  */
 static RPRPattern *
-makeRPRPattern(int numVars, int numElements, RPRDepth maxDepth,
-			   char **varNamesStack)
+makeRPRPattern(int numVars, int numElements, char **varNamesStack)
 {
 	RPRPattern *result;
 	int			i;
 
 	result = makeNode(RPRPattern);
 	result->numVars = numVars;
-
-	/* depth < RPR_DEPTH_MAX, so maxDepth + 1 does not exceed RPR_DEPTH_MAX. */
-	Assert(maxDepth < RPR_DEPTH_MAX);
-	result->maxDepth = maxDepth + 1;	/* +1: depth is 0-based */
 	result->numElements = numElements;
 
 	/* Copy varNames (pattern must have at least one variable) */
@@ -1648,6 +1639,61 @@ finalizeRPRPattern(RPRPattern *result)
 }
 
 /*
+ * RPRStateBases
+ *		Number the NFA states of a compiled pattern.
+ *
+ * A state sits on one element and carries the counts of that element and of
+ * the groups enclosing it.  Each element owns a contiguous block of numbers,
+ * one per combination of those counts, mixed-radix with the outermost group
+ * most significant and the element's own count least: a state's number is
+ * bases[e] + ((c0 * R1 + c1) * ... ) * R(e) + own count, where R is
+ * RPRElemRadix().  The elements are laid out in pre-order with each group's
+ * body at the group's depth plus one, so a stack of radix products indexed
+ * by depth covers the enclosing groups.
+ *
+ * Fills bases[] when given and returns the total number of states, raising
+ * an error if that overflows int64.
+ */
+int64
+RPRStateBases(const RPRPattern *pattern, int64 *bases)
+{
+	int64		prod[RPR_DEPTH_MAX + 1];
+	int64		total = 0;
+
+	prod[0] = 1;
+	for (int i = 0; i < pattern->numElements; i++)
+	{
+		const RPRPatternElement *elem = &pattern->elements[i];
+		int64		radix = RPRElemRadix(elem);
+		int64		size;
+
+		if (pg_mul_s64_overflow(prod[elem->depth], radix, &size))
+			goto overflow;
+		if (bases)
+			bases[i] = total;
+		if (pg_add_s64_overflow(total, size, &total))
+			goto overflow;
+
+		/* A group's body counts the group as its innermost enclosing one */
+		if (RPRElemIsBegin(elem))
+		{
+			Assert(elem->depth < RPR_DEPTH_MAX);
+			prod[elem->depth + 1] = size;
+		}
+	}
+
+	return total;
+
+overflow:
+	ereport(ERROR,
+			errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+			errmsg("pattern too complex"),
+			errdetail("The quantifier bounds of the pattern yield more than %lld states.",
+					  (long long) PG_INT64_MAX));
+	return 0;					/* keep compiler quiet */
+}
+
+/*
  * buildRPRPattern
  *		Compile pattern parse tree to flat bytecode array.
  *
@@ -1670,7 +1716,6 @@ buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 	char	   *varNamesStack[RPR_VARID_MAX + 1];
 	int			numVars;
 	int			numElements;
-	RPRDepth	maxDepth;
 	int			idx;
 
 	/* Caller must check for NULL pattern before calling */
@@ -1696,7 +1741,7 @@ buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 	}
 
 	/* Scan pattern: collect variables, count elements, validate limits */
-	scanRPRPattern(optimized, varNamesStack, &numVars, &numElements, &maxDepth);
+	scanRPRPattern(optimized, varNamesStack, &numVars, &numElements);
 
 	/*
 	 * numVars may reach RPR_VARID_MAX + 1 (valid varIds are 0 ..
@@ -1705,7 +1750,7 @@ buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 	Assert(numVars <= RPR_VARID_MAX + 1);
 
 	/* Allocate result structure */
-	result = makeRPRPattern(numVars, numElements, maxDepth, varNamesStack);
+	result = makeRPRPattern(numVars, numElements, varNamesStack);
 
 	/* Fill elements (pass 2) */
 	idx = 0;
@@ -1713,6 +1758,13 @@ buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 
 	/* Finalize: set up next pointers, flags, and add FIN marker */
 	finalizeRPRPattern(result);
+
+	/* Number the states, rejecting bounds that overflow the numbering */
+	result->numStates = RPRStateBases(result, NULL);
+
+	result->isMergeable = (rpSkipTo == ST_PAST_LAST_ROW &&
+						   (frameOptions & FRAMEOPTION_END_UNBOUNDED_FOLLOWING) &&
+						   !hasMatchStartDependent);
 
 	return result;
 }

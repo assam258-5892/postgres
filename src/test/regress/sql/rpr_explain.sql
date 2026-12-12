@@ -9,7 +9,7 @@
 -- This test suite validates EXPLAIN output for RPR queries,
 -- including NFA statistics shown in EXPLAIN ANALYZE:
 --   - NFA States: peak, total, merged
---   - NFA Contexts: peak, total, pruned
+--   - NFA Contexts: peak, total, pruned, merged
 --   - NFA: matched (len min/max/avg), mismatched (len min/max/avg)
 --   - NFA: skipped (len min/max/avg)
 --   - Pattern deparse formatting
@@ -650,7 +650,7 @@ WINDOW w AS (
 );');
 
 -- ============================================================
--- Context Statistics Tests (peak, total, pruned + skipped)
+-- Context Statistics Tests (peak, total, pruned, merged + skipped)
 
 -- Unbounded quantifier at start
 CREATE VIEW rpr_ev_ctx_overlap_unbounded AS
@@ -671,6 +671,30 @@ WINDOW w AS (
     ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
     AFTER MATCH SKIP PAST LAST ROW
     PATTERN (A+ B)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 0
+);');
+
+-- The same rows with A{1,1100000}: the pattern has more numbered states than
+-- the stamp array holds, so duplicates are found by scanning a context's own
+-- states and no context is merged into an older one
+CREATE VIEW rpr_ev_ctx_many_states AS
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A{1,1100000} B)
+    DEFINE A AS v % 5 <> 0, B AS v % 5 = 0
+);
+SELECT line FROM unnest(string_to_array(pg_get_viewdef('rpr_ev_ctx_many_states'), E'\n')) AS line WHERE line ~ 'PATTERN';
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 50) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A{1,1100000} B)
     DEFINE A AS v % 5 <> 0, B AS v % 5 = 0
 );');
 
@@ -903,7 +927,8 @@ WINDOW w AS (
 );');
 
 -- DEFINE uses FIRST (match_start-dependent)
--- Same pattern as rpr_ev_ctx_overlap_unbounded but with FIRST in DEFINE.
+-- Same pattern as rpr_ev_ctx_overlap_unbounded but with FIRST in DEFINE:
+-- equal states no longer have equal futures, so no context is merged.
 CREATE VIEW rpr_ev_ctx_define_first AS
 SELECT count(*) OVER w
 FROM generate_series(1, 50) AS s(v)
@@ -926,8 +951,8 @@ WINDOW w AS (
 );');
 
 -- DEFINE uses only LAST without offset
--- LAST(v) is match_start-independent (always currentpos).  Compare with
--- rpr_ev_ctx_overlap_unbounded above.
+-- LAST(v) is match_start-independent (always currentpos), so contexts merge
+-- as in rpr_ev_ctx_overlap_unbounded above.
 CREATE VIEW rpr_ev_ctx_define_last AS
 SELECT count(*) OVER w
 FROM generate_series(1, 50) AS s(v)
@@ -949,7 +974,7 @@ WINDOW w AS (
     DEFINE A AS v % 5 <> 0, B AS LAST(v) % 5 = 0
 );');
 
--- Compound PREV(FIRST()) (match_start-dependent)
+-- Compound PREV(FIRST()) (match_start-dependent): no context is merged
 CREATE VIEW rpr_ev_ctx_define_compound AS
 SELECT count(*) OVER w
 FROM generate_series(1, 50) AS s(v)

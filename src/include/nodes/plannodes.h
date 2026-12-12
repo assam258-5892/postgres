@@ -1306,10 +1306,22 @@ typedef struct RPRPattern
 	int			numVars;		/* number of pattern variables */
 	char	  **varNames;		/* array of variable names (DEFINE order
 								 * first) */
-	RPRDepth	maxDepth;		/* deepest group nesting depth plus one, i.e.
-								 * the length of a state's counts[] */
 	int			numElements;	/* number of elements */
 	RPRPatternElement *elements;	/* array of pattern elements */
+
+	/*
+	 * A state is numbered by its element and the counts of the element and
+	 * its enclosing groups; see RPRStateBases().  numStates is the size of
+	 * that numbering, checked against overflow when the pattern is built.
+	 */
+	int64		numStates;		/* number of distinct NFA states */
+
+	/*
+	 * Contexts started at different rows may share equal states: SKIP PAST
+	 * LAST ROW, a frame running to the partition end, and no DEFINE that
+	 * reads the match start.
+	 */
+	bool		isMergeable;
 } RPRPattern;
 
 /* ----------------

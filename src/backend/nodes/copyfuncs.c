@@ -172,7 +172,6 @@ _copyRPRPattern(const RPRPattern *from)
 	RPRPattern *newnode = makeNode(RPRPattern);
 
 	COPY_SCALAR_FIELD(numVars);
-	COPY_SCALAR_FIELD(maxDepth);
 	COPY_SCALAR_FIELD(numElements);
 
 	/* Deep copy the varNames array (DEFINE clause is required) */
@@ -190,6 +189,9 @@ _copyRPRPattern(const RPRPattern *from)
 	newnode->elements = palloc_array(RPRPatternElement, from->numElements);
 	memcpy(newnode->elements, from->elements,
 		   from->numElements * sizeof(RPRPatternElement));
+
+	COPY_SCALAR_FIELD(numStates);
+	COPY_SCALAR_FIELD(isMergeable);
 
 	return newnode;
 }
