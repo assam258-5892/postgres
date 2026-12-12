@@ -2791,6 +2791,11 @@ typedef struct WindowAggState
 								 * parked on this row by any context */
 	int			nfaNumDefine;	/* DEFINE predicates; a VAR past them is true
 								 * on every row */
+	RPRStateSet nfaJoin;		/* join memo: arrivals at elements several
+								 * epsilon edges lead to, see execRPR.c */
+	int64		nfaJoinRadix;	/* nullable ENDs plus one, or 1 when the mark
+								 * count does not fit the key */
+	bool		nfaHasJoin;		/* the pattern has RPR_ELEM_JOIN elements */
 	RPRStateSet nfaDomBest;		/* for each compared count started at a state
 								 * number, the highest state number an older
 								 * context parked on this row, plus one */
@@ -2811,6 +2816,8 @@ typedef struct WindowAggState
 											 * (match_start-dependent) */
 	bitmapword *nfaVisitedEnds; /* nullable ENDs reached in this DFS, indexed
 								 * by elemIdx (cycle detection) */
+	int			nfaVisitedCount;	/* bits set in nfaVisitedEnds since its
+									 * last reset */
 	int16		nfaVisitedMinWord;	/* lowest bitmapword index touched since
 									 * last reset (PG_INT16_MAX = none) */
 	int16		nfaVisitedMaxWord;	/* highest bitmapword index touched since

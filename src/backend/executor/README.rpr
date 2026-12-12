@@ -728,7 +728,8 @@ V-2. The 5 Phases of buildRPRPattern()
   Phase 2: Statistics collection (scanRPRPattern)
   Phase 3: Memory allocation (makeRPRPattern)
   Phase 4: NFA element fill (fillRPRPattern)
-  Phase 5: Finalization (finalizeRPRPattern), fast-finish marking
+  Phase 5: Finalization (finalizeRPRPattern), join marking
+           (markRPRPatternJoins, IX-6), fast-finish marking
            (computeExitMayFin, VIII), then state numbering
            (RPRStateBases, VI-1) and the merge test (isMergeable, IX-5)
 
@@ -892,6 +893,15 @@ Element flags (1 byte, bitmask):
         Orders the fast-forward ahead of the loop-back below min,
         where the group's own greed says nothing. (V-6)
 
+  0x08  RPR_ELEM_EMPTY_LAST         (END)
+        Every consuming derivation of the group body has a same-mapping
+        counterpart that ranks above the body's top empty derivation.
+        Lets an empty iteration below min leave the group. (V-6, IX-6)
+
+  0x10  RPR_ELEM_JOIN               (ALT, BEGIN, END, min-0 VAR)
+        Two or more epsilon edges lead to the element, so one expansion
+        can reach it more than once with the same counts. (IX-6)
+
   0x20  RPR_ELEM_EXIT_MAY_FIN       (VAR, END)
         The first path from the element's exit may reach FIN before a
         VAR.  Without it the fast finish of VIII is skipped.
@@ -900,6 +910,8 @@ Element flags (1 byte, bitmask):
     RPRElemIsReluctant(e)        (e)->flags & 0x01
     RPRElemCanEmptyLoop(e)       (e)->flags & 0x02
     RPRElemIsEmptyPreferred(e)   (e)->flags & 0x04
+    RPRElemIsEmptyLast(e)        (e)->flags & 0x08
+    RPRElemIsJoin(e)             (e)->flags & 0x10
     RPRElemExitMayFin(e)         (e)->flags & 0x20
 
 Roles of next and jump:
@@ -1030,9 +1042,10 @@ At runtime (nfa_expand), the flag controls Depth-First Search
     Greedy:    primary path = next (enter group), second path = END.next (skip)
     Reluctant: primary path = END.next (skip), second path = next (enter group)
 
-V-6. Empty Match Flags (RPR_ELEM_EMPTY_LOOP, RPR_ELEM_EMPTY_PREFERRED)
+V-6. Empty Match Flags (RPR_ELEM_EMPTY_LOOP, RPR_ELEM_EMPTY_PREFERRED,
+     RPR_ELEM_EMPTY_LAST)
 
-Both flags are set during Phase 4 (fillRPRPatternGroup) on the END element
+The flags are set during Phase 4 (fillRPRPatternGroup) on the END element
 and describe the group's body, not the group itself.  fillRPRPattern*
 returns them for every node and the END inherits the body's pair: a
 concatenation carries a bit only when every child does (AND), an
@@ -1063,6 +1076,23 @@ equals max, so the group has no choice of iteration count left to be
 greedy or reluctant about, while the body still prefers to consume rows.
 The flag is what distinguishes ((A? B?){2}) from ((A?? B??){2}).
 (See IX-4(c) for detailed runtime behavior.)
+
+RPR_ELEM_EMPTY_LAST -- for every derivation of the body that consumes
+rows there is one with the same row -> variable mapping that ranks above
+the body's top empty derivation.  It implies RPR_ELEM_EMPTY_LOOP and
+excludes RPR_ELEM_EMPTY_PREFERRED.  A greedy min-0 VAR has it; a
+concatenation has it when every child does; a greedy min-0 group has it
+when its body cannot match empty or has it itself, and a reluctant min-0
+group never has it; an alternation has it only when its last branch is the
+only nullable one and has it.  The comments in fillRPRPatternGroup() and
+fillRPRPatternAlt() give the arguments.
+
+  (A? B?)+      greedy optional children -> END gets the flag
+  (A?? B??)+    reluctant children prefer empty -> no flag
+  (A? | B)+     the nullable branch is first -> no flag
+
+The cycle guard of IX-6 uses it to leave the group on an empty iteration
+below min.
 
 Chapter VI  NFA Runtime Data Structures
 ============================================================================
@@ -1184,6 +1214,10 @@ VI-3. RPR Fields of WindowAggState
   nfaVisitedEnds                Nullable ENDs this DFS reached (cycle check)
   nfaVisitedMinWord             Lowest bitmapword index touched since reset
   nfaVisitedMaxWord             Highest bitmapword index touched since reset
+  nfaVisitedCount               Bits set in nfaVisitedEnds since reset
+  nfaJoin / nfaJoinRadix        Join memo of IX-6 (two ways); nullable ENDs
+                                plus one, or 1 when the key would overflow
+  nfaHasJoin                    The pattern has RPR_ELEM_JOIN elements
   nfaNumbering                  Each element's base, radix and the
                                 reciprocal dividing by it (VI-1), and the
                                 compared count of IX-5 dominance
@@ -1657,7 +1691,7 @@ nfa_fast_finish() expands a copy of the first state with firstPathOnly,
 so the first VAR the walk reaches ends it unevaluated, and the next row
 is never read for the match.  If the walk records a match ending on row
 r, the context's states are dropped, since they rank lower; if a VAR
-comes first, nothing changes.  The walk starts with the context's set
+comes first, nothing changes.  The walk starts with the context's sets
 cleared, so that nothing the step reached cuts its path, and leaves the
 state counters as they were.
 
@@ -2003,22 +2037,43 @@ To prevent this:
   arrival at an END increments its count, so the fall-through reaches
   min in bounded steps and then exits through the guard.
 
-  The count advances one empty iteration at a time, and each step is a
-  step of the expansion, so the cost follows the lower bound -- which the grammar
-  caps only at RPR_QUANTITY_INF.  The steps cannot be collapsed by
-  setting the count to the bound directly: the intermediate counts are
-  the enumeration order, and each one parks the body's consuming
-  branches at a rank of its own.  ((A? | B){4} C) over rows
-  {B},{A},{A,C},{C} matches rows 1-3, which needs the loop-back at
-  count 3 specifically.
+  When the END carries RPR_ELEM_EMPTY_LAST (V-6) the guard exits below
+  min as well, the remaining iterations taken as empty.  A derivation that
+  goes on past the empty iteration with consuming ones maps the same rows
+  as one that takes the body's higher-ranked counterpart in its place and
+  pads with empty iterations after, so the loop-back could only park
+  states for derivations that never win.  The ((A? | B){3} C) case above
+  has no such flag: its nullable branch comes first.
+
+  Otherwise the count advances one empty iteration at a time, and each step
+  is a step of the expansion, so the cost follows the lower bound -- which
+  the grammar caps only at RPR_QUANTITY_INF.  The steps cannot be collapsed
+  by setting the count to the bound directly: the intermediate counts are
+  the enumeration order, and each one parks the body's consuming branches at
+  a rank of its own.  ((A? | B){4} C) over rows {B},{A},{A,C},{C} matches
+  rows 1-3, which needs the loop-back at count 3 specifically.
 
   That bound is on the count, not on the expansion.  Within one
   expansion only a nullable END is marked, and once a mark is set the
-  expand-once rule of IX-5 no longer applies, so ALT and BEGIN may be
+  expand-once rule of IX-5 no longer applies, so ALT and BEGIN could be
   re-entered any number of times; where several alternations in a row
-  have nullable branches, the expansion enumerates paths instead of
-  states and costs 2^k for k such alternations.  See the XXX at the
-  marking site in nfa_expand().
+  have nullable branches, the expansion would enumerate paths instead of
+  states, 2^k for k such alternations.  The join memo prevents that.
+
+  Join memo.  markRPRPatternJoins() flags RPR_ELEM_JOIN on an ALT, BEGIN,
+  non-nullable END or min-0 VAR that two or more epsilon edges lead to.
+  The subtree explored from an arrival depends only on its stateNo and on
+  which nullable ENDs are marked, and since marks are never cleared within
+  one source's DFS, the number of marks (nfaVisitedCount) identifies them.
+  A second arrival at a join with the same stateNo and mark count would
+  repeat the first one's complete subtree, so nfa_join_seen() drops it and
+  counts it as merged.  nfaJoin keys stateNo * nfaJoinRadix + mark count in
+  two ways: arrivals with no mark set are kept for the whole context
+  step, like the control states of IX-5, and only min-0 VARs need it
+  there; arrivals with marks set are kept for one source.  When the key
+  would overflow int64, marked arrivals are not cut.  The cycle guard runs
+  before the memo, since an arrival at a marked END is an empty iteration
+  whose exit belongs at that rank.
 
   Marks are never cleared during a DFS.  Clearing the body's marks on a
   below-min loop-back would disarm the guard for any nested reluctant
@@ -2614,6 +2669,10 @@ XIII-5. Execution Optimization Summary
     - At an END with the RPR_ELEM_EMPTY_LOOP flag set, when count < min,
       the remaining required iterations are treated as empty matches and a
       fast-forward exit path out of the group is added (correctness)
+    - With RPR_ELEM_EMPTY_LAST the guard also exits below min, and the
+      join memo drops repeated arrivals at RPR_ELEM_JOIN elements, so
+      neither the lower bound nor a run of nullable alternations sets the
+      cost of one expansion
 
     Significance: Cycle detection guarantees termination, and
     fast-forward guarantees that the min condition is satisfied.
@@ -2721,6 +2780,8 @@ Appendix A. Data Structure Relationship Diagram
     |--- nfaVisitedEnds: bitmapword* (cycle detection)
     |--- nfaVisitedMinWord / nfaVisitedMaxWord: int16
     |        (touched-word range for fast reset)
+    |--- nfaVisitedCount: int (marks set; keys the join memo)
+    |--- nfaJoin: RPRStateSet (join memo; see IX-6)
     |--- nfaLastProcessedRow: int64 (-1 = none)
     |--- nfaNumbering: RPRElemNumbering[] (base and radix of each element)
     |--- nfaSeen: RPRStateSet (context way and step way; see IX-5)
@@ -2825,18 +2886,20 @@ B-7. PATTERN ((A+ B | C*)+ D)  -- ALT with a nullable branch in a group
   idx  varId    depth  min  max   next  jump  flags
   ---------------------------------------------------------------------------
    0   BEGIN    0      1    INF   1     7
-   1   ALT      1      1    1     2     4     jump -> SEP1
+   1   ALT      1      1    1     2     4     JOIN; jump -> SEP1
    2   A        1      1    INF   3     -1
    3   B        1      1    1     7     -1    branch 1 -> END
    4   SEP      1      1    1     5     6     branch 1 term.; jump -> SEP2
    5   C        1      0    INF   7     -1
    6   SEP      1      1    1     7     -1    branch 2 terminator (last)
-   7   END      0      1    INF   8     1     EMPTY_LOOP
+   7   END      0      1    INF   8     1     EMPTY_LOOP EMPTY_LAST
    8   D        0      1    1     9     -1
    9   FIN      0      1    1     -1    -1
 
   END has EMPTY_LOOP: branch 2 (C*) is nullable, making the group body
-  nullable.
+  nullable.  It has EMPTY_LAST too: C* is greedy and the only nullable
+  branch, and it is the last.  ALT is a JOIN: BEGIN's entry and END's
+  loop-back both lead to it.
 
 
 References:

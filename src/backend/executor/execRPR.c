@@ -43,13 +43,20 @@
  * Set the visited bit for elemIdx and update the high-water marks
  * (nfaVisitedMin/MaxWord) so that the next reset only has to clear
  * the touched range instead of the full nfaVisitedEnds bitmap.
+ * nfaVisitedCount counts the bits set since that reset; the join memo uses
+ * it in place of the bitmap (see nfa_join_seen()).
  */
 static inline void
 nfa_mark_visited(WindowAggState *winstate, int16 elemIdx)
 {
 	int16		w = WORDNUM(elemIdx);
+	bitmapword	bit = (bitmapword) 1 << BITNUM(elemIdx);
 
-	winstate->nfaVisitedEnds[w] |= ((bitmapword) 1 << BITNUM(elemIdx));
+	if ((winstate->nfaVisitedEnds[w] & bit) == 0)
+	{
+		winstate->nfaVisitedEnds[w] |= bit;
+		winstate->nfaVisitedCount++;
+	}
 	winstate->nfaVisitedMinWord = Min(winstate->nfaVisitedMinWord, w);
 	winstate->nfaVisitedMaxWord = Max(winstate->nfaVisitedMaxWord, w);
 }
@@ -71,6 +78,7 @@ nfa_reset_visited(WindowAggState *winstate)
 		winstate->nfaVisitedMinWord = PG_INT16_MAX;
 		winstate->nfaVisitedMaxWord = -1;
 	}
+	winstate->nfaVisitedCount = 0;
 }
 
 /*
@@ -741,6 +749,57 @@ nfa_dom_register(WindowAggState *winstate, RPRNFAContext *ctx)
 }
 
 /*
+ * Join memo
+ *
+ * An element that two or more epsilon edges lead to (RPR_ELEM_JOIN) can be
+ * reached more than once in one expansion with the same state number.  The
+ * subtree explored from an arrival depends only on its state number and on
+ * which nullable ENDs are marked: nothing else read during the expansion
+ * varies, the expansion stops once matchUpdated is set, and what it parks
+ * feeds back only into duplicate elimination.  Marks are never cleared
+ * within one source's DFS, so the successive bitmaps form a chain and the
+ * number of bits set (nfaVisitedCount) identifies the bitmap.
+ *
+ * A second arrival with equal state number and marks is not nested in the
+ * first one's subtree: reaching an element again without consuming a row
+ * means looping back through an enclosing END, which either becomes marked
+ * or, already marked, exits or counts up.  So the first subtree is complete,
+ * and the second would repeat it exactly; it is dropped.  This keeps a run
+ * of alternations with nullable branches, (A?|B?){k} C with C false, from
+ * enumerating 2^k paths.
+ *
+ * Arrivals with no mark set are recorded for the whole context advance, as
+ * the control states in nfaSeen are: such a subtree is the same in every
+ * source's DFS.  Only min-0 VARs need recording here, since a VAR's state is
+ * also what it parks; their epsilon arrivals carry count 0, apart from a
+ * source VAR's count of at least 1.  Arrivals with marks set are recorded
+ * for one source only.  Both ways of nfaJoin key a state number and a mark
+ * count together as stateNo * nfaJoinRadix + count.
+ */
+#define RPR_JOIN_UNMARKED	0	/* way: no mark set, per context advance */
+#define RPR_JOIN_MARKED		1	/* way: marks set, per source */
+
+static bool
+nfa_join_seen(WindowAggState *winstate, RPRNFAState *state)
+{
+	int			nmarks = winstate->nfaVisitedCount;
+	int64		key;
+
+	Assert(RPRElemIsJoin(&winstate->rpPattern->elements[state->elemIdx]));
+
+	/* Without room for the mark count in the key, arrivals are not cut */
+	if (nmarks > 0 && winstate->nfaJoinRadix == 1)
+		return false;
+
+	key = state->stateNo * winstate->nfaJoinRadix + nmarks;
+	return nfa_leaf_test_and_set(nfa_set_leaf(&winstate->nfaJoin,
+											  nmarks == 0 ? RPR_JOIN_UNMARKED :
+											  RPR_JOIN_MARKED,
+											  key, true),
+								 key);
+}
+
+/*
  * nfa_sets_begin
  *
  * Start the sets for the context about to step.
@@ -757,6 +816,8 @@ static void
 nfa_sets_begin(WindowAggState *winstate, int64 currentPos)
 {
 	nfa_set_clear(&winstate->nfaSeen, RPR_SEEN_CTX);
+	if (winstate->nfaHasJoin)
+		nfa_set_clear(&winstate->nfaJoin, RPR_JOIN_UNMARKED);
 
 	if (!winstate->rpPattern->isMergeable)
 		return;
@@ -1225,7 +1286,7 @@ nfa_expand(WindowAggState *winstate, RPRNFAContext *ctx, RPRNFAStep *first,
 					nfa_push(winstate, &sp, RPR_STEP_ALT, st, sep->jump,
 							 sep->next);
 					cur.state = fork;
-					cur.kind = RPR_STEP_EXPAND;
+					cur.kind = RPR_STEP_ROUTE;
 				}
 				break;
 
@@ -1245,6 +1306,15 @@ nfa_expand(WindowAggState *winstate, RPRNFAContext *ctx, RPRNFAStep *first,
 				if (!RPRElemCanSkip(elem))
 				{
 					cur.kind = RPR_STEP_PARK;
+					break;
+				}
+
+				/* A repeated arrival would park a duplicate and redo the skip */
+				if (RPRElemIsJoin(elem) && nfa_join_seen(winstate, st))
+				{
+					nfa_state_dropped(winstate);
+					winstate->nfaStatesMerged++;
+					next = false;
 					break;
 				}
 
@@ -1284,13 +1354,29 @@ nfa_expand(WindowAggState *winstate, RPRNFAContext *ctx, RPRNFAStep *first,
 				 * lower bound fall through to the must-loop path; each empty
 				 * iteration's arrival increment advances the count toward
 				 * min.
+				 *
+				 * When the body is RPR_ELEM_EMPTY_LAST, leaving below the
+				 * lower bound too, with the remaining iterations taken as
+				 * empty, is exact.  Any derivation that goes on past this
+				 * empty iteration with consuming iterations maps the same
+				 * rows as one that takes the consuming body's counterpart in
+				 * its place and pads with empty iterations after, and that
+				 * one ranks higher: at the first difference the counterpart
+				 * beats the empty iteration.  The two succeed or fail
+				 * together, so the loop-back can only park states for
+				 * derivations that never win.  This keeps (A? B?){m,} from
+				 * expanding once per count up to m.  The loop-back has to run
+				 * otherwise: ((A? | B){4} C) over rows {B},{A},{A,C},{C}
+				 * matches rows 1-3 by going empty twice and taking B only on
+				 * the third iteration.
 				 */
 				if (winstate->nfaVisitedEnds[WORDNUM(st->elemIdx)] &
 					((bitmapword) 1 << BITNUM(st->elemIdx)))
 				{
 					Assert(RPRElemIsEnd(elem) && RPRElemCanEmptyLoop(elem));
 
-					if (RPRElemCanExit(elem, nfa_state_count(winstate, st)))
+					if (RPRElemCanExit(elem, nfa_state_count(winstate, st)) ||
+						RPRElemIsEmptyLast(elem))
 					{
 						Assert(elem->next != RPR_ELEMIDX_INVALID);
 						nfa_state_exit_to(winstate, st, elem->next);
@@ -1327,15 +1413,22 @@ nfa_expand(WindowAggState *winstate, RPRNFAContext *ctx, RPRNFAStep *first,
 				}
 
 				/*
-				 * Only a nullable END is ever marked.
-				 *
-				 * XXX this bounds the cycle, not the cost.  Leaving ALT and
-				 * BEGIN unmarked lets them be re-entered within one expansion
-				 * once a mark is set, so a run of alternations whose branches
-				 * are all nullable enumerates paths rather than states: k
-				 * such alternations cost 2^k.  (A?|B?){30} takes over half an
-				 * hour.
+				 * With marks set, an element several edges lead to is cut on
+				 * a repeated arrival for this source only; see "Join memo".
+				 * The cycle guard runs first: an arrival at a marked END is
+				 * an empty iteration whose exit belongs at this very rank.
 				 */
+				if (RPRElemIsJoin(elem) && !RPRElemIsVar(elem) &&
+					winstate->nfaVisitedMaxWord >= winstate->nfaVisitedMinWord &&
+					nfa_join_seen(winstate, st))
+				{
+					nfa_state_dropped(winstate);
+					winstate->nfaStatesMerged++;
+					next = false;
+					break;
+				}
+
+				/* Only a nullable END is ever marked */
 				if (RPRElemCanEmptyLoop(elem))
 					nfa_mark_visited(winstate, st->elemIdx);
 
@@ -1536,6 +1629,8 @@ nfa_step(WindowAggState *winstate, RPRNFAContext *ctx, RPRVarMatch *varMatched,
 		CHECK_FOR_INTERRUPTS();
 
 		nfa_reset_visited(winstate);
+		if (winstate->nfaHasJoin)
+			nfa_set_clear(&winstate->nfaJoin, RPR_JOIN_MARKED);
 
 		source.state = ctx->states[i];
 		source.kind = source.state.stateNo == 0 ? RPR_STEP_ROUTE :
@@ -1642,7 +1737,7 @@ nfa_first_path_reaches_var(WindowAggState *winstate, RPRNFAState *head)
  * next row is not read for the match.  The walk is skipped when
  * nfa_first_path_reaches_var() shows that a VAR comes first.
  *
- * The walk starts with the context's set cleared, so that nothing the step
+ * The walk starts with the context's sets cleared, so that nothing the step
  * reached cuts its path, and leaves the state counters as they were.
  */
 static void
@@ -1666,6 +1761,11 @@ nfa_fast_finish(WindowAggState *winstate, RPRNFAContext *ctx, int64 endPos)
 	ctx->matchUpdated = false;
 
 	nfa_set_clear(&winstate->nfaSeen, RPR_SEEN_CTX);
+	if (winstate->nfaHasJoin)
+	{
+		nfa_set_clear(&winstate->nfaJoin, RPR_JOIN_UNMARKED);
+		nfa_set_clear(&winstate->nfaJoin, RPR_JOIN_MARKED);
+	}
 	nfa_reset_visited(winstate);
 
 	first.state = ctx->states[0];
@@ -1770,6 +1870,37 @@ ExecRPRInitStates(WindowAggState *winstate)
 		nfa_set_init(&winstate->nfaDomBest, pattern->numStates,
 					 RPR_MAP_LEAF_KEYS, 1);
 	winstate->nfaStepRow = PG_INT64_MIN;
+
+	/*
+	 * The join memo keys a state number with a count of marked nullable ENDs;
+	 * when that does not fit int64, only unmarked arrivals are recorded.
+	 */
+	winstate->nfaHasJoin = false;
+	winstate->nfaJoinRadix = 1;
+	{
+		int64		nullableEnds = 0;
+		int64		numKeys;
+
+		for (int i = 0; i < pattern->numElements; i++)
+		{
+			RPRPatternElement *elem = &pattern->elements[i];
+
+			if (RPRElemIsJoin(elem))
+				winstate->nfaHasJoin = true;
+			if (RPRElemIsEnd(elem) && RPRElemCanEmptyLoop(elem))
+				nullableEnds++;
+		}
+		if (winstate->nfaHasJoin)
+		{
+			if (!pg_mul_s64_overflow(pattern->numStates, nullableEnds + 1,
+									 &numKeys))
+				winstate->nfaJoinRadix = nullableEnds + 1;
+			else
+				numKeys = pattern->numStates;
+			nfa_set_init(&winstate->nfaJoin, numKeys, RPR_SET_LEAF_STATES, 2);
+		}
+	}
+	winstate->nfaVisitedCount = 0;
 
 	winstate->nfaBuildMax = 64;
 	winstate->nfaBuild = palloc_array(RPRNFAState, winstate->nfaBuildMax);

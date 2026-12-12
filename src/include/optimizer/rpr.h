@@ -49,6 +49,22 @@
 											 * empty match */
 #define RPR_ELEM_EMPTY_PREFERRED	0x04	/* END: group body prefers the
 											 * empty match */
+/*
+ * END: for every derivation of the group body that consumes rows there is
+ * a derivation with the same row -> variable mapping that ranks above the
+ * body's top empty derivation (a greedy body of optional elements, for
+ * instance).  Implies RPR_ELEM_EMPTY_LOOP and excludes
+ * RPR_ELEM_EMPTY_PREFERRED.  nfa_expand() uses it to leave the
+ * group as soon as an iteration below the lower bound comes out empty; see
+ * the cycle guard there for why that preserves the preferred match.
+ */
+#define RPR_ELEM_EMPTY_LAST			0x08
+/*
+ * ALT, BEGIN, END or min-0 VAR with two or more incoming epsilon edges.  An
+ * expansion can reach such an element more than once with the same counts;
+ * see nfa_join_seen() in execRPR.c.  Set by markRPRPatternJoins().
+ */
+#define RPR_ELEM_JOIN				0x10
 /* VAR or END: the first path from its exit may reach FIN before a VAR */
 #define RPR_ELEM_EXIT_MAY_FIN		0x20
 
@@ -56,6 +72,8 @@
 #define RPRElemIsReluctant(e)			(((e)->flags & RPR_ELEM_RELUCTANT) != 0)
 #define RPRElemCanEmptyLoop(e)			(((e)->flags & RPR_ELEM_EMPTY_LOOP) != 0)
 #define RPRElemIsEmptyPreferred(e)		(((e)->flags & RPR_ELEM_EMPTY_PREFERRED) != 0)
+#define RPRElemIsEmptyLast(e)			(((e)->flags & RPR_ELEM_EMPTY_LAST) != 0)
+#define RPRElemIsJoin(e)				(((e)->flags & RPR_ELEM_JOIN) != 0)
 #define RPRElemExitMayFin(e)			(((e)->flags & RPR_ELEM_EXIT_MAY_FIN) != 0)
 #define RPRElemIsVar(e)			((e)->varId <= RPR_VARID_MAX)
 #define RPRElemIsBegin(e)		((e)->varId == RPR_VARID_BEGIN)

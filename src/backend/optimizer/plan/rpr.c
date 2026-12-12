@@ -69,6 +69,7 @@ static RPRElemFlags fillRPRPatternAlt(RPRPatternNode *node, RPRPattern *pat,
 static RPRElemFlags fillRPRPattern(RPRPatternNode *node, RPRPattern *pat,
 								   int *idx, RPRDepth depth);
 static void finalizeRPRPattern(RPRPattern *result);
+static void markRPRPatternJoins(RPRPattern *result);
 static void computeExitMayFin(RPRPattern *pattern);
 
 /*
@@ -1282,6 +1283,8 @@ getVarIdFromPattern(RPRPattern *pat, const char *varName)
  * nullable (min 0, can match zero rows), plus RPR_ELEM_EMPTY_PREFERRED when its
  * preferred derivation is the empty one.  A bare variable consumes a row; only
  * a reluctant quantifier that may take zero repetitions prefers to skip it.
+ * RPR_ELEM_EMPTY_LAST goes with a greedy min-0 quantifier, whose empty
+ * derivation ranks below every derivation that consumes a row.
  */
 static RPRElemFlags
 fillRPRPatternVar(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth depth)
@@ -1304,10 +1307,15 @@ fillRPRPatternVar(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth dept
 
 	if (node->min == 0)
 	{
-		/* nullable; a reluctant quantifier also prefers the empty match */
+		/*
+		 * Nullable.  A reluctant quantifier prefers the empty match; a greedy
+		 * one ranks it below every match that consumes a row.
+		 */
 		flags |= RPR_ELEM_EMPTY_LOOP;
 		if (node->reluctant)
 			flags |= RPR_ELEM_EMPTY_PREFERRED;
+		else
+			flags |= RPR_ELEM_EMPTY_LAST;
 	}
 	return flags;
 }
@@ -1339,13 +1347,19 @@ fillRPRPatternVar(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth dept
  * RPR_ELEM_EMPTY_PREFERRED is set when the group's preferred derivation is
  * empty: a reluctant min-0 group prefers to take no iteration, and otherwise
  * the group follows its body.  The END element inherits the body's bits.
+ * RPR_ELEM_EMPTY_LAST is set when every consuming derivation of the group
+ * has a same-mapping counterpart that ranks above the group's top empty
+ * derivation: a greedy group passes the body's bit through, or sets it
+ * itself when min is 0 and the body cannot match empty; a reluctant min-0
+ * group clears it (see the comments in the body).
  */
 static RPRElemFlags
 fillRPRPatternGroup(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth depth)
 {
 	int			groupStartIdx = *idx;
 	int			beginIdx = -1;
-	RPRElemFlags bodyFlags = RPR_ELEM_EMPTY_LOOP | RPR_ELEM_EMPTY_PREFERRED;
+	RPRElemFlags bodyFlags = RPR_ELEM_EMPTY_LOOP | RPR_ELEM_EMPTY_PREFERRED |
+		RPR_ELEM_EMPTY_LAST;
 	RPRElemFlags result;
 
 	/* Add BEGIN marker if group has non-trivial quantifier (not {1,1}) */
@@ -1369,7 +1383,17 @@ fillRPRPatternGroup(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth de
 		groupStartIdx = *idx;	/* children start after BEGIN */
 	}
 
-	/* A concatenation is nullable / empty-preferred iff every child is (AND) */
+	/*
+	 * A concatenation is nullable / empty-preferred / empty-last only when
+	 * every child is (AND).  For empty-last: given a consuming derivation of
+	 * the body, take the first child that consumes in it, replace the
+	 * children before it by their top empty derivations and that child by its
+	 * own counterpart ranking above its top empty derivation.  The result
+	 * maps the same rows and beats the body's top empty derivation at that
+	 * child.  Were some child not empty-last, a derivation consuming in that
+	 * child alone would have no such counterpart: the children before it can
+	 * at best tie, and the child itself loses to its top empty derivation.
+	 */
 	foreach_node(RPRPatternNode, child, node->children)
 		bodyFlags &= fillRPRPattern(child, pat, idx, depth + 1);
 
@@ -1403,10 +1427,30 @@ fillRPRPatternGroup(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth de
 	result = bodyFlags;
 	if (node->min == 0)
 	{
-		/* skippable entirely; if reluctant, the group prefers to skip */
+		/*
+		 * Skippable outright.  A reluctant group prefers the skip, so its top
+		 * empty derivation comes before everything.  A greedy group enters
+		 * first, so the skip ranks below every entering derivation: when the
+		 * body cannot match empty, every entering derivation consumes and the
+		 * group is empty-last outright; when the body is itself empty-last
+		 * (already in bodyFlags), the group's top empty derivation is the
+		 * body's, taken as the single iteration, and a consuming derivation's
+		 * counterpart beats it in its first iteration (an empty iteration at
+		 * or above min stops the loop, so a consuming derivation of a min-0
+		 * group starts with a consuming iteration).  With min >= 1 the
+		 * group's own quantifier adds no derivation of its own, and the
+		 * body's bits stand: leading empty iterations are below min in any
+		 * consuming derivation, and the counterpart keeps them as the body's
+		 * top empty derivation.
+		 */
 		result |= RPR_ELEM_EMPTY_LOOP;
 		if (node->reluctant)
+		{
 			result |= RPR_ELEM_EMPTY_PREFERRED;
+			result &= ~RPR_ELEM_EMPTY_LAST;
+		}
+		else if (!(bodyFlags & RPR_ELEM_EMPTY_LOOP))
+			result |= RPR_ELEM_EMPTY_LAST;
 	}
 	return result;
 }
@@ -1434,6 +1478,8 @@ fillRPRPatternGroup(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth de
  * RPR_ELEM_EMPTY_PREFERRED follows the first branch alone: lexicographic order
  * makes it the preferred one, so whether the later branches prefer empty does
  * not matter.
+ * RPR_ELEM_EMPTY_LAST is set only when the last branch is the only nullable
+ * one and is itself empty-last (see the loop below).
  */
 static RPRElemFlags
 fillRPRPatternAlt(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth depth)
@@ -1449,6 +1495,7 @@ fillRPRPatternAlt(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth dept
 	RPRElemFlags firstFlags = 0;	/* first branch's flags (for
 									 * EMPTY_PREFERRED) */
 	bool		firstBranch = true;
+	bool		emptyLast = false;	/* for RPR_ELEM_EMPTY_LAST, see below */
 
 	/* Add alternation start marker */
 	elem = &pat->elements[*idx];
@@ -1474,7 +1521,21 @@ fillRPRPatternAlt(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth dept
 		altBranchStarts = lappend_int(altBranchStarts, branchStart);
 		branchFlags = fillRPRPattern(alt, pat, idx, depth);
 
-		/* nullable if ANY branch is; empty-preferred per the FIRST branch */
+		/*
+		 * Nullable if any branch is; empty-preferred follows the first
+		 * branch.  Empty-last needs a same-mapping counterpart above the top
+		 * empty derivation for every consuming one.  Branches are tried in
+		 * order and a consuming derivation of one branch has in general no
+		 * counterpart in another, so the flag is set only when the last
+		 * branch is the only nullable one and is itself empty-last: the top
+		 * empty derivation then lies in the last branch, a consuming
+		 * derivation of an earlier branch ranks above it outright, and one of
+		 * the last branch has its counterpart there.  The flag computed here
+		 * is for the branch at hand; the one left standing after the loop is
+		 * the last branch's.
+		 */
+		emptyLast = (branchFlags & RPR_ELEM_EMPTY_LAST) != 0 &&
+			!(altFlags & RPR_ELEM_EMPTY_LOOP);
 		altFlags |= (branchFlags & RPR_ELEM_EMPTY_LOOP);
 		if (firstBranch)
 		{
@@ -1551,6 +1612,9 @@ fillRPRPatternAlt(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth dept
 	list_free(altBranchStarts);
 	list_free(altEndPositions);
 
+	if (emptyLast)
+		altFlags |= RPR_ELEM_EMPTY_LAST;
+
 	return altFlags | (firstFlags & RPR_ELEM_EMPTY_PREFERRED);
 }
 
@@ -1563,9 +1627,11 @@ fillRPRPatternAlt(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth dept
  * Dispatches to type-specific fill functions.
  *
  * Returns the pattern's empty-match flags (RPR_ELEM_EMPTY_LOOP for nullable,
- * RPR_ELEM_EMPTY_PREFERRED for empty-preferred).  For a SEQ, a concatenation is
- * nullable / empty-preferred only when every child is, so the children's flags
- * are AND-ed together.
+ * RPR_ELEM_EMPTY_PREFERRED for empty-preferred, RPR_ELEM_EMPTY_LAST for
+ * empty-last).  For a SEQ, a concatenation is nullable / empty-preferred /
+ * empty-last only when every child is, so the children's flags are AND-ed
+ * together (for empty-last see the comment in the body of
+ * fillRPRPatternGroup()).
  */
 static RPRElemFlags
 fillRPRPattern(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth depth)
@@ -1579,7 +1645,8 @@ fillRPRPattern(RPRPatternNode *node, RPRPattern *pat, int *idx, RPRDepth depth)
 	{
 		case RPR_PATTERN_SEQ:
 			{
-				RPRElemFlags flags = RPR_ELEM_EMPTY_LOOP | RPR_ELEM_EMPTY_PREFERRED;
+				RPRElemFlags flags = RPR_ELEM_EMPTY_LOOP |
+					RPR_ELEM_EMPTY_PREFERRED | RPR_ELEM_EMPTY_LAST;
 
 				foreach_node(RPRPatternNode, child, node->children)
 					flags &= fillRPRPattern(child, pat, idx, depth);
@@ -1692,6 +1759,81 @@ overflow:
 			errdetail("The quantifier bounds of the pattern yield more than %lld states.",
 					  (long long) PG_INT64_MAX));
 	return 0;					/* keep compiler quiet */
+}
+
+/*
+ * markRPRPatternJoins
+ *		Flag the ALT, BEGIN, END and min-0 VAR elements that two or more
+ *		epsilon edges lead to (RPR_ELEM_JOIN).
+ *
+ * The edges are the ones nfa_expand() follows without consuming a row: a
+ * VAR's skip (to next; its exit goes to the same place), a BEGIN's entry
+ * (next) and skip (its END's next), an END's exit and fast-forward (both to
+ * next, and both can be taken in one expansion when the body is nullable)
+ * and loop-back (jump), and an ALT's branch starts (next, then the next of
+ * every SEP that has a successor).  An element with a single incoming edge
+ * is reached at most once per expansion with given counts and marks, so only
+ * the others need the join memo (nfa_join_seen()).  Of those, FIN ends the
+ * expansion and a VAR with min >= 1 is only parked, where a second arrival
+ * is a duplicate that nfa_park() drops, so neither takes the flag; nor does
+ * a nullable END, which the cycle guard already catches on every arrival
+ * after its first.  A min-0 VAR does take it: besides being parked it
+ * continues the expansion along its skip edge, so a second arrival would
+ * repeat that subtree -- the loop-back target of (C? (A? | B?)){k} is such a
+ * VAR.
+ */
+static void
+markRPRPatternJoins(RPRPattern *result)
+{
+	int		   *indegree = palloc0(sizeof(int) * result->numElements);
+	int			i;
+
+	for (i = 0; i < result->numElements; i++)
+	{
+		RPRPatternElement *elem = &result->elements[i];
+
+		if (RPRElemIsVar(elem))
+			indegree[elem->next]++;
+		else if (RPRElemIsBegin(elem))
+		{
+			indegree[elem->next]++;
+			if (RPRElemCanSkip(elem))
+				indegree[result->elements[elem->jump].next]++;
+		}
+		else if (RPRElemIsEnd(elem))
+		{
+			indegree[elem->next] += RPRElemCanEmptyLoop(elem) ? 2 : 1;
+			indegree[elem->jump]++;
+		}
+		else if (RPRElemIsAlt(elem))
+		{
+			RPRElemIdx	sepIdx = elem->jump;
+
+			indegree[elem->next]++;
+			while (sepIdx != RPR_ELEMIDX_INVALID)
+			{
+				RPRPatternElement *sep = &result->elements[sepIdx];
+
+				Assert(RPRElemIsSep(sep));
+				if (sep->jump != RPR_ELEMIDX_INVALID)
+					indegree[sep->next]++;
+				sepIdx = sep->jump;
+			}
+		}
+	}
+
+	for (i = 0; i < result->numElements; i++)
+	{
+		RPRPatternElement *elem = &result->elements[i];
+
+		if (indegree[i] >= 2 &&
+			(RPRElemIsAlt(elem) || RPRElemIsBegin(elem) ||
+			 (RPRElemIsEnd(elem) && !RPRElemCanEmptyLoop(elem)) ||
+			 (RPRElemIsVar(elem) && RPRElemCanSkip(elem))))
+			elem->flags |= RPR_ELEM_JOIN;
+	}
+
+	pfree(indegree);
 }
 
 /*
@@ -1826,6 +1968,9 @@ buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 
 	/* Finalize: set up next pointers, flags, and add FIN marker */
 	finalizeRPRPattern(result);
+
+	/* With every link in place, find the elements several edges lead to */
+	markRPRPatternJoins(result);
 
 	/* Mark the elements whose exit may reach FIN first */
 	computeExitMayFin(result);

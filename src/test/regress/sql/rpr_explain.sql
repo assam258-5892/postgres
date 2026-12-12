@@ -2036,6 +2036,20 @@ WINDOW w AS (
     DEFINE A AS FALSE, B AS FALSE
 );');
 
+-- Join memo on nullable VARs: pin the NFA state counters of (a? (b?|c?)){3} d.
+-- The join is the loop-back target a?, a min-0 VAR reached from both BEGIN
+-- and END; b? and c? have a single incoming edge each
+SELECT rpr_explain_filter('
+EXPLAIN (ANALYZE, BUFFERS OFF, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) OVER w
+FROM generate_series(1, 10) AS s(v)
+WINDOW w AS (
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? (B?|C?)){3} D)
+    DEFINE A AS v % 2 = 0, B AS v % 2 = 1, C AS v % 3 = 0, D AS FALSE
+);');
+
 -- Single row
 CREATE VIEW rpr_ev_edge_single_row AS
 SELECT count(*) OVER w

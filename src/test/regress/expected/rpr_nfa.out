@@ -2381,6 +2381,108 @@ WINDOW w AS (
  NFA: 2 matched (len 3/3/3.0), 1 mismatched (len 2/2/2.0)
 (4 rows)
 
+-- Join memo: an expansion reaches a join element again through another path
+-- with the same counts, and only the first arrival is explored.  The NFA
+-- state counters pin the work.  (A?|B?){12} C: every alternation is a join
+-- (C never matches); without the memo each expansion enumerates 2^12 paths
+SELECT rpr_nfa_counters($$
+WITH test_join_alt_cost AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['B'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_alt_cost
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A?|B?){12} C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+)
+$$);
+              rpr_nfa_counters              
+--------------------------------------------
+ Pattern: (a? | b?){12} c
+ NFA States: 44 peak, 983 total, 209 merged
+ NFA Contexts: 3 peak, 3 total, 1 pruned
+ NFA: 0 matched, 1 mismatched (len 2/2/2.0)
+(4 rows)
+
+-- (C? (A?|B?)){10} D: the alternation has a single incoming edge, and the
+-- paths through A? and B? meet again at the loop-back target C?, a min-0 VAR
+-- join (D never matches)
+SELECT rpr_nfa_counters($$
+WITH test_join_var_cost AS (
+    SELECT g AS id,
+           array_remove(ARRAY[CASE WHEN g % 2 = 0 THEN 'A' END,
+                              CASE WHEN g % 2 = 1 THEN 'B' END,
+                              CASE WHEN g % 3 = 0 THEN 'C' END], NULL) AS flags
+    FROM generate_series(1, 20) g
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_var_cost
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((C? (A?|B?)){10} D)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+)
+$$);
+                  rpr_nfa_counters                   
+-----------------------------------------------------
+ Pattern: (c? (a? | b?)){10} d
+ NFA States: 41 peak, 7863 total, 2208 merged
+ NFA Contexts: 12 peak, 21 total, 1 pruned, 6 merged
+ NFA: 0 matched, 13 mismatched (len 3/16/10.9)
+(4 rows)
+
+-- same with a reluctant C??, which explores its skip before parking itself
+SELECT rpr_nfa_counters($$
+WITH test_join_var_cost_rel AS (
+    SELECT g AS id,
+           array_remove(ARRAY[CASE WHEN g % 2 = 0 THEN 'A' END,
+                              CASE WHEN g % 2 = 1 THEN 'B' END,
+                              CASE WHEN g % 3 = 0 THEN 'C' END], NULL) AS flags
+    FROM generate_series(1, 20) g
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_var_cost_rel
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((C?? (A?|B?)){10} D)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+)
+$$);
+                  rpr_nfa_counters                   
+-----------------------------------------------------
+ Pattern: (c?? (a? | b?)){10} d
+ NFA States: 50 peak, 7809 total, 2214 merged
+ NFA Contexts: 12 peak, 21 total, 1 pruned, 6 merged
+ NFA: 0 matched, 13 mismatched (len 3/16/10.9)
+(4 rows)
+
 DROP FUNCTION rpr_nfa_counters(text);
 -- ============================================================
 -- Quantifier Runtime Behavior
@@ -6184,6 +6286,823 @@ WINDOW w AS (
   1 | {A}   |           1 |         2
   2 | {A}   |             |          
 (2 rows)
+
+-- Empty-last exit at a revisited END: the nullable body repeats up to the
+-- row data and the required C must still be reached at the END's rank
+WITH test_empty_last_open AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['A','C']),
+        (3, ARRAY['C']),
+        (4, ARRAY['B']),
+        (5, ARRAY['A'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_empty_last_open
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){3,} C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A}   |           1 |         3
+  2 | {A,C} |             |          
+  3 | {C}   |             |          
+  4 | {B}   |             |          
+  5 | {A}   |             |          
+(5 rows)
+
+-- same, reluctant outer quantifier
+WITH test_empty_last_open_rel AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['A','C']),
+        (3, ARRAY['C']),
+        (4, ARRAY['B']),
+        (5, ARRAY['A'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_empty_last_open_rel
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){3,}? C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A}   |           1 |         3
+  2 | {A,C} |             |          
+  3 | {C}   |             |          
+  4 | {B}   |             |          
+  5 | {A}   |             |          
+(5 rows)
+
+-- same, bounded outer quantifier
+WITH test_empty_last_bounded AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['A','C']),
+        (3, ARRAY['C']),
+        (4, ARRAY['B']),
+        (5, ARRAY['A'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_empty_last_bounded
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){2,3} C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A}   |           1 |         3
+  2 | {A,C} |             |          
+  3 | {C}   |             |          
+  4 | {B}   |             |          
+  5 | {A}   |             |          
+(5 rows)
+
+-- empty-preferred body (reluctant elements): a different winner
+WITH test_empty_last_lazy AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['A','C']),
+        (3, ARRAY['C']),
+        (4, ARRAY['B']),
+        (5, ARRAY['A'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_empty_last_lazy
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A?? B??){2,3} C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A}   |           1 |         2
+  2 | {A,C} |             |          
+  3 | {C}   |           3 |         3
+  4 | {B}   |             |          
+  5 | {A}   |             |          
+(5 rows)
+
+-- alternation whose last branch is nullable
+WITH test_empty_last_alt AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['A','C']),
+        (3, ARRAY['C']),
+        (4, ARRAY['B']),
+        (5, ARRAY['A'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_empty_last_alt
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A | B?){3,} C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A}   |           1 |         3
+  2 | {A,C} |             |          
+  3 | {C}   |             |          
+  4 | {B}   |             |          
+  5 | {A}   |             |          
+(5 rows)
+
+-- nested nullable groups
+WITH test_empty_last_nested AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['A','C']),
+        (3, ARRAY['C']),
+        (4, ARRAY['B']),
+        (5, ARRAY['A'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_empty_last_nested
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (((A? B?){2}){2,} C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A}   |           1 |         3
+  2 | {A,C} |             |          
+  3 | {C}   |             |          
+  4 | {B}   |             |          
+  5 | {A}   |             |          
+(5 rows)
+
+-- SKIP TO NEXT ROW: every start row is matched independently
+WITH test_empty_last_skip AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['A','C']),
+        (3, ARRAY['C']),
+        (4, ARRAY['B']),
+        (5, ARRAY['A'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_empty_last_skip
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN ((A? B?){3,} C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A}   |           1 |         3
+  2 | {A,C} |           2 |         3
+  3 | {C}   |           3 |         3
+  4 | {B}   |             |          
+  5 | {A}   |             |          
+(5 rows)
+
+-- cost pin: min 20000 over 20 rows must finish promptly and match all rows
+WITH test_empty_last_cost AS (
+    SELECT g AS id, ARRAY['A'] AS flags FROM generate_series(1, 20) g
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_empty_last_cost
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? B?){20000,})
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A}   |           1 |        20
+  2 | {A}   |             |          
+  3 | {A}   |             |          
+  4 | {A}   |             |          
+  5 | {A}   |             |          
+  6 | {A}   |             |          
+  7 | {A}   |             |          
+  8 | {A}   |             |          
+  9 | {A}   |             |          
+ 10 | {A}   |             |          
+ 11 | {A}   |             |          
+ 12 | {A}   |             |          
+ 13 | {A}   |             |          
+ 14 | {A}   |             |          
+ 15 | {A}   |             |          
+ 16 | {A}   |             |          
+ 17 | {A}   |             |          
+ 18 | {A}   |             |          
+ 19 | {A}   |             |          
+ 20 | {A}   |             |          
+(20 rows)
+
+-- (B | A??){3} C: the empty A?? iterations must not hide the B path
+-- (match rows 1-2; row 3 matches alone)
+WITH test_empty_last_alt_lazy AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['B','C']),
+        (3, ARRAY['C'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_empty_last_alt_lazy
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((B | A??){3} C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A}   |           1 |         2
+  2 | {B,C} |             |          
+  3 | {C}   |           3 |         3
+(3 rows)
+
+-- (C*? A?){4} D: two matches, rows 1-2 and rows 3-4
+WITH test_empty_last_lazy_star AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['C']),
+        (2, ARRAY['A','B','D']),
+        (3, ARRAY['B','C']),
+        (4, ARRAY['D'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_empty_last_lazy_star
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((C*? A?){4} D)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+);
+ id |  flags  | match_start | match_end 
+----+---------+-------------+-----------
+  1 | {C}     |           1 |         2
+  2 | {A,B,D} |             |          
+  3 | {B,C}   |           3 |         4
+  4 | {D}     |             |          
+(4 rows)
+
+-- (A? (C? B?)??){3} D: nested reluctant nullable group (match rows 1-2;
+-- row 3 matches alone)
+WITH test_empty_last_lazy_group AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['B']),
+        (2, ARRAY['A','D']),
+        (3, ARRAY['D'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_empty_last_lazy_group
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A? (C? B?)??){3} D)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {B}   |           1 |         2
+  2 | {A,D} |             |          
+  3 | {D}   |           3 |         3
+(3 rows)
+
+-- Join memo: an expansion that reaches a state again through another path
+-- of nullable alternations must not change the result (the work it saves
+-- is pinned with rpr_nfa_counters() above).  E never matches
+WITH test_join_alt_two_runs AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['B']),
+        (3, ARRAY['C']),
+        (4, ARRAY['D'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_alt_two_runs
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A?|B?){6} (C?|D?){6} E)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags),
+        E AS 'E' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A}   |             |          
+  2 | {B}   |             |          
+  3 | {C}   |             |          
+  4 | {D}   |             |          
+(4 rows)
+
+-- join memo must not change the winner: (A?|B?){3} C
+WITH test_join_alt_winner AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['B']),
+        (2, ARRAY['A']),
+        (3, ARRAY['B','C']),
+        (4, ARRAY['C']),
+        (5, ARRAY['A','B']),
+        (6, ARRAY['D'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_alt_winner
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A?|B?){3} C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {B}   |           1 |         3
+  2 | {A}   |             |          
+  3 | {B,C} |             |          
+  4 | {C}   |           4 |         4
+  5 | {A,B} |             |          
+  6 | {D}   |             |          
+(6 rows)
+
+WITH test_join_alt_range AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['B']),
+        (2, ARRAY['A']),
+        (3, ARRAY['B','C']),
+        (4, ARRAY['C']),
+        (5, ARRAY['A','B']),
+        (6, ARRAY['D'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_alt_range
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((B? | A){0,3} C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {B}   |           1 |         4
+  2 | {A}   |             |          
+  3 | {B,C} |             |          
+  4 | {C}   |             |          
+  5 | {A,B} |             |          
+  6 | {D}   |             |          
+(6 rows)
+
+WITH test_join_alt_plus AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['B']),
+        (2, ARRAY['A']),
+        (3, ARRAY['B','C']),
+        (4, ARRAY['C']),
+        (5, ARRAY['A','B']),
+        (6, ARRAY['D'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_alt_plus
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A (B? | C?))+ D)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {B}   |             |          
+  2 | {A}   |             |          
+  3 | {B,C} |             |          
+  4 | {C}   |             |          
+  5 | {A,B} |           5 |         6
+  6 | {D}   |             |          
+(6 rows)
+
+-- saturating counters with a join: ((A? | B) D?)* C and (A* B)+ C?
+WITH test_join_alt_star AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['B']),
+        (2, ARRAY['A']),
+        (3, ARRAY['B','C']),
+        (4, ARRAY['C']),
+        (5, ARRAY['A','B']),
+        (6, ARRAY['D'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_alt_star
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (((A? | B) D?)* C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {B}   |           1 |         3
+  2 | {A}   |             |          
+  3 | {B,C} |             |          
+  4 | {C}   |           4 |         4
+  5 | {A,B} |             |          
+  6 | {D}   |             |          
+(6 rows)
+
+WITH test_join_alt_skip AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['B']),
+        (2, ARRAY['A']),
+        (3, ARRAY['B','C']),
+        (4, ARRAY['C']),
+        (5, ARRAY['A','B']),
+        (6, ARRAY['D'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_alt_skip
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN ((A* B)+ C?)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {B}   |           1 |         4
+  2 | {A}   |           2 |         4
+  3 | {B,C} |           3 |         4
+  4 | {C}   |             |          
+  5 | {A,B} |           5 |         5
+  6 | {D}   |             |          
+(6 rows)
+
+-- Join memo on nullable VARs: a min-0 VAR reached by two paths is a join
+-- point as well.  Results must match the unmemoized semantics
+WITH test_join_var_opt AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A','B']),
+        (2, ARRAY['B','D']),
+        (3, ARRAY['D']),
+        (4, ARRAY['A']),
+        (5, ARRAY['A','B']),
+        (6, ARRAY['D'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_var_opt
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((C? (A?|B?)){2} D)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A,B} |           1 |         2
+  2 | {B,D} |             |          
+  3 | {D}   |           3 |         3
+  4 | {A}   |           4 |         6
+  5 | {A,B} |             |          
+  6 | {D}   |             |          
+(6 rows)
+
+-- same, C* instead of C?
+WITH test_join_var_star AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['C']),
+        (2, ARRAY['C']),
+        (3, ARRAY['B','D']),
+        (4, ARRAY['A','B']),
+        (5, ARRAY['D']),
+        (6, ARRAY['C','D'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_var_star
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((C* (A?|B?)){2} D)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {C}   |           1 |         3
+  2 | {C}   |             |          
+  3 | {B,D} |             |          
+  4 | {A,B} |           4 |         5
+  5 | {D}   |             |          
+  6 | {C,D} |           6 |         6
+(6 rows)
+
+-- same, reluctant C??
+WITH test_join_var_rel AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A','B']),
+        (2, ARRAY['B']),
+        (3, ARRAY['D']),
+        (4, ARRAY['B','D']),
+        (5, ARRAY['A','B']),
+        (6, ARRAY['B','D'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_var_rel
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((C?? (A?|B?)){2} D)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A,B} |           1 |         3
+  2 | {B}   |             |          
+  3 | {D}   |             |          
+  4 | {B,D} |           4 |         4
+  5 | {A,B} |           5 |         6
+  6 | {B,D} |             |          
+(6 rows)
+
+-- two nullable VARs before the alternation
+WITH test_join_var_two AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['C']),
+        (2, ARRAY['C','D']),
+        (3, ARRAY['D']),
+        (4, ARRAY['C']),
+        (5, ARRAY['C']),
+        (6, ARRAY['C'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_var_two
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((C? D? (A?|B?)){2})
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {C}   |           1 |         3
+  2 | {C,D} |             |          
+  3 | {D}   |             |          
+  4 | {C}   |           4 |         5
+  5 | {C}   |             |          
+  6 | {C}   |           6 |         6
+(6 rows)
+
+-- nested repetition around the join
+WITH test_join_var_nested AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A','B']),
+        (2, ARRAY['D']),
+        (3, ARRAY['B']),
+        (4, ARRAY['B']),
+        (5, ARRAY['C','D']),
+        (6, ARRAY['D'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_var_nested
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (((C? (A?|B?)){2}){2} D)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {A,B} |           1 |         2
+  2 | {D}   |             |          
+  3 | {B}   |           3 |         5
+  4 | {B}   |             |          
+  5 | {C,D} |             |          
+  6 | {D}   |           6 |         6
+(6 rows)
+
+-- The join memo key holds the counts of every enclosing group: two arrivals
+-- at the same element that differ only in the inner group's count are not
+-- the same.  Match rows 1-2; row 3 matches alone
+WITH test_join_var_counts AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['B']),
+        (2, ARRAY['C']),
+        (3, ARRAY['C'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_var_counts
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (((C? (A?|B?)){2} D?){2} C)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {B}   |           1 |         2
+  2 | {C}   |             |          
+  3 | {C}   |           3 |         3
+(3 rows)
+
+-- same with alternation joins only
+WITH test_join_alt_counts AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['B']),
+        (2, ARRAY['A']),
+        (3, ARRAY['A'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_join_alt_counts
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (((A?|B?){2} (C?|D?)){2} A)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags),
+        C AS 'C' = ANY(flags),
+        D AS 'D' = ANY(flags)
+);
+ id | flags | match_start | match_end 
+----+-------+-------------+-----------
+  1 | {B}   |           1 |         2
+  2 | {A}   |             |          
+  3 | {A}   |           3 |         3
+(3 rows)
 
 -- ============================================================
 -- Standard Clause 7: Formal Pattern Matching Rules
