@@ -4700,8 +4700,7 @@ advance_reduced_frame_nfa(WindowObject winobj, RPRNFAContext *targetCtx)
 
 		/*--------------------------
 		 * Process all contexts for this row:
-		 *   1. Match all (convergence)
-		 *   2. Advance all (divergence)
+		 *   Step all, keeping the states this row matches
 		 */
 		ExecRPRProcessRow(winstate, currentPos);
 
