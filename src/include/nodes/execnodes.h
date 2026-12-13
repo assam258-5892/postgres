@@ -2642,7 +2642,8 @@ typedef struct RPRNFAContext
 	RPRNFAState *matchedState;
 
 	bool		matchUpdated;	/* matchedState was set or replaced during the
-								 * advance now running */
+								 * step now running; nfa_fast_finish()'s walk
+								 * also sets it to stop at the first VAR */
 	bool		lostToOlder;	/* a state was dropped as one an older context
 								 * already holds */
 } RPRNFAContext;
@@ -2751,14 +2752,13 @@ typedef struct WindowAggState
 	RPRStateSet nfaSeen;		/* states the advancing context has reached,
 								 * and, when the pattern is mergeable, those
 								 * parked on this row by any context */
+	int			nfaNumDefine;	/* DEFINE predicates; a VAR past them is true
+								 * on every row */
 	RPRStateSet nfaDomBest;		/* highest state number, plus one, parked on
 								 * this row by an older context, keyed by the
 								 * number with its compared count at zero;
 								 * used only when the pattern hasDominance */
-	int64		nfaStepRow;		/* row nfaSeen's step way and nfaDomBest were
-								 * built on, or PG_INT64_MIN if they must be
-								 * started afresh */
-	RPRNFAState *nfaStatesTail; /* last state of the list nfa_advance() is
+	RPRNFAState *nfaStatesTail; /* last state of the list nfa_step() is
 								 * building */
 	RPRVarMatch *nfaVarMatched; /* per-row tri-state cache: varMatched[varId]
 								 * for varId < list_length(defineClauseExprs),

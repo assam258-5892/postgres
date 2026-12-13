@@ -1619,7 +1619,6 @@ release_partition(WindowAggState *winstate)
 	winstate->nfaLastProcessedRow = -1;
 	winstate->nfaStatesActive = 0;
 	winstate->nfaContextsActive = 0;
-	winstate->nfaStepRow = PG_INT64_MIN;
 
 	/* Invalidate the nav slot position cache for the new partition. */
 	winstate->nav_slot_pos = -1;
@@ -4700,8 +4699,7 @@ advance_reduced_frame_nfa(WindowObject winobj, RPRNFAContext *targetCtx)
 
 		/*--------------------------
 		 * Process all contexts for this row:
-		 *   1. Match all (convergence)
-		 *   2. Advance all (divergence)
+		 *   Step all, keeping the states this row matches
 		 */
 		ExecRPRProcessRow(winstate, currentPos);
 

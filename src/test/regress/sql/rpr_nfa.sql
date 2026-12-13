@@ -12,11 +12,11 @@
 --   control which pattern variables match at each row.
 --
 -- Test Coverage:
---   Basic NFA Flow (match->advance)
+--   Basic NFA Flow (one step per row)
 --   Overlapping Contexts
 --   Context Lifecycle Management
---   Advance Phase (Epsilon Transitions)
---   Match Phase (Variable Matching)
+--   Advance (Epsilon Transitions)
+--   Match (Evaluating Reached VARs)
 --   Frame Boundary Handling
 --   State Management (Deduplication)
 --   Statistics and Diagnostics
@@ -769,7 +769,7 @@ WINDOW w AS (
 );
 
 -- ============================================================
--- Advance Phase (Epsilon Transitions)
+-- Advance (Epsilon Transitions)
 -- ============================================================
 
 -- Nested groups ((A B)+)
@@ -1155,7 +1155,7 @@ WINDOW w AS (
 );
 
 -- ============================================================
--- Match Phase
+-- Match (Evaluating Reached VARs)
 -- ============================================================
 
 -- Simple VAR with END next (A B C all min=max=1)
@@ -1354,6 +1354,31 @@ WINDOW w AS (
     ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING
     AFTER MATCH SKIP TO NEXT ROW
     PATTERN (A+? B)
+    DEFINE
+        A AS 'A' = ANY(flags),
+        B AS 'B' = ANY(flags)
+);
+
+-- Frame boundary step reaches FIN through the group END
+WITH test_frame_end_chain AS (
+    SELECT * FROM (VALUES
+        (1, ARRAY['A']),
+        (2, ARRAY['B']),
+        (3, ARRAY['A']),
+        (4, ARRAY['B']),
+        (5, ARRAY['A']),
+        (6, ARRAY['B'])
+    ) AS t(id, flags)
+)
+SELECT id, flags,
+       first_value(id) OVER w AS match_start,
+       last_value(id) OVER w AS match_end
+FROM test_frame_end_chain
+WINDOW w AS (
+    ORDER BY id
+    ROWS BETWEEN CURRENT ROW AND 3 FOLLOWING
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A B)+)
     DEFINE
         A AS 'A' = ANY(flags),
         B AS 'B' = ANY(flags)
@@ -4079,7 +4104,7 @@ WINDOW w AS (
 -- Branches Ending at Different Rows
 
 -- Unbounded VAR then a fixed element ((A+) B)
--- Each A row's advance adds a B state beside A+; it dies on the next A row.
+-- After each A row the step tries B beside A+; B fails until row 4.
 -- Row 4's context is skipped by the 1-4 match.
 WITH test_plus_then_fixed AS (
     SELECT * FROM (VALUES
@@ -4269,7 +4294,7 @@ WINDOW w AS (
 );
 
 -- Older context on a fixed branch: A+ | B C with SKIP PAST LAST ROW.
--- Row 1: B only -> Ctx1 takes B branch, advances to C.
+-- Row 1: B only -> Ctx1 takes the B branch.
 -- Row 2: C,A -> Ctx1 C matches.  Ctx2 takes A.
 WITH test_older_fixed_branch AS (
     SELECT * FROM (VALUES
