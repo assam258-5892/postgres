@@ -98,7 +98,7 @@ typedef struct RPRPikeProgram
 bool		debug_rpr_pike_lazy = true;
 bool		debug_rpr_pike_fastfin = true;
 bool		debug_rpr_pike_bitmap = false;
-bool		debug_rpr_pike_park_merge = false;
+bool		debug_rpr_pike_park_merge = true;
 
 /* Never dereferenced; only its address marks a context live or matched */
 RPRNFAState RPRPikeLiveMarker;
@@ -331,11 +331,161 @@ pike_record_match(RPRNFAContext *ctx, int64 currentPos)
  *		is pushed and the first followed, which is the recursive DFS order.
  *		Reaching MATCH records the match and aborts.
  */
+/*
+ * pike_closure_fast
+ *		pike_closure for the common case, where the memo is an array.
+ *		The hot state lives in locals; the marks and the memo version are
+ *		reloaded only after a mark changes them.
+ */
+static void
+pike_closure_fast(WindowAggState *winstate, RPRPikeProgram *p,
+				  RPRNFAContext *ctx, RPRPikePc pc0, int64 currentPos)
+{
+	const RPRPikeInst *insts = p->insts;
+	uint32	   *visited = p->visitedVer;
+	const int	shift = p->markKeyed ? p->numLoops : 0;
+	const bitmapword mask = p->markKeyed ? ~(bitmapword) 0 : 0;
+	bitmapword	m0 = p->marks[0] & mask;
+	uint32		ver = p->curVer;
+	RPRPikePc  *stack = p->stack;
+	int			cap = p->stackCap;
+	int			sp = 0;
+	uint32		iter = p->iterCount;
+
+#define PIKE_PUSH(v) \
+	do { \
+		if (unlikely(sp == cap)) \
+		{ \
+			p->stackCap = cap * 2; \
+			p->stack = repalloc(p->stack, sizeof(RPRPikePc) * p->stackCap); \
+			stack = p->stack; \
+			cap = p->stackCap; \
+		} \
+		stack[sp++] = (v); \
+	} while (0)
+#define PIKE_SET_MARK(loop) \
+	do { \
+		pike_set_mark(p, (loop)); \
+		m0 = p->marks[0] & mask; \
+		ver = p->curVer; \
+	} while (0)
+
+	PIKE_PUSH(pc0);
+	while (sp > 0)
+	{
+		RPRPikePc	pc = stack[--sp];
+
+		for (;;)
+		{
+			const RPRPikeInst *inst;
+			RPRPikePc	x;
+			RPRPikePc	y;
+			int16		loop;
+			uint32		flags;
+			Size		vi;
+
+			if (unlikely((++iter & 1023) == 0))
+				CHECK_FOR_INTERRUPTS();
+
+			vi = ((Size) pc << shift) | (Size) m0;
+			if (visited[vi] == ver)
+				break;
+			visited[vi] = ver;
+
+			inst = &insts[pc];
+
+			switch ((RPRPikeOp) inst->op)
+			{
+				case RPR_PIKE_VAR:
+					if (p->firstPathOnly)
+					{
+						p->iterCount = iter;
+						return;
+					}
+					pike_park(winstate, p, pc);
+					break;
+
+				case RPR_PIKE_MATCH:
+					pike_record_match(ctx, currentPos);
+					p->iterCount = iter;
+					return;
+
+				case RPR_PIKE_SPLIT:
+					PIKE_PUSH(inst->y);
+					pc = inst->x;
+					continue;
+
+				case RPR_PIKE_MARK:
+					loop = inst->loopId;
+					if (!pike_is_marked(p, loop))
+						PIKE_SET_MARK(loop);
+					pc = inst->x;
+					continue;
+
+				case RPR_PIKE_END:
+					flags = inst->flags;
+					loop = inst->loopId;
+					x = inst->x;
+					y = inst->y;
+					if (pike_is_marked(p, loop))
+					{
+						/* see pike_closure */
+						if (flags & (RPR_PIKE_END_CANEXIT |
+									 RPR_PIKE_END_EMPTYLAST))
+						{
+							pc = y;
+							continue;
+						}
+					}
+					else
+						PIKE_SET_MARK(loop);
+
+					if (!(flags & RPR_PIKE_END_CANEXIT))
+					{
+						if (flags & RPR_PIKE_END_EMPTYPREF)
+						{
+							PIKE_PUSH(x);
+							pc = y;
+						}
+						else
+						{
+							PIKE_PUSH(y);
+							pc = x;
+						}
+					}
+					else if (!(flags & RPR_PIKE_END_CANLOOP))
+						pc = y;
+					else if (flags & RPR_PIKE_END_RELUCTANT)
+					{
+						PIKE_PUSH(x);
+						pc = y;
+					}
+					else
+					{
+						PIKE_PUSH(y);
+						pc = x;
+					}
+					continue;
+			}
+			break;				/* parked on a VAR */
+		}
+	}
+	p->iterCount = iter;
+#undef PIKE_PUSH
+#undef PIKE_SET_MARK
+}
+
 static void
 pike_closure(WindowAggState *winstate, RPRPikeProgram *p, RPRNFAContext *ctx,
 			 RPRPikePc pc0, int64 currentPos)
 {
 	int			sp = 0;
+
+	if (!p->useBits)
+	{
+		pike_closure_fast(winstate, p, ctx, pc0, currentPos);
+		return;
+	}
 
 	pike_push(p, &sp, pc0);
 
@@ -487,6 +637,8 @@ pike_advance_from(WindowAggState *winstate, RPRNFAContext *ctx,
 	memcpy(ctx->pikeThreads, p->dense, sizeof(RPRPikePc) * p->ndense);
 	ctx->pikeNThreads = p->ndense;
 	ctx->states = (p->ndense > 0) ? &RPRPikeLiveMarker : NULL;
+	if (p->ndense == 0)
+		winstate->nfaMaybeDead = true;
 }
 
 /*
@@ -591,6 +743,7 @@ pike_kill_threads(WindowAggState *winstate, RPRNFAContext *ctx)
 	ctx->pikeNThreads = 0;
 	ctx->pikeFresh = false;
 	ctx->states = NULL;
+	winstate->nfaMaybeDead = true;
 }
 
 /* Start a new merge round: no pc held yet */
@@ -688,6 +841,7 @@ pike_merge_contexts(WindowAggState *winstate)
 		if (n == 0)
 		{
 			ctx->states = NULL;
+			winstate->nfaMaybeDead = true;
 			if (ctx->matchedState == NULL)
 			{
 				Assert(ctx != winstate->nfaContext);

@@ -3212,6 +3212,17 @@ show_window_def(WindowAggState *planstate, List *ancestors, ExplainState *es)
 		ExplainPropertyText("Pattern", patternStr, es);
 
 		pfree(patternStr);
+		if (wagg->rpPattern->numPikeInsts > 0)
+		{
+			char	   *s = psprintf("%d insts, %d vars, %d loops, %d classes",
+									 wagg->rpPattern->numPikeInsts,
+									 wagg->rpPattern->numPikeVarInsts,
+									 wagg->rpPattern->numPikeLoops,
+									 wagg->rpPattern->numPikeDomClasses);
+
+			ExplainPropertyText("Pike Program", s, es);
+			pfree(s);
+		}
 
 		/*
 		 * Navigation offsets for tuplestore trim are resolved at executor

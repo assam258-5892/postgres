@@ -2744,6 +2744,9 @@ typedef struct WindowAggState
 	RPRNFAContext *nfaContextTail;	/* tail of active contexts (for reverse
 									 * traversal) */
 	RPRNFAContext *nfaContextFree;	/* recycled NFA context nodes */
+	bool		nfaMaybeDead;	/* a context may have been left with no states
+								 * and no match since the last
+								 * ExecRPRCleanupDeadContexts() */
 	RPRNFAState *nfaStateFree;	/* recycled NFA state nodes */
 	Size		nfaStateSize;	/* pre-calculated RPRNFAState size */
 	void	   *nfaDomScratch;	/* dominance experiment */

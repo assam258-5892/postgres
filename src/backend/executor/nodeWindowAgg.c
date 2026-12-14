@@ -3181,6 +3181,7 @@ ExecInitWindowAgg(WindowAgg *node, EState *estate, int eflags)
 		winstate->nfaContextsMerged = 0;
 		winstate->nfaContextsSkipped = 0;
 		winstate->nfaContextsPruned = 0;
+		winstate->nfaMaybeDead = false;
 		winstate->nfaMatchesSucceeded = 0;
 		winstate->nfaMatchesFailed = 0;
 
