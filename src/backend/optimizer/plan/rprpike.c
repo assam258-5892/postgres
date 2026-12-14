@@ -3,11 +3,16 @@
  * rprpike.c
  *	  Compile a row pattern element array into a Pike VM program.
  *
- * Used when debug_rpr_engine = pike (prototype).  Every quantifier copy gets
- * its own instructions, so a thread is just a program counter parked on a
- * VAR.  Nullable groups carry the NFA engine's empty-iteration guard as
- * MARK/END instructions.  The executor side is execRPRPike.c, which cites
- * the Pike VM description followed here.
+ * Used when debug_rpr_engine = pike (prototype).  Every quantifier copy is
+ * unrolled, so a thread is just a program counter parked on a VAR.
+ * Nullable groups carry the NFA engine's empty-iteration guard as MARK/END
+ * instructions.  The executor side is execRPRPike.c.
+ *
+ * The encoding is described with RPRPikeOp in plannodes.h.  Every item ends
+ * by falling through to the next one (an alternation branch jumps over the
+ * later branches), so an item's size depends only on the item itself.  Jump
+ * operands are relative, so equal copies are equal words, and the program is
+ * stored as blocks and index arrays that are each stored once.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -21,180 +26,365 @@
 
 #include "miscadmin.h"
 #include "optimizer/rpr.h"
+#include "utils/hsearch.h"
+#include "utils/memutils.h"
 
-/* Program size limit: pc fits int16 with -1 as invalid */
-#define RPR_PIKE_MAX_PROG	PG_INT16_MAX
+int			debug_rpr_pike_max_blocks = 16777216;
+
+#define PIKE_MAX_LEVELS		6	/* 64^6 blocks cover any int32 pc */
+#define PIKE_RUN_MAX_COPY	65536	/* longest copy replayed by phase */
+
+typedef struct PikeBlockEnt
+{
+	uint32		key[RPR_PIKE_BLOCK];
+	int32		id;
+} PikeBlockEnt;
+
+typedef struct PikeArrayEnt
+{
+	int32		key[RPR_PIKE_BLOCK];
+	int32		id;
+} PikeArrayEnt;
 
 typedef struct RPRPikeCompiler
 {
-	RPRPattern *pattern;
-	RPRPikeInst *insts;
-	int32		n;
-	int32		cap;
-	int16	   *loopOfEnd;		/* [numElements] END elem idx -> loopId, -1 */
-	int32		numLoops;
-	int32		numVarInsts;
+	RPRPatternElement *el;
 
-	/*
-	 * Dominance frame: the nearest unbounded loop with min >= 2 whose copies
-	 * hold VARs.  A VAR emitted in copy k gets (frame, k); the frame id is
-	 * turned into a dense class after compilation.
-	 */
+	/* per item, indexed by its first element; sizeOf -1 = not computed */
+	int64	   *sizeOf;			/* words */
+	int64	   *varsOf;			/* VAR words */
+	int64	   *domOf;			/* VARs classed by an enclosing frame */
+	int16	   *loopOfEnd;		/* END elem idx -> loopId, -1 */
+	int32		numLoops;
+
+	/* output stream */
+	int64		pc;
+	uint32		cur[RPR_PIKE_BLOCK];
+	int			curN;
+	int32		pend[PIKE_MAX_LEVELS + 1][RPR_PIKE_BLOCK];
+	int			pendN[PIKE_MAX_LEVELS + 1];
+	uint32	   *blocks;
+	int32		nBlocks;
+	int32		capBlocks;
+	int32	   *arrays;
+	int32		nArrays;
+	int32		capArrays;
+	HTAB	   *blockHash;
+	HTAB	   *arrayHash;
+
+	/* capture of one copy for a run */
+	bool		capturing;
+	uint32	   *capBuf;
+	int64		capN;
+	int64		capCap;
+
+	/* dominance: VARs of the current frame copy get domBase + domJ++ */
 	bool		domOn;
-	int16		domFrame;
-	int16		domRank;
-	int32		numFrames;
+	int32		domBase;
+	int32		domJ;
+	int32		numClasses;
 } RPRPikeCompiler;
 
-static RPRPikePc pike_compile_seq(RPRPikeCompiler *c, int lo, int hi,
-								  RPRPikePc cont);
+static int64 pike_seq_size(RPRPikeCompiler *c, int lo, int hi);
+static int64 pike_seq_vars(RPRPikeCompiler *c, int lo, int hi);
+static int64 pike_seq_dom(RPRPikeCompiler *c, int lo, int hi);
+static void pike_emit_seq(RPRPikeCompiler *c, int lo, int hi);
 
 /***********************************************************************
- * Compiler: element array -> program
+ * Block and array store
  ***********************************************************************/
 
-/*
- * pike_emit
- *		Append one instruction and return its pc.  The array may move, so a
- *		caller never holds an RPRPikeInst pointer across this call.
- */
-static RPRPikePc
-pike_emit(RPRPikeCompiler *c, RPRPikeOp op)
+static int32
+pike_intern_block(RPRPikeCompiler *c, const uint32 *words)
 {
-	RPRPikeInst *inst;
+	PikeBlockEnt *ent;
+	bool		found;
 
-	if (c->n >= RPR_PIKE_MAX_PROG)
+	ent = hash_search(c->blockHash, words, HASH_ENTER, &found);
+	if (found)
+		return ent->id;
+
+	if (c->nBlocks >= debug_rpr_pike_max_blocks)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("row pattern program exceeds the maximum of %d instructions",
-						RPR_PIKE_MAX_PROG),
-				 errdetail("This limit applies when debug_rpr_engine is \"pike\".")));
-
-	if (c->n == c->cap)
+				 errmsg("row pattern program needs more than %d blocks",
+						debug_rpr_pike_max_blocks),
+				 errhint("Raise \"debug_rpr_pike_max_blocks\".")));
+	if (c->nBlocks == c->capBlocks)
 	{
-		c->cap = Min(c->cap * 2, RPR_PIKE_MAX_PROG);
-		c->insts = repalloc(c->insts, sizeof(RPRPikeInst) * c->cap);
+		c->capBlocks *= 2;
+		c->blocks = repalloc_huge(c->blocks, (Size) c->capBlocks *
+								  RPR_PIKE_BLOCK * sizeof(uint32));
 	}
+	memcpy(&c->blocks[(Size) c->nBlocks * RPR_PIKE_BLOCK], words,
+		   RPR_PIKE_BLOCK * sizeof(uint32));
+	ent->id = c->nBlocks++;
+	return ent->id;
+}
 
-	inst = &c->insts[c->n];
-	memset(inst, 0, sizeof(RPRPikeInst));
-	inst->op = op;
-	inst->loopId = -1;
-	inst->x = -1;
-	inst->y = -1;
+static int32
+pike_intern_array(RPRPikeCompiler *c, const int32 *entries)
+{
+	PikeArrayEnt *ent;
+	bool		found;
 
-	inst->domClass = -1;
-	if (op == RPR_PIKE_VAR)
+	ent = hash_search(c->arrayHash, entries, HASH_ENTER, &found);
+	if (found)
+		return ent->id;
+
+	if (c->nArrays == c->capArrays)
 	{
-		c->numVarInsts++;
-		if (c->domOn)
+		c->capArrays *= 2;
+		c->arrays = repalloc_huge(c->arrays, (Size) c->capArrays *
+								  RPR_PIKE_BLOCK * sizeof(int32));
+	}
+	memcpy(&c->arrays[(Size) c->nArrays * RPR_PIKE_BLOCK], entries,
+		   RPR_PIKE_BLOCK * sizeof(int32));
+	ent->id = c->nArrays++;
+	return ent->id;
+}
+
+/* Append an index at level l; a full array moves up one level */
+static void
+pike_push_entry(RPRPikeCompiler *c, int l, int32 idx)
+{
+	Assert(l <= PIKE_MAX_LEVELS);
+	c->pend[l][c->pendN[l]++] = idx;
+	if (c->pendN[l] == RPR_PIKE_BLOCK && l < PIKE_MAX_LEVELS)
+	{
+		c->pendN[l] = 0;
+		pike_push_entry(c, l + 1, pike_intern_array(c, c->pend[l]));
+	}
+}
+
+/* Append one word to the program, or to the capture buffer */
+static inline void
+pike_word(RPRPikeCompiler *c, uint32 w)
+{
+	if (c->capturing)
+	{
+		if (c->capN == c->capCap)
 		{
-			inst->domClass = c->domFrame;
-			inst->domRank = c->domRank;
+			c->capCap *= 2;
+			c->capBuf = repalloc_huge(c->capBuf, c->capCap * sizeof(uint32));
 		}
+		c->capBuf[c->capN++] = w;
+		return;
 	}
+	c->cur[c->curN++] = w;
+	c->pc++;
+	if (c->curN == RPR_PIKE_BLOCK)
+	{
+		c->curN = 0;
+		pike_push_entry(c, 0, pike_intern_block(c, c->cur));
+	}
+}
 
-	return (RPRPikePc) c->n++;
+/***********************************************************************
+ * Instruction words
+ ***********************************************************************/
+
+#define FITS(v, bits)	((v) >= -((int64) 1 << ((bits) - 1)) && \
+						 (v) < ((int64) 1 << ((bits) - 1)))
+
+#define PIKE_SPLIT_BITS		14
+#define PIKE_JMP_BITS		28
+#define PIKE_END_BITS		10
+#define PIKE_LOOP_BITS		3
+
+/* SEG words an operand needs: none when its field holds it */
+static inline int
+pike_seg(int64 v, int bits)
+{
+	return FITS(v, bits) ? 0 : 1;
+}
+
+static inline int
+pike_split_len(int64 x, int64 y)
+{
+	return 1 + pike_seg(x, PIKE_SPLIT_BITS) + pike_seg(y, PIKE_SPLIT_BITS);
+}
+
+static inline int
+pike_jmp_len(int64 x)
+{
+	return 1 + pike_seg(x, PIKE_JMP_BITS);
+}
+
+static inline int
+pike_end_len(int16 loop, int64 x, int64 y)
+{
+	return 1 + (loop >= (1 << PIKE_LOOP_BITS) ? 1 : 0) +
+		pike_seg(x, PIKE_END_BITS) + pike_seg(y, PIKE_END_BITS);
+}
+
+/* Emit the SEG word v needs, if any, and return its low bits */
+static uint32
+pike_emit_low(RPRPikeCompiler *c, uint32 code, int64 v, int bits)
+{
+	int64		low = v & (((int64) 1 << bits) - 1);
+
+	if (!FITS(v, bits))
+		pike_word(c, code | (((uint32) ((v - low) >> bits) & 0xFFFFFFF) << 4));
+	return (uint32) low;
+}
+
+static void
+pike_emit_var(RPRPikeCompiler *c, RPRVarId varId)
+{
+	uint32		cls = RPR_PIKE_NOCLASS;
+
+	if (c->domOn)
+		cls = (uint32) (c->domBase + c->domJ++);
+	pike_word(c, RPR_PIKE_W_VAR | ((uint32) varId << 4) | (cls << 16));
 }
 
 /* SPLIT preferring "more" when greedy and "less" when reluctant */
-static RPRPikePc
-pike_split(RPRPikeCompiler *c, bool reluctant, RPRPikePc more, RPRPikePc less)
-{
-	RPRPikePc	pc = pike_emit(c, RPR_PIKE_SPLIT);
-
-	c->insts[pc].x = reluctant ? less : more;
-	c->insts[pc].y = reluctant ? more : less;
-	return pc;
-}
-
-/* Patch the "more" operand of a SPLIT built by pike_split */
 static void
-pike_split_set_more(RPRPikeCompiler *c, RPRPikePc pc, bool reluctant,
-					RPRPikePc more)
+pike_emit_split(RPRPikeCompiler *c, bool reluctant, int64 more, int64 less)
 {
-	if (reluctant)
-		c->insts[pc].y = more;
-	else
-		c->insts[pc].x = more;
+	int64		x = reluctant ? less : more;
+	int64		y = reluctant ? more : less;
+	uint32		lx = pike_emit_low(c, RPR_PIKE_W_SEGX, x, PIKE_SPLIT_BITS);
+	uint32		ly = pike_emit_low(c, RPR_PIKE_W_SEGY, y, PIKE_SPLIT_BITS);
+
+	pike_word(c, RPR_PIKE_W_SPLIT | (lx << 4) | (ly << 18));
 }
+
+static void
+pike_emit_jmp(RPRPikeCompiler *c, int64 x)
+{
+	uint32		lx = pike_emit_low(c, RPR_PIKE_W_SEGX, x, PIKE_JMP_BITS);
+
+	pike_word(c, RPR_PIKE_W_JMP | (lx << 4));
+}
+
+static void
+pike_emit_end(RPRPikeCompiler *c, uint8 flags, int16 loop, int64 x, int64 y)
+{
+	uint32		lx = pike_emit_low(c, RPR_PIKE_W_SEGX, x, PIKE_END_BITS);
+	uint32		ly = pike_emit_low(c, RPR_PIKE_W_SEGY, y, PIKE_END_BITS);
+	uint32		ll = (uint32) loop & ((1 << PIKE_LOOP_BITS) - 1);
+
+	if (loop >= (1 << PIKE_LOOP_BITS))
+		pike_word(c, RPR_PIKE_W_SEGL |
+				  ((uint32) (loop >> PIKE_LOOP_BITS) << 4));
+	pike_word(c, RPR_PIKE_W_END | ((uint32) flags << 4) | (ll << 9) |
+			  (lx << 12) | (ly << 22));
+}
+
+/***********************************************************************
+ * Runs of equal copies
+ ***********************************************************************/
+
+typedef void (*PikeCopyFn) (RPRPikeCompiler *c, void *arg);
 
 /*
- * pike_compile_var
- *		Unroll VAR{min,max}: copy k consumes the k-th row; copy m of an
- *		unbounded quantifier stands for every count >= m and loops to itself.
+ * pike_emit_run
+ *		Emit n equal copies of len words.  One copy is captured; from the
+ *		first block boundary on, a block starting at a given phase within
+ *		the copy always holds the same words, so its index is looked up by
+ *		phase instead of being built and hashed again.
  */
-static RPRPikePc
-pike_compile_var(RPRPikeCompiler *c, int i, RPRPikePc cont)
+static void
+pike_emit_run(RPRPikeCompiler *c, PikeCopyFn fn, void *arg, int64 n, int64 len)
 {
-	RPRPatternElement *elem = &c->pattern->elements[i];
-	bool		reluctant = RPRElemIsReluctant(elem);
-	bool		inf = RPRElemIsUnbounded(elem);
-	int32		m;
-	RPRPikePc	next = -1;
-	RPRPikePc	entry;
-	bool		frame;
-	bool		saveOn;
-	int16		saveFrame;
-	int16		saveRank;
+	int64		total = n * len;
+	int64		idx = 0;
+	uint32	   *buf;
+	int32	   *phaseId;
+	uint32		tmp[RPR_PIKE_BLOCK];
 
-	if (elem->min == 1 && elem->max == 1)
+	if (c->capturing || n < 3 || len == 0 || len > PIKE_RUN_MAX_COPY)
 	{
-		RPRPikePc	v = pike_emit(c, RPR_PIKE_VAR);
-
-		c->insts[v].varId = elem->varId;
-		c->insts[v].x = cont;
-		return v;
+		for (int64 i = 0; i < n; i++)
+		{
+			CHECK_FOR_INTERRUPTS();
+			fn(c, arg);
+		}
+		return;
 	}
 
-	m = inf ? Max(elem->min, 1) : elem->max;
+	c->capturing = true;
+	c->capN = 0;
+	fn(c, arg);
+	c->capturing = false;
+	Assert(c->capN == len);
+	buf = palloc(sizeof(uint32) * len);
+	memcpy(buf, c->capBuf, sizeof(uint32) * len);
 
-	saveOn = c->domOn;
-	saveFrame = c->domFrame;
-	saveRank = c->domRank;
-	frame = inf && elem->min >= 2;
-	if (frame)
+	while (idx < total && c->curN != 0)
+		pike_word(c, buf[idx++ % len]);
+
+	phaseId = palloc(sizeof(int32) * len);
+	memset(phaseId, -1, sizeof(int32) * len);
+	for (uint32 iter = 0; total - idx >= RPR_PIKE_BLOCK; iter++)
 	{
-		c->domOn = true;
-		c->domFrame = c->numFrames++;
-	}
+		int64		ph = idx % len;
+		int32		id = phaseId[ph];
 
-	for (int32 k = m; k >= 1; k--)
+		if ((iter & 0xFFFF) == 0)
+			CHECK_FOR_INTERRUPTS();
+		if (id < 0)
+		{
+			for (int i = 0; i < RPR_PIKE_BLOCK; i++)
+				tmp[i] = buf[(ph + i) % len];
+			id = phaseId[ph] = pike_intern_block(c, tmp);
+		}
+		pike_push_entry(c, 0, id);
+		c->pc += RPR_PIKE_BLOCK;
+		idx += RPR_PIKE_BLOCK;
+	}
+	while (idx < total)
+		pike_word(c, buf[idx++ % len]);
+
+	pfree(phaseId);
+	pfree(buf);
+}
+
+/***********************************************************************
+ * Items: sizes
+ ***********************************************************************/
+
+static void
+pike_check_size(int64 size)
+{
+	if (size >= PG_INT32_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("row pattern is too complex"),
+				 errdetail("The unrolled program would exceed %d words.",
+						   PG_INT32_MAX - 1)));
+}
+
+/* Item end: a VAR, BEGIN..END, or ALT..last SEP */
+static int
+pike_item_end(RPRPatternElement *elements, int i)
+{
+	RPRPatternElement *elem = &elements[i];
+
+	if (RPRElemIsVar(elem))
+		return i;
+	if (RPRElemIsBegin(elem))
+		return elem->jump;
+	if (RPRElemIsAlt(elem))
 	{
-		RPRPikePc	v;
-		RPRPikePc	x;
+		int			sep = elem->jump;
 
-		if (frame)
-			c->domRank = k;
-		v = pike_emit(c, RPR_PIKE_VAR);
-
-		c->insts[v].varId = elem->varId;
-
-		if (k < elem->min)
-			x = next;			/* below min: must take copy k+1 */
-		else if (!inf && k >= elem->max)
-			x = cont;			/* reached max: must exit */
-		else
-			x = pike_split(c, reluctant, (k < m) ? next : v, cont);
-
-		c->insts[v].x = x;
-		next = v;
+		while (elements[sep].jump != RPR_ELEMIDX_INVALID)
+			sep = elements[sep].jump;
+		return sep;
 	}
+	elog(ERROR, "unexpected row pattern element %d at position %d",
+		 elem->varId, i);
+	return i;					/* keep compiler quiet */
+}
 
-	c->domOn = saveOn;
-	c->domFrame = saveFrame;
-	c->domRank = saveRank;
-
-	entry = next;
-	if (elem->min == 0)
-	{
-		/* unbounded: copy 1's continuation is already SPLIT(V1, cont) */
-		if (inf)
-			entry = c->insts[next].x;
-		else
-			entry = pike_split(c, reluctant, entry, cont);
-	}
-	return entry;
+/* Copies of VAR{min,max} or (...){min,max}; 0 when max is 0 */
+static int64
+pike_copies(RPRPatternElement *q)
+{
+	return RPRElemIsUnbounded(q) ? Max(q->min, 1) : q->max;
 }
 
 /* Does BEGIN b .. END e contain a group that can loop on an empty body? */
@@ -203,7 +393,7 @@ pike_body_has_nullable(RPRPikeCompiler *c, int b, int e)
 {
 	for (int i = b + 1; i < e; i++)
 	{
-		RPRPatternElement *elem = &c->pattern->elements[i];
+		RPRPatternElement *elem = &c->el[i];
 
 		if (RPRElemIsEnd(elem) && RPRElemCanEmptyLoop(elem))
 			return true;
@@ -211,332 +401,644 @@ pike_body_has_nullable(RPRPikeCompiler *c, int b, int e)
 	return false;
 }
 
-/*
- * pike_assign_dom_classes
- *		Turn frame ids into dense classes: the j-th VAR of a frame's copy k
- *		gets class (frame, j) and rank k.  Copies are emitted contiguously
- *		and compiled alike, so j lines up across copies; a frame whose
- *		copies disagree is dropped.
- */
-static int32
-pike_assign_dom_classes(RPRPikeCompiler *c)
+static bool
+pike_var_is_frame(RPRPatternElement *q)
 {
-	int32		nf = c->numFrames;
-	int16	   *curRank;
-	int32	   *cnt;
-	int32	   *width;
-	int32	   *offset;
-	bool	   *bad;
-	int32	   *ord;
-	int32		total = 0;
+	return RPRElemIsUnbounded(q) && q->min >= 2;
+}
 
-	if (nf == 0)
-		return 0;
+static bool
+pike_group_is_frame(RPRPikeCompiler *c, int b, int e)
+{
+	RPRPatternElement *end = &c->el[e];
 
-	curRank = palloc(sizeof(int16) * nf);
-	cnt = palloc0(sizeof(int32) * nf);
-	width = palloc(sizeof(int32) * nf);
-	offset = palloc(sizeof(int32) * nf);
-	bad = palloc0(sizeof(bool) * nf);
-	ord = palloc(sizeof(int32) * c->n);
-	for (int f = 0; f < nf; f++)
+	return !RPRElemCanEmptyLoop(end) && RPRElemIsUnbounded(end) &&
+		end->min >= 2 && !pike_body_has_nullable(c, b, e);
+}
+
+/* Does [lo, hi) hold a dominance frame? */
+static bool
+pike_seq_has_frame(RPRPikeCompiler *c, int lo, int hi)
+{
+	for (int i = lo; i < hi; i++)
 	{
-		curRank[f] = -1;
-		width[f] = -1;
+		RPRPatternElement *elem = &c->el[i];
+
+		if (RPRElemIsVar(elem) && pike_var_is_frame(elem))
+			return true;
+		if (RPRElemIsBegin(elem) && pike_group_is_frame(c, i, elem->jump))
+			return true;
 	}
-
-	for (int32 pc = 0; pc < c->n; pc++)
-	{
-		RPRPikeInst *inst = &c->insts[pc];
-		int16		f = inst->domClass;
-
-		if (inst->op != RPR_PIKE_VAR || f < 0)
-			continue;
-		if (curRank[f] != inst->domRank)
-		{
-			if (curRank[f] >= 0)
-			{
-				if (width[f] >= 0 && width[f] != cnt[f])
-					bad[f] = true;
-				width[f] = cnt[f];
-			}
-			curRank[f] = inst->domRank;
-			cnt[f] = 0;
-		}
-		ord[pc] = cnt[f]++;
-	}
-	for (int f = 0; f < nf; f++)
-	{
-		if (width[f] >= 0 && width[f] != cnt[f])
-			bad[f] = true;
-		width[f] = Max(width[f], cnt[f]);
-		offset[f] = total;
-		if (!bad[f])
-			total += width[f];
-	}
-
-	for (int32 pc = 0; pc < c->n; pc++)
-	{
-		RPRPikeInst *inst = &c->insts[pc];
-		int16		f = inst->domClass;
-
-		if (inst->op != RPR_PIKE_VAR || f < 0)
-			continue;
-		if (bad[f])
-		{
-			inst->domClass = -1;
-			inst->domRank = 0;
-		}
-		else
-			inst->domClass = (int16) (offset[f] + ord[pc]);
-	}
-
-	pfree(curRank);
-	pfree(cnt);
-	pfree(width);
-	pfree(offset);
-	pfree(bad);
-	pfree(ord);
-	return total;
+	return false;
 }
 
 /*
- * pike_compile_group
- *		Unroll BEGIN b .. END e.  A nullable group gets an END instruction per
- *		copy and a MARK on entry, carrying the NFA engine's cycle guard.
+ * Total size of n copies that each end in an exit to the item end, going
+ * back from the last of them; dist is the distance already behind them.
+ * Each copy is base words plus a short or long instruction by its distance;
+ * once the distance no longer fits, it stays so.
  */
-static RPRPikePc
-pike_compile_group(RPRPikeCompiler *c, int b, int e, RPRPikePc cont)
+static int64
+pike_exit_copies_size(int64 n, int64 base, int64 dist, int shortLen,
+					  int longLen, int bits)
 {
-	RPRPatternElement *end = &c->pattern->elements[e];
-	bool		el = RPRElemCanEmptyLoop(end);
-	bool		ep = RPRElemIsEmptyPreferred(end);
-	bool		reluctant = RPRElemIsReluctant(end);
-	bool		inf = RPRElemIsUnbounded(end);
-	int32		min = end->min;
-	int32		max = end->max;
-	int32		m;
-	int16		loop = -1;
-	RPRPikePc	next = -1;
-	RPRPikePc	entry;
-	bool		frame;
-	bool		saveOn = c->domOn;
-	int16		saveFrame = c->domFrame;
-	int16		saveRank = c->domRank;
+	int64		total = 0;
 
-	check_stack_depth();
-
-	Assert(RPRElemIsBegin(&c->pattern->elements[b]));
-	Assert(RPRElemIsEnd(end));
-
-	if (el)
+	while (n > 0 && FITS(dist, bits))
 	{
+		int64		s = base + shortLen;
+
+		total += s;
+		dist += s;
+		n--;
+	}
+	return total + n * (base + longLen);
+}
+
+static int64
+pike_var_size(RPRPatternElement *q)
+{
+	bool		inf = RPRElemIsUnbounded(q);
+	int64		m = pike_copies(q);
+	int64		size;
+	int64		last;
+
+	if (q->min == 1 && q->max == 1)
+		return 1;
+	if (m == 0)
+		return 0;
+
+	/* copy m loops to itself, or falls out at max */
+	last = inf ? 2 : 1;
+	/* copies [max(min,1), m-1] end in SPLIT(next, end) */
+	size = last + pike_exit_copies_size(Max(m - Max(q->min, 1), 0), 1, last,
+										1, 2, PIKE_SPLIT_BITS);
+	/* copies below min are a bare VAR */
+	if (q->min > 1)
+		size += q->min - 1;
+	if (q->min == 0)
+		size += pike_split_len(0, size);
+	return size;
+}
+
+static int64
+pike_group_size(RPRPikeCompiler *c, int b, int e)
+{
+	RPRPatternElement *end = &c->el[e];
+	bool		inf = RPRElemIsUnbounded(end);
+	int64		m = pike_copies(end);
+	int64		body = pike_seq_size(c, b + 1, e);
+	int64		size;
+	int64		last;
+
+	if (m == 0)
+		return 0;
+
+	if (RPRElemCanEmptyLoop(end))
+	{
+		int16		loop;
+		int			len0;
+
+		/* MARK, then per copy: body, END(next or self, item end) */
 		if (c->loopOfEnd[e] < 0)
 			c->loopOfEnd[e] = c->numLoops++;
 		loop = c->loopOfEnd[e];
+		len0 = pike_end_len(loop, 0, 0);
+		last = body + len0;
+		if (inf)
+			last += pike_seg(-(body + len0), PIKE_END_BITS);
+		size = 1 + last + pike_exit_copies_size(m - 1, body, last, len0,
+												len0 + 1, PIKE_END_BITS);
+	}
+	else
+	{
+		/* copy m: SPLIT(self, end) when it can loop */
+		last = body;
+		if (inf)
+			last += pike_split_len(-(body + 1), 0);
+		size = last + pike_exit_copies_size(Max(m - Max(end->min, 1), 0),
+											body, last, 1, 2, PIKE_SPLIT_BITS);
+		if (end->min > 1)
+			size += (end->min - 1) * body;
+	}
+	if (end->min == 0)
+		size += pike_split_len(0, size);
+	return size;
+}
+
+/* An alternation: SPLITs, then each branch with a JMP over the later ones */
+typedef struct PikeAltLayout
+{
+	int			nb;
+	int		   *start;			/* first element of branch j */
+	int		   *stop;			/* its SEP */
+	int64	   *bsize;
+	int		   *jlen;			/* JMP after branch j, 0 for the last */
+	int		   *slen;			/* SPLIT j, 0 for j = nb - 1 */
+	int64		size;
+} PikeAltLayout;
+
+/* Operands of SPLIT j, relative to the pc after it */
+static void
+pike_alt_split_ops(PikeAltLayout *L, int j, int64 *x, int64 *y)
+{
+	int64		toBranch = 0;
+
+	for (int k = j + 1; k < L->nb - 1; k++)
+		toBranch += L->slen[k];
+	for (int k = 0; k < j; k++)
+		toBranch += L->bsize[k] + L->jlen[k];
+	*x = toBranch;
+	if (j < L->nb - 2)
+		*y = 0;
+	else
+		*y = toBranch + L->bsize[j] + L->jlen[j];
+}
+
+static void
+pike_alt_layout(RPRPikeCompiler *c, int a, PikeAltLayout *L)
+{
+	int			nb = 0;
+	int			sep;
+	int			start;
+	int64		dist;
+	bool		changed;
+
+	for (sep = c->el[a].jump; sep != RPR_ELEMIDX_INVALID; sep = c->el[sep].jump)
+		nb++;
+	Assert(nb >= 1);
+	L->nb = nb;
+	L->start = palloc(sizeof(int) * nb);
+	L->stop = palloc(sizeof(int) * nb);
+	L->bsize = palloc(sizeof(int64) * nb);
+	L->jlen = palloc(sizeof(int) * nb);
+	L->slen = palloc(sizeof(int) * nb);
+
+	start = c->el[a].next;
+	sep = c->el[a].jump;
+	for (int j = 0; j < nb; j++)
+	{
+		L->start[j] = start;
+		L->stop[j] = sep;
+		L->bsize[j] = pike_seq_size(c, start, sep);
+		start = sep + 1;
+		sep = c->el[sep].jump;
 	}
 
-	m = inf ? Max(min, 1) : max;
+	/* JMPs, back to front */
+	dist = 0;
+	for (int j = nb - 1; j >= 0; j--)
+	{
+		L->jlen[j] = (j < nb - 1) ? pike_jmp_len(dist) : 0;
+		dist += L->jlen[j] + L->bsize[j];
+	}
 
-	/* A nullable group, or one holding one, is never a dominance frame */
-	frame = !el && inf && min >= 2 && !pike_body_has_nullable(c, b, e);
-	if (frame)
+	/* SPLITs start short and grow until every operand fits */
+	for (int j = 0; j < nb; j++)
+		L->slen[j] = (j < nb - 1) ? 1 : 0;
+	do
+	{
+		changed = false;
+		for (int j = 0; j < nb - 1; j++)
+		{
+			int64		x;
+			int64		y;
+
+			pike_alt_split_ops(L, j, &x, &y);
+			if (pike_split_len(x, y) > L->slen[j])
+			{
+				L->slen[j] = pike_split_len(x, y);
+				changed = true;
+			}
+		}
+	} while (changed);
+
+	L->size = 0;
+	for (int j = 0; j < nb; j++)
+		L->size += L->slen[j] + L->bsize[j] + L->jlen[j];
+}
+
+static void
+pike_alt_free(PikeAltLayout *L)
+{
+	pfree(L->start);
+	pfree(L->stop);
+	pfree(L->bsize);
+	pfree(L->jlen);
+	pfree(L->slen);
+}
+
+static void
+pike_item_measure(RPRPikeCompiler *c, int i)
+{
+	RPRPatternElement *elem = &c->el[i];
+	int64		size;
+	int64		vars;
+	int64		dom;
+
+	if (c->sizeOf[i] >= 0)
+		return;
+
+	check_stack_depth();
+
+	if (RPRElemIsVar(elem))
+	{
+		size = pike_var_size(elem);
+		vars = (elem->min == 1 && elem->max == 1) ? 1 : pike_copies(elem);
+		dom = pike_var_is_frame(elem) ? 0 : vars;
+	}
+	else if (RPRElemIsBegin(elem))
+	{
+		int			e = elem->jump;
+		RPRPatternElement *end = &c->el[e];
+		int64		m = pike_copies(end);
+
+		size = pike_group_size(c, i, e);
+		vars = m * pike_seq_vars(c, i + 1, e);
+		if (RPRElemCanEmptyLoop(end) || pike_group_is_frame(c, i, e))
+			dom = 0;
+		else
+			dom = m * pike_seq_dom(c, i + 1, e);
+	}
+	else
+	{
+		PikeAltLayout L;
+
+		pike_alt_layout(c, i, &L);
+		size = L.size;
+		vars = 0;
+		dom = 0;
+		for (int j = 0; j < L.nb; j++)
+		{
+			vars += pike_seq_vars(c, L.start[j], L.stop[j]);
+			dom += pike_seq_dom(c, L.start[j], L.stop[j]);
+		}
+		pike_alt_free(&L);
+	}
+
+	pike_check_size(size);
+	c->sizeOf[i] = size;
+	c->varsOf[i] = Min(vars, PG_INT32_MAX);
+	c->domOf[i] = Min(dom, PG_INT32_MAX);
+}
+
+static int64
+pike_seq_size(RPRPikeCompiler *c, int lo, int hi)
+{
+	int64		size = 0;
+
+	for (int i = lo; i < hi; i = pike_item_end(c->el, i) + 1)
+	{
+		pike_item_measure(c, i);
+		size += c->sizeOf[i];
+		pike_check_size(size);
+	}
+	return size;
+}
+
+static int64
+pike_seq_vars(RPRPikeCompiler *c, int lo, int hi)
+{
+	int64		n = 0;
+
+	for (int i = lo; i < hi; i = pike_item_end(c->el, i) + 1)
+	{
+		pike_item_measure(c, i);
+		n = Min(n + c->varsOf[i], PG_INT32_MAX);
+	}
+	return n;
+}
+
+static int64
+pike_seq_dom(RPRPikeCompiler *c, int lo, int hi)
+{
+	int64		n = 0;
+
+	for (int i = lo; i < hi; i = pike_item_end(c->el, i) + 1)
+	{
+		pike_item_measure(c, i);
+		n = Min(n + c->domOf[i], PG_INT32_MAX);
+	}
+	return n;
+}
+
+/***********************************************************************
+ * Items: emission
+ ***********************************************************************/
+
+/*
+ * Open a dominance frame instance: the j-th VAR of each copy gets class
+ * domBase + j, so its copy is told by its pc.  Without room for the classes
+ * the instance has none.
+ */
+static void
+pike_frame_open(RPRPikeCompiler *c, int64 width)
+{
+	if (width > 0 && c->numClasses + width < RPR_PIKE_NOCLASS)
 	{
 		c->domOn = true;
-		c->domFrame = c->numFrames++;
+		c->domBase = c->numClasses;
+		c->numClasses += (int32) width;
 	}
+	else
+		c->domOn = false;
+	c->domJ = 0;
+}
+
+typedef struct PikeVarArg
+{
+	RPRVarId	varId;
+	bool		frame;
+} PikeVarArg;
+
+static void
+pike_var_copy(RPRPikeCompiler *c, void *arg)
+{
+	PikeVarArg *v = (PikeVarArg *) arg;
+
+	if (v->frame)
+		c->domJ = 0;
+	pike_emit_var(c, v->varId);
+}
+
+static void
+pike_emit_var_item(RPRPikeCompiler *c, int i)
+{
+	RPRPatternElement *q = &c->el[i];
+	bool		inf = RPRElemIsUnbounded(q);
+	bool		reluctant = RPRElemIsReluctant(q);
+	int64		m = pike_copies(q);
+	int64		rest = c->sizeOf[i];
+	bool		saveOn = c->domOn;
+	int32		saveBase = c->domBase;
+	int32		saveJ = c->domJ;
+	PikeVarArg	v;
+
+	if (q->min == 1 && q->max == 1)
+	{
+		pike_emit_var(c, q->varId);
+		return;
+	}
+	if (m == 0)
+		return;
+
+	v.varId = q->varId;
+	v.frame = pike_var_is_frame(q);
+	if (v.frame)
+		pike_frame_open(c, 1);
+
+	if (q->min == 0)
+	{
+		int			len = 1 + pike_seg(rest - 1, PIKE_SPLIT_BITS);
+
+		pike_emit_split(c, reluctant, 0, rest - len);
+		rest -= len;
+	}
+
+	/* below min; equal copies unless an enclosing frame numbers each */
+	if (q->min > 1)
+	{
+		if (v.frame || !c->domOn)
+			pike_emit_run(c, pike_var_copy, &v, q->min - 1, 1);
+		else
+			for (int64 k = 1; k < q->min; k++)
+				pike_var_copy(c, &v);
+		rest -= q->min - 1;
+	}
+
+	/* copies [max(min,1), m-1]: VAR, SPLIT(next, end) */
+	for (int64 k = Max(q->min, 1); k < m; k++)
+	{
+		int			len = 1 + pike_seg(rest - 2, PIKE_SPLIT_BITS);
+
+		if ((k & 0xFFFF) == 0)
+			CHECK_FOR_INTERRUPTS();
+		pike_var_copy(c, &v);
+		pike_emit_split(c, reluctant, 0, rest - 1 - len);
+		rest -= 1 + len;
+	}
+
+	/* copy m */
+	pike_var_copy(c, &v);
+	if (inf)
+		pike_emit_split(c, reluctant, -2, 0);
+	Assert(rest == (inf ? 2 : 1));
+
+	if (v.frame)
+	{
+		c->domOn = saveOn;
+		c->domBase = saveBase;
+		c->domJ = saveJ;
+	}
+}
+
+typedef struct PikeGroupArg
+{
+	int			b;
+	int			e;
+	bool		frame;
+} PikeGroupArg;
+
+static void
+pike_group_body(RPRPikeCompiler *c, void *arg)
+{
+	PikeGroupArg *g = (PikeGroupArg *) arg;
+
+	if (g->frame)
+		c->domJ = 0;
+	pike_emit_seq(c, g->b + 1, g->e);
+}
+
+static void
+pike_emit_group_item(RPRPikeCompiler *c, int b)
+{
+	int			e = c->el[b].jump;
+	RPRPatternElement *end = &c->el[e];
+	bool		el = RPRElemCanEmptyLoop(end);
+	bool		inf = RPRElemIsUnbounded(end);
+	bool		reluctant = RPRElemIsReluctant(end);
+	int64		m = pike_copies(end);
+	int64		rest = c->sizeOf[b];
+	int64		body;
+	bool		saveOn = c->domOn;
+	int32		saveBase = c->domBase;
+	int32		saveJ = c->domJ;
+	PikeGroupArg g;
+
+	check_stack_depth();
+
+	if (m == 0)
+		return;
+
+	body = pike_seq_size(c, b + 1, e);
+	g.b = b;
+	g.e = e;
+	g.frame = pike_group_is_frame(c, b, e);
+	if (g.frame)
+		pike_frame_open(c, pike_seq_dom(c, b + 1, e));
 	else if (el)
 		c->domOn = false;
 
-	for (int32 k = m; k >= 1; k--)
+	if (end->min == 0)
 	{
-		bool		canexit = (k >= min);
-		bool		canloop = inf || k < max;
-		bool		patchSelf = false;
-		RPRPikePc	t;
-		RPRPikePc	s;
+		int			len = 1 + pike_seg(rest - 1, PIKE_SPLIT_BITS);
 
-		if (el)
-		{
-			uint8		flags = 0;
-
-			if (canexit)
-				flags |= RPR_PIKE_END_CANEXIT;
-			if (canloop)
-				flags |= RPR_PIKE_END_CANLOOP;
-			if (ep)
-				flags |= RPR_PIKE_END_EMPTYPREF;
-			if (reluctant)
-				flags |= RPR_PIKE_END_RELUCTANT;
-			if (RPRElemIsEmptyLast(end))
-				flags |= RPR_PIKE_END_EMPTYLAST;
-
-			t = pike_emit(c, RPR_PIKE_END);
-			c->insts[t].loopId = loop;
-			c->insts[t].flags = flags;
-			c->insts[t].y = cont;
-			c->insts[t].x = (k < m) ? next : -1;
-			patchSelf = (k == m && inf);
-		}
-		else if (!canexit)
-			t = next;			/* below min: straight into copy k+1 */
-		else if (!canloop)
-			t = cont;			/* at max */
-		else if (k < m)
-			t = pike_split(c, reluctant, next, cont);
-		else
-		{
-			t = pike_split(c, reluctant, -1, cont);
-			patchSelf = true;
-		}
-
-		if (frame)
-			c->domRank = k;
-		s = pike_compile_seq(c, b + 1, e, t);
-
-		if (patchSelf)
-		{
-			if (el)
-				c->insts[t].x = s;
-			else
-				pike_split_set_more(c, t, reluctant, s);
-		}
-		next = s;
+		pike_emit_split(c, reluctant, 0, rest - len);
+		rest -= len;
 	}
 
-	c->domOn = saveOn;
-	c->domFrame = saveFrame;
-	c->domRank = saveRank;
-
-	entry = next;
 	if (el)
 	{
-		RPRPikePc	mk = pike_emit(c, RPR_PIKE_MARK);
+		int16		loop = c->loopOfEnd[e];
+		int			len0 = pike_end_len(loop, 0, 0);
+		uint8		base = 0;
 
-		c->insts[mk].loopId = loop;
-		c->insts[mk].x = entry;
-		entry = mk;
+		Assert(loop >= 0);
+		pike_word(c, RPR_PIKE_W_MARK | ((uint32) (uint16) loop << 4));
+		rest--;
+
+		if (RPRElemIsEmptyPreferred(end))
+			base |= RPR_PIKE_END_EMPTYPREF;
+		if (reluctant)
+			base |= RPR_PIKE_END_RELUCTANT;
+		if (RPRElemIsEmptyLast(end))
+			base |= RPR_PIKE_END_EMPTYLAST;
+
+		for (int64 k = 1; k <= m; k++)
+		{
+			uint8		flags = base;
+			int64		x;
+			int64		y;
+			int			len;
+
+			CHECK_FOR_INTERRUPTS();
+			if (k >= end->min)
+				flags |= RPR_PIKE_END_CANEXIT;
+			if (inf || k < end->max)
+				flags |= RPR_PIKE_END_CANLOOP;
+
+			if (k < m)
+			{
+				len = len0 + pike_seg(rest - body - len0, PIKE_END_BITS);
+				x = 0;
+				y = rest - body - len;
+			}
+			else
+			{
+				len = (int) (rest - body);
+				x = inf ? -(body + len) : 0;
+				y = 0;
+			}
+			Assert(pike_end_len(loop, x, y) == len);
+			pike_group_body(c, &g);
+			pike_emit_end(c, flags, loop, x, y);
+			rest -= body + len;
+		}
 	}
-	if (min == 0)
-		entry = pike_split(c, reluctant, entry, cont);
-	return entry;
+	else
+	{
+		if (end->min > 1)
+		{
+			if ((g.frame || !c->domOn) && !pike_seq_has_frame(c, b + 1, e))
+				pike_emit_run(c, pike_group_body, &g, end->min - 1, body);
+			else
+				for (int64 k = 1; k < end->min; k++)
+				{
+					CHECK_FOR_INTERRUPTS();
+					pike_group_body(c, &g);
+				}
+			rest -= (end->min - 1) * body;
+		}
+
+		/* copies [max(min,1), m-1]: body, SPLIT(next, end) */
+		for (int64 k = Max(end->min, 1); k < m; k++)
+		{
+			int			len = 1 + pike_seg(rest - body - 1, PIKE_SPLIT_BITS);
+
+			CHECK_FOR_INTERRUPTS();
+			pike_group_body(c, &g);
+			pike_emit_split(c, reluctant, 0, rest - body - len);
+			rest -= body + len;
+		}
+
+		/* copy m */
+		pike_group_body(c, &g);
+		rest -= body;
+		if (inf)
+		{
+			Assert(rest == 1 || rest == 2);
+			pike_emit_split(c, reluctant, -(body + rest), 0);
+			rest = 0;
+		}
+		Assert(rest == 0);
+	}
+
+	if (g.frame || el)
+	{
+		c->domOn = saveOn;
+		c->domBase = saveBase;
+		c->domJ = saveJ;
+	}
 }
 
-/*
- * pike_compile_alt
- *		Compile every branch with the same continuation and chain the entries
- *		with SPLIT so that branch 0 has the highest priority.
- */
-static RPRPikePc
-pike_compile_alt(RPRPikeCompiler *c, int a, RPRPikePc cont)
+static void
+pike_emit_alt_item(RPRPikeCompiler *c, int a)
 {
-	RPRPatternElement *elements = c->pattern->elements;
-	RPRPikePc  *entries;
-	int			nbranch = 0;
-	int			cap = 4;
-	int			start = elements[a].next;
-	int			sep = elements[a].jump;
-	RPRPikePc	e;
+	PikeAltLayout L;
 
 	check_stack_depth();
 
-	Assert(start == a + 1);
-	entries = palloc(sizeof(RPRPikePc) * cap);
+	pike_alt_layout(c, a, &L);
 
-	while (sep != RPR_ELEMIDX_INVALID)
+	for (int j = 0; j < L.nb - 1; j++)
 	{
-		Assert(RPRElemIsSep(&elements[sep]));
+		int64		x;
+		int64		y;
 
-		if (nbranch == cap)
+		pike_alt_split_ops(&L, j, &x, &y);
+		Assert(pike_split_len(x, y) == L.slen[j]);
+		pike_emit_split(c, false, x, y);
+	}
+
+	for (int j = 0; j < L.nb; j++)
+	{
+		pike_emit_seq(c, L.start[j], L.stop[j]);
+		if (j < L.nb - 1)
 		{
-			cap *= 2;
-			entries = repalloc(entries, sizeof(RPRPikePc) * cap);
+			int64		dist = 0;
+
+			for (int k = j + 1; k < L.nb; k++)
+				dist += L.bsize[k] + L.jlen[k];
+			Assert(pike_jmp_len(dist) == L.jlen[j]);
+			pike_emit_jmp(c, dist);
 		}
-		entries[nbranch++] = pike_compile_seq(c, start, sep, cont);
-
-		start = sep + 1;
-		Assert(elements[sep].jump == RPR_ELEMIDX_INVALID ||
-			   elements[sep].next == start);
-		sep = elements[sep].jump;
 	}
 
-	Assert(nbranch >= 1);
-	e = entries[nbranch - 1];
-	for (int j = nbranch - 2; j >= 0; j--)
-	{
-		RPRPikePc	s = pike_emit(c, RPR_PIKE_SPLIT);
-
-		c->insts[s].x = entries[j];
-		c->insts[s].y = e;
-		e = s;
-	}
-
-	pfree(entries);
-	return e;
+	pike_alt_free(&L);
 }
 
-/*
- * pike_compile_seq
- *		Compile the items in [lo, hi) back to front, threading the
- *		continuation; returns the entry pc.
- */
-static RPRPikePc
-pike_compile_seq(RPRPikeCompiler *c, int lo, int hi, RPRPikePc cont)
+static void
+pike_emit_seq(RPRPikeCompiler *c, int lo, int hi)
 {
-	RPRPatternElement *elements = c->pattern->elements;
-	int		   *starts;
-	int			nitems = 0;
-	int			i = lo;
-
 	check_stack_depth();
 
-	starts = palloc(sizeof(int) * Max(hi - lo, 1));
-
-	/* Collect item starts; an item is a VAR, BEGIN..END, or ALT..last SEP */
-	while (i < hi)
+	for (int i = lo; i < hi; i = pike_item_end(c->el, i) + 1)
 	{
-		RPRPatternElement *elem = &elements[i];
+		RPRPatternElement *elem = &c->el[i];
 
-		starts[nitems++] = i;
-
+		pike_item_measure(c, i);
 		if (RPRElemIsVar(elem))
-			i++;
+			pike_emit_var_item(c, i);
 		else if (RPRElemIsBegin(elem))
-			i = elem->jump + 1;
-		else if (RPRElemIsAlt(elem))
-		{
-			int			sep = elem->jump;
-
-			while (elements[sep].jump != RPR_ELEMIDX_INVALID)
-				sep = elements[sep].jump;
-			i = sep + 1;
-		}
+			pike_emit_group_item(c, i);
 		else
-			elog(ERROR, "unexpected row pattern element %d at position %d",
-				 elem->varId, i);
+			pike_emit_alt_item(c, i);
 	}
-	Assert(i == hi);
-
-	for (int j = nitems - 1; j >= 0; j--)
-	{
-		RPRPatternElement *elem = &elements[starts[j]];
-
-		if (RPRElemIsVar(elem))
-			cont = pike_compile_var(c, starts[j], cont);
-		else if (RPRElemIsBegin(elem))
-			cont = pike_compile_group(c, starts[j], elem->jump, cont);
-		else
-			cont = pike_compile_alt(c, starts[j], cont);
-	}
-
-	pfree(starts);
-	return cont;
 }
-
 
 /*
  * buildRPRPikeProgram
- *		Unroll the element array into pattern->pikeInsts.
+ *		Unroll the element array into pattern->pikeBlocks/pikeArrays.
  *
  * Called by buildRPRPattern() at plan time, so the limits below raise at
  * planning, independent of the data.
@@ -545,34 +1047,88 @@ void
 buildRPRPikeProgram(RPRPattern *pattern, bool mergeEnabled)
 {
 	RPRPikeCompiler c;
-	RPRPikePc	match;
+	HASHCTL		ctl;
+	int			n = pattern->numElements;
+	int64		total;
+	int64		nb;
+	int			levels;
 
-	Assert(pattern->numElements >= 1 &&
-		   RPRElemIsFin(&pattern->elements[pattern->numElements - 1]));
+	Assert(n >= 1 && RPRElemIsFin(&pattern->elements[n - 1]));
 
-	c.pattern = pattern;
-	c.cap = Max(pattern->numElements * 2, 16);
-	c.insts = palloc(sizeof(RPRPikeInst) * c.cap);
-	c.n = 0;
-	c.loopOfEnd = palloc(sizeof(int16) * pattern->numElements);
-	for (int i = 0; i < pattern->numElements; i++)
+	memset(&c, 0, sizeof(c));
+	c.el = pattern->elements;
+	c.sizeOf = palloc(sizeof(int64) * n);
+	c.varsOf = palloc(sizeof(int64) * n);
+	c.domOf = palloc(sizeof(int64) * n);
+	c.loopOfEnd = palloc(sizeof(int16) * n);
+	for (int i = 0; i < n; i++)
+	{
+		c.sizeOf[i] = -1;
 		c.loopOfEnd[i] = -1;
-	c.numLoops = 0;
-	c.numVarInsts = 0;
-	c.domOn = false;
-	c.domFrame = -1;
-	c.domRank = 0;
-	c.numFrames = 0;
+	}
 
-	match = pike_emit(&c, RPR_PIKE_MATCH);
-	pattern->pikeStartPc = pike_compile_seq(&c, 0, pattern->numElements - 1,
-											match);
-	pfree(c.loopOfEnd);
+	/* sizes first: the limit raises before anything is built */
+	total = pike_seq_size(&c, 0, n - 1) + 1;
+	pike_check_size(total);
 
-	pattern->numPikeInsts = c.n;
-	pattern->pikeInsts = c.insts;
-	pattern->numPikeVarInsts = c.numVarInsts;
+	c.capBlocks = 16;
+	c.blocks = palloc(sizeof(uint32) * RPR_PIKE_BLOCK * c.capBlocks);
+	c.capArrays = 16;
+	c.arrays = palloc(sizeof(int32) * RPR_PIKE_BLOCK * c.capArrays);
+	c.capCap = 1024;
+	c.capBuf = palloc(sizeof(uint32) * c.capCap);
+
+	ctl.keysize = sizeof(uint32) * RPR_PIKE_BLOCK;
+	ctl.entrysize = sizeof(PikeBlockEnt);
+	ctl.hcxt = CurrentMemoryContext;
+	c.blockHash = hash_create("RPR pike blocks", 256, &ctl,
+							  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.keysize = sizeof(int32) * RPR_PIKE_BLOCK;
+	ctl.entrysize = sizeof(PikeArrayEnt);
+	c.arrayHash = hash_create("RPR pike arrays", 64, &ctl,
+							  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	pike_emit_seq(&c, 0, n - 1);
+	pike_word(&c, RPR_PIKE_W_MATCH);
+	Assert(c.pc == total);
+
+	/* fill the last block, then close the arrays up to a single root */
+	while (c.curN != 0)
+		pike_word(&c, RPR_PIKE_W_NONE);
+	nb = (total + RPR_PIKE_BLOCK - 1) / RPR_PIKE_BLOCK;
+	levels = 0;
+	while (((int64) 1 << (RPR_PIKE_BLOCK_BITS * levels)) < nb)
+		levels++;
+	for (int l = 0; l < levels; l++)
+	{
+		if (c.pendN[l] > 0)
+		{
+			while (c.pendN[l] < RPR_PIKE_BLOCK)
+				c.pend[l][c.pendN[l]++] = 0;
+			c.pendN[l] = 0;
+			pike_push_entry(&c, l + 1, pike_intern_array(&c, c.pend[l]));
+		}
+	}
+	Assert(c.pendN[levels] == 1);
+
+	pattern->numPikeInsts = (int32) total;
+	pattern->numPikeBlocks = c.nBlocks;
+	pattern->pikeBlocks = c.blocks;
+	pattern->numPikeArrays = c.nArrays;
+	pattern->pikeArrays = c.arrays;
+	pattern->pikeLevels = levels;
+	pattern->pikeRoot = c.pend[levels][0];
+	pattern->numPikeVarInsts = (int32) pike_seq_vars(&c, 0, n - 1);
 	pattern->numPikeLoops = c.numLoops;
+	pattern->pikeStartPc = 0;
 	pattern->pikeMergeEnabled = mergeEnabled;
-	pattern->numPikeDomClasses = pike_assign_dom_classes(&c);
+	pattern->numPikeDomClasses = c.numClasses;
+
+	hash_destroy(c.blockHash);
+	hash_destroy(c.arrayHash);
+	pfree(c.capBuf);
+	pfree(c.sizeOf);
+	pfree(c.varsOf);
+	pfree(c.domOf);
+	pfree(c.loopOfEnd);
 }

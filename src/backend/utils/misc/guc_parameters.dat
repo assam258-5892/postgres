@@ -783,6 +783,15 @@
   boot_val => 'true',
 },
 
+{ name => 'debug_rpr_pike_max_blocks', type => 'int', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Sets the maximum number of distinct pike program blocks.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'debug_rpr_pike_max_blocks',
+  boot_val => '16777216',
+  min => '1',
+  max => 'INT_MAX',
+},
+
 { name => 'debug_rpr_pike_park_merge', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Merges pike threads against older contexts when parking them.',
   flags => 'GUC_NOT_IN_SAMPLE',

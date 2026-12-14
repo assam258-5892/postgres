@@ -116,6 +116,7 @@
 extern RPRPattern *buildRPRPattern(RPRPatternNode *pattern, List *defineClause,
 								   RPSkipTo rpSkipTo, int frameOptions,
 								   bool hasMatchStartDependent);
+extern PGDLLIMPORT int debug_rpr_pike_max_blocks;
 extern void buildRPRPikeProgram(RPRPattern *pattern, bool mergeEnabled);
 
 #endif							/* RPR_H */

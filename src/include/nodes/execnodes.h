@@ -2644,6 +2644,7 @@ typedef struct RPRNFAContext
 	/* pike engine only (debug_rpr_engine = pike) */
 	RPRPikePc  *pikeThreads;	/* parked VAR pcs, priority order */
 	int32		pikeNThreads;	/* number of entries in pikeThreads */
+	int32		pikeCapThreads; /* allocated entries of pikeThreads */
 	bool		pikeFresh;		/* lazy: start closure not yet run */
 } RPRNFAContext;
 

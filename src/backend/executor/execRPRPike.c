@@ -31,6 +31,7 @@
  */
 #include "postgres.h"
 
+#include "common/hashfn.h"
 #include "common/int.h"
 #include "executor/execRPR.h"
 #include "miscadmin.h"
@@ -46,10 +47,37 @@ typedef struct RPRPikeBits
 	int32		ntouched;
 } RPRPikeBits;
 
+/*
+ * Map from a 64-bit key to a 32-bit value, for programs too large for arrays
+ * indexed by pc.  Keys are stored plus one, so zero marks an empty slot.
+ */
+typedef struct PikeMap
+{
+	uint64	   *keys;
+	uint32	   *vals;
+	uint32		cap;			/* power of two */
+	uint32		n;
+	MemoryContext cxt;
+} PikeMap;
+
+/* Above this many words, per-pc arrays become maps */
+#define PIKE_DENSE_MAX	(1 << 16)
+
 typedef struct RPRPikeProgram
 {
-	RPRPikeInst *insts;
-	int32		numInsts;
+	uint32	   *blocks;			/* stored blocks of words */
+	int32	   *arrays;			/* stored index arrays */
+	int32		levels;			/* array levels above the blocks */
+	int32		root;
+	int32		cacheBlk;		/* pc >> RPR_PIKE_BLOCK_BITS of cacheBase */
+	uint32	   *cacheBase;
+	int32		numInsts;		/* program length in words */
+	bool		useMap;			/* per-pc state in maps, not arrays */
+	PikeMap		visitMap;
+	PikeMap		parkMap;
+	PikeMap		mergeMap;
+	PikeMap		ffMap;
+	int32		denseCap;
 	int32		numVarInsts;	/* capacity of every thread list */
 	int32		numLoops;		/* nullable groups (distinct END elements) */
 	RPRPikePc	startPc;
@@ -74,7 +102,7 @@ typedef struct RPRPikeProgram
 	uint32		curMergeStamp;
 	int32		numDomClasses;
 	uint32	   *domStamp;		/* [numDomClasses] valid for curMergeStamp */
-	int16	   *domBest;		/* [numDomClasses] highest rank held */
+	RPRPikePc  *domBest;		/* [numDomClasses] highest pc held */
 
 	/* debug_rpr_pike_bitmap: bitmaps in place of stamps and sparse/dense */
 	bool		useBits;
@@ -102,6 +130,124 @@ bool		debug_rpr_pike_park_merge = false;
 
 /* Never dereferenced; only its address marks a context live or matched */
 RPRNFAState RPRPikeLiveMarker;
+
+static void
+pikemap_init(PikeMap *m, MemoryContext cxt)
+{
+	m->cxt = cxt;
+	m->cap = 1024;
+	m->n = 0;
+	m->keys = MemoryContextAllocZero(cxt, sizeof(uint64) * m->cap);
+	m->vals = MemoryContextAlloc(cxt, sizeof(uint32) * m->cap);
+}
+
+static void
+pikemap_reset(PikeMap *m)
+{
+	memset(m->keys, 0, sizeof(uint64) * m->cap);
+	m->n = 0;
+}
+
+static uint32 *pikemap_slot(PikeMap *m, uint64 key, bool insert);
+
+static void
+pikemap_grow(PikeMap *m)
+{
+	uint64	   *okeys = m->keys;
+	uint32	   *ovals = m->vals;
+	uint32		ocap = m->cap;
+
+	m->cap *= 2;
+	m->n = 0;
+	m->keys = MemoryContextAllocExtended(m->cxt, sizeof(uint64) * m->cap,
+										 MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+	m->vals = MemoryContextAllocExtended(m->cxt, sizeof(uint32) * m->cap,
+										 MCXT_ALLOC_HUGE);
+	for (uint32 i = 0; i < ocap; i++)
+		if (okeys[i] != 0)
+			*pikemap_slot(m, okeys[i] - 1, true) = ovals[i];
+	pfree(okeys);
+	pfree(ovals);
+}
+
+/* Value slot of key; NULL when absent and !insert.  A new slot holds 0. */
+static uint32 *
+pikemap_slot(PikeMap *m, uint64 key, bool insert)
+{
+	uint32		mask = m->cap - 1;
+	uint32		i = (uint32) murmurhash64(key) & mask;
+
+	for (;;)
+	{
+		if (m->keys[i] == key + 1)
+			return &m->vals[i];
+		if (m->keys[i] == 0)
+		{
+			if (!insert)
+				return NULL;
+			if ((m->n + 1) * 2 > m->cap)
+			{
+				pikemap_grow(m);
+				return pikemap_slot(m, key, true);
+			}
+			m->keys[i] = key + 1;
+			m->vals[i] = 0;
+			m->n++;
+			return &m->vals[i];
+		}
+		i = (i + 1) & mask;
+	}
+}
+
+/* Stored offset of block number blk, by walking the arrays */
+static uint32 *
+pike_block_walk(RPRPikeProgram *p, int32 blk)
+{
+	int32		idx = p->root;
+
+	for (int l = p->levels; l > 0; l--)
+		idx = p->arrays[(Size) idx * RPR_PIKE_BLOCK +
+						((blk >> (RPR_PIKE_BLOCK_BITS * (l - 1))) &
+						 (RPR_PIKE_BLOCK - 1))];
+	return &p->blocks[(Size) idx * RPR_PIKE_BLOCK];
+}
+
+/* The word at pc */
+static inline uint32
+pike_word(RPRPikeProgram *p, RPRPikePc pc)
+{
+	int32		blk;
+
+	Assert(pc >= 0 && pc < p->numInsts);
+
+	blk = pc >> RPR_PIKE_BLOCK_BITS;
+	if (blk != p->cacheBlk)
+	{
+		p->cacheBlk = blk;
+		p->cacheBase = pike_block_walk(p, blk);
+	}
+	return p->cacheBase[pc & (RPR_PIKE_BLOCK - 1)];
+}
+
+/* Sign-extend the low bits of v */
+static inline int32
+pike_sext(uint32 v, int bits)
+{
+	return (int32) (v << (32 - bits)) >> (32 - bits);
+}
+
+/* An operand: its low bits, plus seg above them when a SEG word gave one */
+static inline int32
+pike_operand(uint32 low, int bits, bool hasSeg, int32 seg)
+{
+	if (hasSeg)
+		return (int32) (((uint32) seg << bits) + low);
+	return pike_sext(low, bits);
+}
+
+#define PIKE_CODE(w)		((w) & 0xF)
+#define PIKE_VAR_ID(w)		((RPRVarId) (((w) >> 4) & 0xFF))
+#define PIKE_VAR_CLASS(w)	((w) >> 16)
 
 #define PIKE_WORDNUM(x)	((x) / BITS_PER_BITMAPWORD)
 #define PIKE_BITNUM(x)	((x) % BITS_PER_BITMAPWORD)
@@ -159,8 +305,13 @@ ExecRPRPikeInit(WindowAggState *winstate)
 	oldcxt = MemoryContextSwitchTo(winstate->ss.ps.state->es_query_cxt);
 
 	p = palloc0(sizeof(RPRPikeProgram));
-	p->insts = pattern->pikeInsts;
+	p->blocks = pattern->pikeBlocks;
+	p->arrays = pattern->pikeArrays;
+	p->levels = pattern->pikeLevels;
+	p->root = pattern->pikeRoot;
+	p->cacheBlk = -1;
 	p->numInsts = pattern->numPikeInsts;
+	p->useMap = p->numInsts > PIKE_DENSE_MAX;
 	p->numVarInsts = pattern->numPikeVarInsts;
 	p->numLoops = pattern->numPikeLoops;
 	p->startPc = pattern->pikeStartPc;
@@ -175,25 +326,39 @@ ExecRPRPikeInit(WindowAggState *winstate)
 	 * at the same pc with the same marks has the same future and a lower
 	 * priority, so it may stop there whatever source it came from.
 	 */
-	p->markKeyed = p->numLoops <= 8 &&
-		((int64) p->numInsts << p->numLoops) <= (1 << 22);
-	p->visitedVer = palloc0(sizeof(uint32) *
-							(p->markKeyed ? ((Size) p->numInsts << p->numLoops) :
-							 (Size) p->numInsts));
+	if (p->useMap)
+		p->markKeyed = p->numLoops <= 8;
+	else
+		p->markKeyed = p->numLoops <= 8 &&
+			((int64) p->numInsts << p->numLoops) <= (1 << 22);
 	p->curVer = 1;
-	p->stackCap = p->numInsts + 1;
+	p->stackCap = Min(p->numInsts + 1, 1024);
 	p->stack = palloc(sizeof(RPRPikePc) * p->stackCap);
-	p->dense = palloc(sizeof(RPRPikePc) * Max(p->numVarInsts, 1));
+	p->denseCap = Max(Min(p->numVarInsts, 1024), 1);
+	p->dense = palloc(sizeof(RPRPikePc) * p->denseCap);
 	p->ndense = 0;
-	p->sparse = palloc0(sizeof(int32) * p->numInsts);
-	p->mergeStamp = palloc0(sizeof(uint32) * p->numInsts);
 	p->curMergeStamp = 0;
 	p->numDomClasses = pattern->numPikeDomClasses;
 	p->domStamp = palloc0(sizeof(uint32) * Max(p->numDomClasses, 1));
-	p->domBest = palloc0(sizeof(int16) * Max(p->numDomClasses, 1));
-	p->ffResult = palloc0(sizeof(int8) * p->numInsts);
+	p->domBest = palloc0(sizeof(RPRPikePc) * Max(p->numDomClasses, 1));
+	if (p->useMap)
+	{
+		pikemap_init(&p->visitMap, CurrentMemoryContext);
+		pikemap_init(&p->parkMap, CurrentMemoryContext);
+		pikemap_init(&p->mergeMap, CurrentMemoryContext);
+		pikemap_init(&p->ffMap, CurrentMemoryContext);
+	}
+	else
+	{
+		p->visitedVer = palloc0(sizeof(uint32) *
+								(p->markKeyed ? ((Size) p->numInsts << p->numLoops) :
+								 (Size) p->numInsts));
+		p->sparse = palloc0(sizeof(int32) * p->numInsts);
+		p->mergeStamp = palloc0(sizeof(uint32) * p->numInsts);
+		p->ffResult = palloc0(sizeof(int8) * p->numInsts);
+	}
 
-	p->useBits = debug_rpr_pike_bitmap;
+	p->useBits = debug_rpr_pike_bitmap && !p->useMap;
 	if (p->useBits)
 	{
 		pike_bits_init(&p->visitBits,
@@ -223,9 +388,12 @@ pike_bump_version(RPRPikeProgram *p)
 	}
 	if (++p->curVer == 0)
 	{
-		memset(p->visitedVer, 0, sizeof(uint32) *
-			   (p->markKeyed ? ((Size) p->numInsts << p->numLoops) :
-				(Size) p->numInsts));
+		if (p->useMap)
+			pikemap_reset(&p->visitMap);
+		else
+			memset(p->visitedVer, 0, sizeof(uint32) *
+				   (p->markKeyed ? ((Size) p->numInsts << p->numLoops) :
+					(Size) p->numInsts));
 		p->curVer = 1;
 	}
 }
@@ -271,11 +439,96 @@ pike_push(RPRPikeProgram *p, int *sp, RPRPikePc pc)
 }
 
 /* Add a VAR thread to the list being built unless its pc is already there */
+static bool
+pike_parked(RPRPikeProgram *p, RPRPikePc pc)
+{
+	if (p->useBits)
+		return pike_bits_test(&p->parkBits, pc);
+	if (p->useMap)
+	{
+		uint32	   *s = pikemap_slot(&p->parkMap, (uint64) pc, false);
+
+		return s != NULL && *s < (uint32) p->ndense && p->dense[*s] == pc;
+	}
+	return p->sparse[pc] < p->ndense && p->dense[p->sparse[pc]] == pc;
+}
+
+static bool
+pike_merge_held(RPRPikeProgram *p, RPRPikePc pc)
+{
+	if (p->useBits)
+		return pike_bits_test(&p->mergeBits, pc);
+	if (p->useMap)
+	{
+		uint32	   *s = pikemap_slot(&p->mergeMap, (uint64) pc, false);
+
+		return s != NULL && *s == p->curMergeStamp;
+	}
+	return p->mergeStamp[pc] == p->curMergeStamp;
+}
+
+static void
+pike_merge_hold(RPRPikeProgram *p, RPRPikePc pc)
+{
+	if (p->useBits)
+		pike_bits_set(&p->mergeBits, pc);
+	else if (p->useMap)
+		*pikemap_slot(&p->mergeMap, (uint64) pc, true) = p->curMergeStamp;
+	else
+		p->mergeStamp[pc] = p->curMergeStamp;
+}
+
+/* Record a held VAR's dominance rank (its pc) for its class */
+static void
+pike_dom_hold(RPRPikeProgram *p, RPRPikePc pc)
+{
+	uint32		cls = PIKE_VAR_CLASS(pike_word(p, pc));
+
+	if (cls == RPR_PIKE_NOCLASS)
+		return;
+	if (p->domStamp[cls] != p->curMergeStamp)
+	{
+		p->domStamp[cls] = p->curMergeStamp;
+		p->domBest[cls] = pc;
+	}
+	else
+		p->domBest[cls] = Max(p->domBest[cls], pc);
+}
+
+/* Is pc held by an older context, or a later copy of its loop? */
+static bool
+pike_dominated(RPRPikeProgram *p, RPRPikePc pc)
+{
+	uint32		cls;
+
+	if (pike_merge_held(p, pc))
+		return true;
+	cls = PIKE_VAR_CLASS(pike_word(p, pc));
+	return cls != RPR_PIKE_NOCLASS &&
+		p->domStamp[cls] == p->curMergeStamp && p->domBest[cls] >= pc;
+}
+
+/* Start a new merge stamp; on wraparound clear the old ones */
+static void
+pike_merge_newstamp(RPRPikeProgram *p)
+{
+	if (p->useBits)
+		pike_bits_clear(&p->mergeBits);
+	if (++p->curMergeStamp == 0)
+	{
+		if (p->useMap)
+			pikemap_reset(&p->mergeMap);
+		else if (!p->useBits)
+			memset(p->mergeStamp, 0, sizeof(uint32) * p->numInsts);
+		memset(p->domStamp, 0, sizeof(uint32) * Max(p->numDomClasses, 1));
+		p->curMergeStamp = 1;
+	}
+}
+
 static void
 pike_park(WindowAggState *winstate, RPRPikeProgram *p, RPRPikePc pc)
 {
-	if (p->useBits ? pike_bits_test(&p->parkBits, pc) :
-		(p->sparse[pc] < p->ndense && p->dense[p->sparse[pc]] == pc))
+	if (pike_parked(p, pc))
 	{
 		winstate->nfaStatesMerged++;
 		return;
@@ -284,12 +537,7 @@ pike_park(WindowAggState *winstate, RPRPikeProgram *p, RPRPikePc pc)
 	/* an older context of this row holds the pc or dominates it */
 	if (p->parkMerge)
 	{
-		int16		cls = p->insts[pc].domClass;
-
-		if ((p->useBits ? pike_bits_test(&p->mergeBits, pc) :
-			 p->mergeStamp[pc] == p->curMergeStamp) ||
-			(cls >= 0 && p->domStamp[cls] == p->curMergeStamp &&
-			 p->domBest[cls] >= p->insts[pc].domRank))
+		if (pike_dominated(p, pc))
 		{
 			winstate->nfaStatesCrossMerged++;
 			p->parkMerged++;
@@ -299,12 +547,18 @@ pike_park(WindowAggState *winstate, RPRPikeProgram *p, RPRPikePc pc)
 
 	if (p->lazyEval &&
 		(p->lazyAllFalse ||
-		 !ExecRPREvalVar(winstate, p->insts[pc].varId, p->lazyVars)))
+		 !ExecRPREvalVar(winstate, PIKE_VAR_ID(pike_word(p, pc)), p->lazyVars)))
 		return;
 
-	Assert(p->ndense < p->numVarInsts);
+	if (p->ndense == p->denseCap)
+	{
+		p->denseCap *= 2;
+		p->dense = repalloc_huge(p->dense, sizeof(RPRPikePc) * p->denseCap);
+	}
 	if (p->useBits)
 		pike_bits_set(&p->parkBits, pc);
+	else if (p->useMap)
+		*pikemap_slot(&p->parkMap, (uint64) pc, true) = (uint32) p->ndense;
 	else
 		p->sparse[pc] = p->ndense;
 	p->dense[p->ndense++] = pc;
@@ -331,11 +585,199 @@ pike_record_match(RPRNFAContext *ctx, int64 currentPos)
  *		is pushed and the first followed, which is the recursive DFS order.
  *		Reaching MATCH records the match and aborts.
  */
+/*
+ * pike_closure_fast
+ *		pike_closure for the common case, where the memo is an array.
+ *		The hot state lives in locals; the marks and the memo version are
+ *		reloaded only after a mark changes them.
+ */
+static void
+pike_closure_fast(WindowAggState *winstate, RPRPikeProgram *p,
+				  RPRNFAContext *ctx, RPRPikePc pc0, int64 currentPos)
+{
+	const uint32 *blkWords = NULL;	/* words of block number curBlk */
+	int32		curBlk = -1;
+	uint32	   *visited = p->visitedVer;
+	const int	shift = p->markKeyed ? p->numLoops : 0;
+	const bitmapword mask = p->markKeyed ? ~(bitmapword) 0 : 0;
+	bitmapword	m0 = p->marks[0] & mask;
+	uint32		ver = p->curVer;
+	RPRPikePc  *stack = p->stack;
+	int			cap = p->stackCap;
+	int			sp = 0;
+	uint32		iter = p->iterCount;
+
+#define PIKE_PUSH(v) \
+	do { \
+		if (unlikely(sp == cap)) \
+		{ \
+			p->stackCap = cap * 2; \
+			p->stack = repalloc(p->stack, sizeof(RPRPikePc) * p->stackCap); \
+			stack = p->stack; \
+			cap = p->stackCap; \
+		} \
+		stack[sp++] = (v); \
+	} while (0)
+#define PIKE_FETCH(pcv) \
+	(unlikely(((pcv) >> RPR_PIKE_BLOCK_BITS) != curBlk) ? \
+	 (curBlk = (pcv) >> RPR_PIKE_BLOCK_BITS, \
+	  blkWords = pike_block_walk(p, curBlk), \
+	  blkWords[(pcv) & (RPR_PIKE_BLOCK - 1)]) : \
+	 blkWords[(pcv) & (RPR_PIKE_BLOCK - 1)])
+#define PIKE_SET_MARK(loop) \
+	do { \
+		pike_set_mark(p, (loop)); \
+		m0 = p->marks[0] & mask; \
+		ver = p->curVer; \
+	} while (0)
+
+	PIKE_PUSH(pc0);
+	while (sp > 0)
+	{
+		RPRPikePc	pc = stack[--sp];
+
+		for (;;)
+		{
+			uint32		w;
+			RPRPikePc	at;
+			int32		segx = 0,
+						segy = 0,
+						segl = 0;
+			bool		hasx = false,
+						hasy = false;
+			RPRPikePc	x;
+			RPRPikePc	y;
+			int16		loop;
+			uint32		flags;
+			Size		vi;
+
+			if (unlikely((++iter & 1023) == 0))
+				CHECK_FOR_INTERRUPTS();
+
+			vi = ((Size) pc << shift) | (Size) m0;
+			if (visited[vi] == ver)
+				break;
+			visited[vi] = ver;
+
+			w = PIKE_FETCH(pc);
+			at = pc;
+			if (unlikely((uint32) PIKE_CODE(w) - RPR_PIKE_W_SEGX <=
+						 RPR_PIKE_W_SEGL - RPR_PIKE_W_SEGX))
+			{
+				do
+				{
+					if (PIKE_CODE(w) == RPR_PIKE_W_SEGX)
+						segx = pike_sext(w >> 4, 28), hasx = true;
+					else if (PIKE_CODE(w) == RPR_PIKE_W_SEGY)
+						segy = pike_sext(w >> 4, 28), hasy = true;
+					else
+						segl = (int32) (w >> 4);
+					at++;
+					w = PIKE_FETCH(at);
+				} while ((uint32) PIKE_CODE(w) - RPR_PIKE_W_SEGX <=
+						 RPR_PIKE_W_SEGL - RPR_PIKE_W_SEGX);
+			}
+
+			switch (PIKE_CODE(w))
+			{
+				case RPR_PIKE_W_VAR:
+					if (p->firstPathOnly)
+					{
+						p->iterCount = iter;
+						return;
+					}
+					pike_park(winstate, p, pc);
+					break;
+
+				case RPR_PIKE_W_MATCH:
+					pike_record_match(ctx, currentPos);
+					p->iterCount = iter;
+					return;
+
+				case RPR_PIKE_W_SPLIT:
+					PIKE_PUSH(at + 1 + pike_operand(w >> 18, 14, hasy, segy));
+					pc = at + 1 + pike_operand((w >> 4) & 0x3FFF, 14, hasx, segx);
+					continue;
+
+				case RPR_PIKE_W_JMP:
+					pc = at + 1 + pike_operand(w >> 4, 28, hasx, segx);
+					continue;
+
+				case RPR_PIKE_W_MARK:
+					loop = (int16) (w >> 4);
+					if (!pike_is_marked(p, loop))
+						PIKE_SET_MARK(loop);
+					pc = at + 1;
+					continue;
+
+				case RPR_PIKE_W_END:
+					flags = (w >> 4) & 0x1F;
+					loop = (int16) ((segl << 3) | ((w >> 9) & 0x7));
+					x = at + 1 + pike_operand((w >> 12) & 0x3FF, 10, hasx, segx);
+					y = at + 1 + pike_operand(w >> 22, 10, hasy, segy);
+					if (pike_is_marked(p, loop))
+					{
+						/* see pike_closure */
+						if (flags & (RPR_PIKE_END_CANEXIT |
+									 RPR_PIKE_END_EMPTYLAST))
+						{
+							pc = y;
+							continue;
+						}
+					}
+					else
+						PIKE_SET_MARK(loop);
+
+					if (!(flags & RPR_PIKE_END_CANEXIT))
+					{
+						if (flags & RPR_PIKE_END_EMPTYPREF)
+						{
+							PIKE_PUSH(x);
+							pc = y;
+						}
+						else
+						{
+							PIKE_PUSH(y);
+							pc = x;
+						}
+					}
+					else if (!(flags & RPR_PIKE_END_CANLOOP))
+						pc = y;
+					else if (flags & RPR_PIKE_END_RELUCTANT)
+					{
+						PIKE_PUSH(x);
+						pc = y;
+					}
+					else
+					{
+						PIKE_PUSH(y);
+						pc = x;
+					}
+					continue;
+
+				default:
+					elog(ERROR, "pike program has no instruction at %d", pc);
+			}
+			break;				/* parked on a VAR */
+		}
+	}
+	p->iterCount = iter;
+#undef PIKE_PUSH
+#undef PIKE_FETCH
+#undef PIKE_SET_MARK
+}
+
 static void
 pike_closure(WindowAggState *winstate, RPRPikeProgram *p, RPRNFAContext *ctx,
 			 RPRPikePc pc0, int64 currentPos)
 {
 	int			sp = 0;
+
+	if (!p->useBits && !p->useMap)
+	{
+		pike_closure_fast(winstate, p, ctx, pc0, currentPos);
+		return;
+	}
 
 	pike_push(p, &sp, pc0);
 
@@ -346,7 +788,17 @@ pike_closure(WindowAggState *winstate, RPRPikeProgram *p, RPRNFAContext *ctx,
 
 		while (!stop)
 		{
-			RPRPikeInst *inst;
+			uint32		w;
+			RPRPikePc	at = pc;
+			int32		segx = 0,
+						segy = 0,
+						segl = 0;
+			bool		hasx = false,
+						hasy = false;
+			RPRPikePc	x;
+			RPRPikePc	y;
+			int16		loop;
+			uint32		flags;
 
 			if ((++p->iterCount & 1023) == 0)
 				CHECK_FOR_INTERRUPTS();
@@ -363,6 +815,14 @@ pike_closure(WindowAggState *winstate, RPRPikeProgram *p, RPRNFAContext *ctx,
 						break;
 					pike_bits_set(&p->visitBits, vi);
 				}
+				else if (p->useMap)
+				{
+					uint32	   *v = pikemap_slot(&p->visitMap, (uint64) vi, true);
+
+					if (*v == p->curVer)
+						break;
+					*v = p->curVer;
+				}
 				else
 				{
 					if (p->visitedVer[vi] == p->curVer)
@@ -370,77 +830,102 @@ pike_closure(WindowAggState *winstate, RPRPikeProgram *p, RPRNFAContext *ctx,
 					p->visitedVer[vi] = p->curVer;
 				}
 			}
-			inst = &p->insts[pc];
-
-			switch ((RPRPikeOp) inst->op)
+			w = pike_word(p, at);
+			while (PIKE_CODE(w) >= RPR_PIKE_W_SEGX &&
+				   PIKE_CODE(w) <= RPR_PIKE_W_SEGL)
 			{
-				case RPR_PIKE_VAR:
+				if (PIKE_CODE(w) == RPR_PIKE_W_SEGX)
+					segx = pike_sext(w >> 4, 28), hasx = true;
+				else if (PIKE_CODE(w) == RPR_PIKE_W_SEGY)
+					segy = pike_sext(w >> 4, 28), hasy = true;
+				else
+					segl = (int32) (w >> 4);
+				w = pike_word(p, ++at);
+			}
+
+			switch (PIKE_CODE(w))
+			{
+				case RPR_PIKE_W_VAR:
 					if (p->firstPathOnly)
 						return;
 					pike_park(winstate, p, pc);
 					stop = true;
 					break;
 
-				case RPR_PIKE_MATCH:
+				case RPR_PIKE_W_MATCH:
 					pike_record_match(ctx, currentPos);
 					return;
 
-				case RPR_PIKE_SPLIT:
-					pike_push(p, &sp, inst->y);
-					pc = inst->x;
+				case RPR_PIKE_W_SPLIT:
+					pike_push(p, &sp, at + 1 +
+							  pike_operand(w >> 18, 14, hasy, segy));
+					pc = at + 1 + pike_operand((w >> 4) & 0x3FFF, 14, hasx, segx);
 					break;
 
-				case RPR_PIKE_MARK:
-					if (!pike_is_marked(p, inst->loopId))
-						pike_set_mark(p, inst->loopId);
-					pc = inst->x;
+				case RPR_PIKE_W_JMP:
+					pc = at + 1 + pike_operand(w >> 4, 28, hasx, segx);
 					break;
 
-				case RPR_PIKE_END:
-					if (pike_is_marked(p, inst->loopId))
+				case RPR_PIKE_W_MARK:
+					loop = (int16) (w >> 4);
+					if (!pike_is_marked(p, loop))
+						pike_set_mark(p, loop);
+					pc = at + 1;
+					break;
+
+				case RPR_PIKE_W_END:
+					flags = (w >> 4) & 0x1F;
+					loop = (int16) ((segl << 3) | ((w >> 9) & 0x7));
+					x = at + 1 + pike_operand((w >> 12) & 0x3FF, 10, hasx, segx);
+					y = at + 1 + pike_operand(w >> 22, 10, hasy, segy);
+					if (pike_is_marked(p, loop))
 					{
 						/*
 						 * Empty iteration at or above min stops the loop.
 						 * Below min, an EMPTY_LAST body leaves too, the rest
 						 * taken as empty.
 						 */
-						if (inst->flags & (RPR_PIKE_END_CANEXIT |
-										   RPR_PIKE_END_EMPTYLAST))
+						if (flags & (RPR_PIKE_END_CANEXIT |
+									 RPR_PIKE_END_EMPTYLAST))
 						{
-							pc = inst->y;
+							pc = y;
 							break;
 						}
 						/* below min: fall through to the must-loop path */
 					}
 					else
-						pike_set_mark(p, inst->loopId);
+						pike_set_mark(p, loop);
 
-					if (!(inst->flags & RPR_PIKE_END_CANEXIT))
+					if (!(flags & RPR_PIKE_END_CANEXIT))
 					{
 						/* below min: loop, plus fast-forward exit */
-						if (inst->flags & RPR_PIKE_END_EMPTYPREF)
+						if (flags & RPR_PIKE_END_EMPTYPREF)
 						{
-							pike_push(p, &sp, inst->x);
-							pc = inst->y;
+							pike_push(p, &sp, x);
+							pc = y;
 						}
 						else
 						{
-							pike_push(p, &sp, inst->y);
-							pc = inst->x;
+							pike_push(p, &sp, y);
+							pc = x;
 						}
 					}
-					else if (!(inst->flags & RPR_PIKE_END_CANLOOP))
-						pc = inst->y;
-					else if (inst->flags & RPR_PIKE_END_RELUCTANT)
+					else if (!(flags & RPR_PIKE_END_CANLOOP))
+						pc = y;
+					else if (flags & RPR_PIKE_END_RELUCTANT)
 					{
-						pike_push(p, &sp, inst->x);
-						pc = inst->y;
+						pike_push(p, &sp, x);
+						pc = y;
 					}
 					else
 					{
-						pike_push(p, &sp, inst->y);
-						pc = inst->x;
+						pike_push(p, &sp, y);
+						pc = x;
 					}
+					break;
+
+				default:
+					elog(ERROR, "pike program has no instruction at %d", pc);
 					break;
 			}
 		}
@@ -474,7 +959,7 @@ pike_advance_from(WindowAggState *winstate, RPRNFAContext *ctx,
 		{
 			if (i > 0)
 				pike_clear_marks(p);
-			pike_closure(winstate, p, ctx, p->insts[src[i]].x, currentPos);
+			pike_closure(winstate, p, ctx, src[i] + 1, currentPos);
 
 			/* lower-priority sources are dropped once a match is recorded */
 			if (ctx->matchUpdated)
@@ -484,6 +969,16 @@ pike_advance_from(WindowAggState *winstate, RPRNFAContext *ctx,
 
 	winstate->nfaStatesActive -= nsrc;
 
+	if (p->ndense > ctx->pikeCapThreads)
+	{
+		int32		cap = Max(ctx->pikeCapThreads, 16);
+
+		while (cap < p->ndense)
+			cap *= 2;
+		ctx->pikeThreads = repalloc_huge(ctx->pikeThreads,
+										 sizeof(RPRPikePc) * cap);
+		ctx->pikeCapThreads = cap;
+	}
 	memcpy(ctx->pikeThreads, p->dense, sizeof(RPRPikePc) * p->ndense);
 	ctx->pikeNThreads = p->ndense;
 	ctx->states = (p->ndense > 0) ? &RPRPikeLiveMarker : NULL;
@@ -532,16 +1027,25 @@ pike_fast_finish(WindowAggState *winstate, RPRNFAContext *ctx, int64 endPos)
 	RPRPikeProgram *p = winstate->pikeProg;
 	bool		hadMatch = ctx->matchUpdated;
 	RPRPikePc	pc;
+	int8		ff;
 
 	Assert(ctx->pikeNThreads > 0);
 
 	/* The walk starts with no marks and a fresh memo, so pc decides it */
-	pc = p->insts[ctx->pikeThreads[0]].x;
-	if (p->ffResult[pc] == 2)
+	pc = ctx->pikeThreads[0] + 1;
+	if (p->useMap)
+	{
+		uint32	   *s = pikemap_slot(&p->ffMap, (uint64) pc, false);
+
+		ff = s ? (int8) *s : 0;
+	}
+	else
+		ff = p->ffResult[pc];
+	if (ff == 2)
 		return;
 
 	ctx->matchUpdated = false;
-	if (p->ffResult[pc] == 1)
+	if (ff == 1)
 		pike_record_match(ctx, endPos);
 	else
 	{
@@ -550,7 +1054,11 @@ pike_fast_finish(WindowAggState *winstate, RPRNFAContext *ctx, int64 endPos)
 		p->firstPathOnly = true;
 		pike_closure(winstate, p, ctx, pc, endPos);
 		p->firstPathOnly = false;
-		p->ffResult[pc] = ctx->matchUpdated ? 1 : 2;
+		if (p->useMap)
+			*pikemap_slot(&p->ffMap, (uint64) pc, true) =
+				ctx->matchUpdated ? 1 : 2;
+		else
+			p->ffResult[pc] = ctx->matchUpdated ? 1 : 2;
 	}
 
 	if (ctx->matchUpdated)
@@ -571,9 +1079,11 @@ pike_match(WindowAggState *winstate, RPRNFAContext *ctx,
 	{
 		RPRPikePc	pc = ctx->pikeThreads[i];
 
-		Assert(p->insts[pc].op == RPR_PIKE_VAR);
+		uint32		w = pike_word(p, pc);
 
-		if (ExecRPREvalVar(winstate, p->insts[pc].varId, varMatched))
+		Assert(PIKE_CODE(w) == RPR_PIKE_W_VAR);
+
+		if (ExecRPREvalVar(winstate, PIKE_VAR_ID(w), varMatched))
 			ctx->pikeThreads[n++] = pc;
 		else
 			winstate->nfaStatesActive--;
@@ -597,40 +1107,19 @@ pike_kill_threads(WindowAggState *winstate, RPRNFAContext *ctx)
 static void
 pike_merge_begin(RPRPikeProgram *p)
 {
-	if (p->useBits)
-		pike_bits_clear(&p->mergeBits);
-	if (++p->curMergeStamp == 0)
-	{
-		memset(p->mergeStamp, 0, sizeof(uint32) * p->numInsts);
-		memset(p->domStamp, 0, sizeof(uint32) * Max(p->numDomClasses, 1));
-		p->curMergeStamp = 1;
-	}
+	pike_merge_newstamp(p);
 }
 
 /* Record ctx's threads as held for the newer contexts of this round */
 static void
 pike_merge_register(RPRPikeProgram *p, RPRNFAContext *ctx)
 {
-	uint32		stamp = p->curMergeStamp;
-
 	for (int32 i = 0; i < ctx->pikeNThreads; i++)
 	{
 		RPRPikePc	pc = ctx->pikeThreads[i];
-		int16		cls = p->insts[pc].domClass;
 
-		if (p->useBits)
-			pike_bits_set(&p->mergeBits, pc);
-		else
-			p->mergeStamp[pc] = stamp;
-		if (cls < 0)
-			continue;
-		if (p->domStamp[cls] != stamp)
-		{
-			p->domStamp[cls] = stamp;
-			p->domBest[cls] = p->insts[pc].domRank;
-		}
-		else
-			p->domBest[cls] = Max(p->domBest[cls], p->insts[pc].domRank);
+		pike_merge_hold(p, pc);
+		pike_dom_hold(p, pc);
 	}
 }
 
@@ -646,17 +1135,8 @@ pike_merge_contexts(WindowAggState *winstate)
 	RPRPikeProgram *p = winstate->pikeProg;
 	RPRNFAContext *ctx;
 	RPRNFAContext *next;
-	uint32		stamp;
 
-	if (p->useBits)
-		pike_bits_clear(&p->mergeBits);
-	if (++p->curMergeStamp == 0)
-	{
-		memset(p->mergeStamp, 0, sizeof(uint32) * p->numInsts);
-		memset(p->domStamp, 0, sizeof(uint32) * Max(p->numDomClasses, 1));
-		p->curMergeStamp = 1;
-	}
-	stamp = p->curMergeStamp;
+	pike_merge_newstamp(p);
 
 	for (ctx = winstate->nfaContext; ctx != NULL; ctx = next)
 	{
@@ -670,12 +1150,8 @@ pike_merge_contexts(WindowAggState *winstate)
 		for (int32 i = 0; i < ctx->pikeNThreads; i++)
 		{
 			RPRPikePc	pc = ctx->pikeThreads[i];
-			int16		cls = p->insts[pc].domClass;
 
-			if ((p->useBits ? pike_bits_test(&p->mergeBits, pc) :
-				 p->mergeStamp[pc] == stamp) ||
-				(cls >= 0 && p->domStamp[cls] == stamp &&
-				 p->domBest[cls] >= p->insts[pc].domRank))
+			if (pike_dominated(p, pc))
 			{
 				winstate->nfaStatesCrossMerged++;
 				winstate->nfaStatesActive--;
@@ -700,21 +1176,9 @@ pike_merge_contexts(WindowAggState *winstate)
 		for (int32 i = 0; i < n; i++)
 		{
 			RPRPikePc	pc = ctx->pikeThreads[i];
-			int16		cls = p->insts[pc].domClass;
 
-			if (p->useBits)
-				pike_bits_set(&p->mergeBits, pc);
-			else
-				p->mergeStamp[pc] = stamp;
-			if (cls < 0)
-				continue;
-			if (p->domStamp[cls] != stamp)
-			{
-				p->domStamp[cls] = stamp;
-				p->domBest[cls] = p->insts[pc].domRank;
-			}
-			else
-				p->domBest[cls] = Max(p->domBest[cls], p->insts[pc].domRank);
+			pike_merge_hold(p, pc);
+			pike_dom_hold(p, pc);
 		}
 	}
 }
@@ -739,9 +1203,12 @@ ExecRPRPikeStartContext(WindowAggState *winstate, int64 startPos)
 
 	ctx = ExecRPRMakeContext(winstate);
 	if (ctx->pikeThreads == NULL)
+	{
+		ctx->pikeCapThreads = 16;
 		ctx->pikeThreads = MemoryContextAlloc(winstate->partcontext,
 											  sizeof(RPRPikePc) *
-											  Max(p->numVarInsts, 1));
+											  ctx->pikeCapThreads);
+	}
 	ctx->pikeNThreads = 0;
 	ctx->pikeFresh = false;
 	ctx->matchStartRow = startPos;

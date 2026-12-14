@@ -3207,11 +3207,25 @@ show_window_def(WindowAggState *planstate, List *ancestors, ExplainState *es)
 	/* Show Row Pattern Recognition pattern if present */
 	if (wagg->rpPattern != NULL)
 	{
-		char	   *patternStr = deparse_rpr_pattern(wagg->rpPattern);
+		RPRPattern *pat = wagg->rpPattern;
 
-		ExplainPropertyText("Pattern", patternStr, es);
+		if (pat->numPikeInsts > 0)
+		{
+			char	   *progStr = psprintf("%d words, %d blocks, %d arrays, %d levels, %d loops, %d classes",
+										   pat->numPikeInsts, pat->numPikeBlocks,
+										   pat->numPikeArrays, pat->pikeLevels,
+										   pat->numPikeLoops, pat->numPikeDomClasses);
 
-		pfree(patternStr);
+			ExplainPropertyText("Pike Program", progStr, es);
+			pfree(progStr);
+		}
+		else
+		{
+			char	   *patternStr = deparse_rpr_pattern(pat);
+
+			ExplainPropertyText("Pattern", patternStr, es);
+			pfree(patternStr);
+		}
 
 		/*
 		 * Navigation offsets for tuplestore trim are resolved at executor

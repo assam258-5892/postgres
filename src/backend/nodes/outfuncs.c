@@ -768,19 +768,18 @@ _outRPRPattern(StringInfo str, const RPRPattern *node)
 	WRITE_BOOL_FIELD(isAbsorbable);
 	WRITE_BOOL_FIELD(isMergeable);
 
-	/* Pike program: "(op flags varId loopId x y domClass domRank)" */
+	/* Pike program: block words, then array entries */
 	WRITE_INT_FIELD(numPikeInsts);
-	appendStringInfoString(str, " :pikeInsts");
-	for (int i = 0; i < node->numPikeInsts; i++)
-	{
-		const RPRPikeInst *inst = &node->pikeInsts[i];
-
-		appendStringInfo(str, " (%d %d %d %d %d %d %d %d)",
-						 (int) inst->op, (int) inst->flags,
-						 (int) inst->varId, (int) inst->loopId,
-						 (int) inst->x, (int) inst->y,
-						 (int) inst->domClass, (int) inst->domRank);
-	}
+	WRITE_INT_FIELD(numPikeBlocks);
+	appendStringInfoString(str, " :pikeBlocks");
+	for (Size i = 0; i < (Size) node->numPikeBlocks * RPR_PIKE_BLOCK; i++)
+		appendStringInfo(str, " %u", node->pikeBlocks[i]);
+	WRITE_INT_FIELD(numPikeArrays);
+	appendStringInfoString(str, " :pikeArrays");
+	for (Size i = 0; i < (Size) node->numPikeArrays * RPR_PIKE_BLOCK; i++)
+		appendStringInfo(str, " %d", node->pikeArrays[i]);
+	WRITE_INT_FIELD(pikeLevels);
+	WRITE_INT_FIELD(pikeRoot);
 	WRITE_INT_FIELD(numPikeVarInsts);
 	WRITE_INT_FIELD(numPikeLoops);
 	WRITE_INT_FIELD(pikeStartPc);

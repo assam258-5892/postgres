@@ -2533,7 +2533,6 @@ RPRPatternElement
 RPRPatternNode
 RPRPatternNodeType
 RPRPikeCompiler
-RPRPikeInst
 RPRPikeOp
 RPRPikePc
 RPRPikeProgram

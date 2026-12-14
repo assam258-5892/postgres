@@ -195,12 +195,24 @@ _copyRPRPattern(const RPRPattern *from)
 	COPY_SCALAR_FIELD(isMergeable);
 
 	COPY_SCALAR_FIELD(numPikeInsts);
-	if (from->numPikeInsts > 0)
+	COPY_SCALAR_FIELD(numPikeBlocks);
+	if (from->numPikeBlocks > 0)
 	{
-		newnode->pikeInsts = palloc_array(RPRPikeInst, from->numPikeInsts);
-		memcpy(newnode->pikeInsts, from->pikeInsts,
-			   from->numPikeInsts * sizeof(RPRPikeInst));
+		Size		sz = (Size) from->numPikeBlocks * RPR_PIKE_BLOCK * sizeof(uint32);
+
+		newnode->pikeBlocks = palloc_extended(sz, MCXT_ALLOC_HUGE);
+		memcpy(newnode->pikeBlocks, from->pikeBlocks, sz);
 	}
+	COPY_SCALAR_FIELD(numPikeArrays);
+	if (from->numPikeArrays > 0)
+	{
+		Size		sz = (Size) from->numPikeArrays * RPR_PIKE_BLOCK * sizeof(int32);
+
+		newnode->pikeArrays = palloc_extended(sz, MCXT_ALLOC_HUGE);
+		memcpy(newnode->pikeArrays, from->pikeArrays, sz);
+	}
+	COPY_SCALAR_FIELD(pikeLevels);
+	COPY_SCALAR_FIELD(pikeRoot);
 	COPY_SCALAR_FIELD(numPikeVarInsts);
 	COPY_SCALAR_FIELD(numPikeLoops);
 	COPY_SCALAR_FIELD(pikeStartPc);

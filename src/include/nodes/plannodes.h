@@ -1286,17 +1286,59 @@ typedef struct RPRPatternElement
 
 /*
  * Pike VM prototype program (debug_rpr_engine = pike), built by the planner
- * from the element array.  Every quantifier copy gets its own instructions.
+ * from the element array.  Every quantifier copy is unrolled.
+ *
+ * The program is a sequence of 32-bit words; a pc is a word index.  The low
+ * four bits of a word give its code.  Jump operands are relative to the pc
+ * after the instruction, so 0 means "the next instruction"; VAR and MARK
+ * always continue at the next instruction.
+ *
+ *	VAR      [code | varId:8 | class:16]                class 0xFFFF = none
+ *	SPLIT    [code | x:14 | y:14]
+ *	JMP      [code | x:28]
+ *	MARK     [code | loopId:28]
+ *	END      [code | flags:5 | loopId:3 | x:10 | y:10]
+ *	MATCH    [code]
+ *	SEGX/SEGY/SEGL [code | seg:28]
+ *
+ * A field too narrow for its value keeps the low bits, and a SEG word placed
+ * before the instruction (SEGX, SEGY, SEGL in that order) supplies the rest:
+ * value = (seg << width) + low bits.  Without a SEG word, x and y are sign
+ * extended.  A jump target is the first word of an instruction.
+ *
+ * The words are stored as blocks of RPR_PIKE_BLOCK words under arrays of
+ * RPR_PIKE_BLOCK block or array indexes, pikeLevels deep; equal blocks and
+ * equal arrays are stored once.
  */
-typedef int16 RPRPikePc;		/* pike program counter; -1 = invalid */
+typedef int32 RPRPikePc;		/* word index; -1 = invalid */
 
+#define RPR_PIKE_BLOCK_BITS		6
+#define RPR_PIKE_BLOCK			(1 << RPR_PIKE_BLOCK_BITS)
+
+/* Word codes */
+#define RPR_PIKE_W_VAR		0
+#define RPR_PIKE_W_SPLIT	1
+#define RPR_PIKE_W_JMP		2
+#define RPR_PIKE_W_MARK		3
+#define RPR_PIKE_W_END		4
+#define RPR_PIKE_W_MATCH	5
+#define RPR_PIKE_W_SEGX		6
+#define RPR_PIKE_W_SEGY		7
+#define RPR_PIKE_W_SEGL		8
+#define RPR_PIKE_W_NONE		15		/* filler after the last instruction */
+
+#define RPR_PIKE_NOCLASS	0xFFFF
+
+/* Decoded operation */
 typedef enum RPRPikeOp
 {
 	RPR_PIKE_VAR,				/* consume a row if varId matches; then x */
 	RPR_PIKE_SPLIT,				/* x, then (lower priority) y */
+	RPR_PIKE_JMP,				/* x */
 	RPR_PIKE_MARK,				/* nullable group entry: mark loopId; then x */
 	RPR_PIKE_END,				/* end of one copy of a nullable group */
 	RPR_PIKE_MATCH,				/* FIN */
+	RPR_PIKE_NONE,				/* never reached */
 } RPRPikeOp;
 
 /* RPR_PIKE_END flags; k is the copy index the instruction closes */
@@ -1305,19 +1347,6 @@ typedef enum RPRPikeOp
 #define RPR_PIKE_END_EMPTYPREF	0x04	/* END had RPR_ELEM_EMPTY_PREFERRED */
 #define RPR_PIKE_END_RELUCTANT	0x08
 #define RPR_PIKE_END_EMPTYLAST	0x10	/* END had RPR_ELEM_EMPTY_LAST */
-
-typedef struct RPRPikeInst
-{
-	uint8		op;				/* RPRPikeOp */
-	uint8		flags;			/* RPR_PIKE_END_* */
-	RPRVarId	varId;			/* VAR only */
-	int16		loopId;			/* MARK/END: dense id of the nullable END */
-	RPRPikePc	x;				/* VAR: next; SPLIT: first; MARK: next; END:
-								 * loop */
-	RPRPikePc	y;				/* SPLIT: second; END: exit */
-	int16		domClass;		/* VAR: dominance class, -1 = none */
-	int16		domRank;		/* VAR: copy index within domClass */
-} RPRPikeInst;
 
 /*
  * RPRPattern - compiled pattern for NFA execution
@@ -1381,9 +1410,14 @@ typedef struct RPRPattern
 								 * may be merged */
 
 	/* Pike program; numPikeInsts == 0 selects the NFA engine */
-	int32		numPikeInsts;
-	RPRPikeInst *pikeInsts;
-	int32		numPikeVarInsts;	/* capacity of every thread list */
+	int32		numPikeInsts;	/* program length in words */
+	int32		numPikeBlocks;
+	uint32	   *pikeBlocks;		/* [numPikeBlocks * RPR_PIKE_BLOCK] words */
+	int32		numPikeArrays;
+	int32	   *pikeArrays;		/* [numPikeArrays * RPR_PIKE_BLOCK] indexes */
+	int32		pikeLevels;		/* array levels above the blocks */
+	int32		pikeRoot;		/* top array, or the block when no levels */
+	int32		numPikeVarInsts;	/* VAR words, capped at PG_INT32_MAX */
 	int32		numPikeLoops;	/* nullable groups (distinct END elements) */
 	RPRPikePc	pikeStartPc;
 	bool		pikeMergeEnabled;	/* cross-context pc merge allowed */

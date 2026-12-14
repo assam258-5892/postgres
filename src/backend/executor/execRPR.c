@@ -674,6 +674,7 @@ nfa_context_make(WindowAggState *winstate)
 		/* Allocate in partition context for proper lifetime */
 		ctx = MemoryContextAlloc(winstate->partcontext, sizeof(RPRNFAContext));
 		ctx->pikeThreads = NULL;
+		ctx->pikeCapThreads = 0;
 	}
 
 	ctx->next = NULL;
