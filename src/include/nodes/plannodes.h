@@ -1299,12 +1299,15 @@ typedef struct RPRPatternElement
  *	MARK     [code | loopId:28]
  *	END      [code | flags:5 | loopId:3 | x:10 | y:10]
  *	MATCH    [code]
- *	SEGX/SEGY/SEGL [code | seg:28]
  *
- * A field too narrow for its value keeps the low bits, and a SEG word placed
- * before the instruction (SEGX, SEGY, SEGL in that order) supplies the rest:
- * value = (seg << width) + low bits.  Without a SEG word, x and y are sign
- * extended.  A jump target is the first word of an instruction.
+ * x and y are sign extended and taken from the end of the instruction:
+ * target = pc + len + x, len counting the instruction word and the words
+ * after it that belong to it.  The codes SPLIT_X, SPLIT_Y, SPLIT_XY, JMP_X,
+ * END_X, END_Y and END_XY make x, y or both indirect: the field locates an
+ * operand word o = pc + 1 + field, which holds the target pc itself.  A loopId field of 7 means the loop id is
+ * the word at pc + 1.  The compiler puts these words right after the
+ * instruction word, loop id, then x, then y, so len is 1 plus their number.
+ * A jump target is an instruction word.
  *
  * The words are stored as blocks of RPR_PIKE_BLOCK words under arrays of
  * RPR_PIKE_BLOCK block or array indexes, pikeLevels deep; equal blocks and
@@ -1317,14 +1320,19 @@ typedef int32 RPRPikePc;		/* word index; -1 = invalid */
 
 /* Word codes */
 #define RPR_PIKE_W_VAR		0
-#define RPR_PIKE_W_SPLIT	1
-#define RPR_PIKE_W_JMP		2
-#define RPR_PIKE_W_MARK		3
-#define RPR_PIKE_W_END		4
-#define RPR_PIKE_W_MATCH	5
-#define RPR_PIKE_W_SEGX		6
-#define RPR_PIKE_W_SEGY		7
-#define RPR_PIKE_W_SEGL		8
+#define RPR_PIKE_W_SPLIT	1		/* + 1 for an x word, + 2 for a y word */
+#define RPR_PIKE_W_SPLIT_X	2
+#define RPR_PIKE_W_SPLIT_Y	3
+#define RPR_PIKE_W_SPLIT_XY	4
+#define RPR_PIKE_W_JMP		5
+#define RPR_PIKE_W_JMP_X	6
+#define RPR_PIKE_W_MARK		7
+#define RPR_PIKE_W_END		8		/* + 1 for an x word, + 2 for a y word */
+#define RPR_PIKE_W_END_X	9
+#define RPR_PIKE_W_END_Y	10
+#define RPR_PIKE_W_END_XY	11
+#define RPR_PIKE_W_MATCH	12
+#define RPR_PIKE_W_LOOP_X	7		/* END loopId field: loop id in a word */
 #define RPR_PIKE_W_NONE		15		/* filler after the last instruction */
 
 #define RPR_PIKE_NOCLASS	0xFFFF

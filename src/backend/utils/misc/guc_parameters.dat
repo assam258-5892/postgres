@@ -796,7 +796,7 @@
   short_desc => 'Merges pike threads against older contexts when parking them.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'debug_rpr_pike_park_merge',
-  boot_val => 'false',
+  boot_val => 'true',
 },
 
 { name => 'debug_write_read_parse_plan_trees', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',

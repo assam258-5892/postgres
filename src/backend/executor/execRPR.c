@@ -2690,7 +2690,8 @@ ExecRPRProcessRow(WindowAggState *winstate, int64 currentPos)
  *
  * Remove contexts that have failed (no active states and no match).
  * These are contexts that failed during normal processing and should be
- * counted as pruned (if length 1) or mismatched (if length > 1).
+ * counted as pruned (if length 1) or mismatched (if length > 1).  Returns
+ * at once unless nfaMaybeDead says one may have died since the last call.
  */
 void
 ExecRPRCleanupDeadContexts(WindowAggState *winstate, RPRNFAContext *excludeCtx)
@@ -2698,15 +2699,28 @@ ExecRPRCleanupDeadContexts(WindowAggState *winstate, RPRNFAContext *excludeCtx)
 	RPRNFAContext *ctx;
 	RPRNFAContext *next;
 
+	/* Pike engine: nothing has died since the last walk */
+	if (winstate->pikeProg != NULL && !winstate->nfaMaybeDead)
+		return;
+	winstate->nfaMaybeDead = false;
+
 	for (ctx = winstate->nfaContext; ctx != NULL; ctx = next)
 	{
 		CHECK_FOR_INTERRUPTS();
 
 		next = ctx->next;
 
-		/* Skip the target context and contexts still processing */
-		if (ctx == excludeCtx || ctx->states != NULL)
+		/* Skip contexts still processing */
+		if (ctx->states != NULL)
 			continue;
+
+		/* Skip the target context, to be looked at again next time */
+		if (ctx == excludeCtx)
+		{
+			if (ctx->matchedState == NULL)
+				winstate->nfaMaybeDead = true;
+			continue;
+		}
 
 		/*
 		 * Skip contexts that recorded a match (handled by SKIP logic).  Test

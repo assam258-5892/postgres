@@ -727,14 +727,6 @@ optimizeSeqPattern(RPRPatternNode *pattern)
 {
 	pattern->children = flattenSeqChildren(pattern->children);
 
-	/* PoC: the pike engine keeps only structural normalization */
-	if (debug_rpr_engine == RPR_ENGINE_PIKE)
-	{
-		if (list_length(pattern->children) == 1)
-			return (RPRPatternNode *) linitial(pattern->children);
-		return pattern;
-	}
-
 	pattern->children = mergeConsecutiveVars(pattern->children);
 	pattern->children = mergeConsecutiveGroups(pattern->children);
 	pattern->children = mergeConsecutiveAlts(pattern->children);
@@ -866,8 +858,7 @@ optimizeAltPattern(RPRPatternNode *pattern)
 	pattern->children = flattenAltChildren(NIL, pattern->children);
 
 	/* Remove duplicate alternatives */
-	if (debug_rpr_engine != RPR_ENGINE_PIKE)
-		pattern->children = removeDuplicateAlternatives(pattern->children);
+	pattern->children = removeDuplicateAlternatives(pattern->children);
 
 	/* Unwrap single-item ALT: ALT[A] -> A */
 	if (list_length(pattern->children) == 1)
@@ -1077,12 +1068,9 @@ optimizeGroupPattern(RPRPatternNode *pattern)
 	}
 
 	/* Try quantifier multiplication */
-	if (debug_rpr_engine != RPR_ENGINE_PIKE)
-	{
-		result = tryMultiplyQuantifiers(pattern);
-		if (result != pattern)
-			return result;
-	}
+	result = tryMultiplyQuantifiers(pattern);
+	if (result != pattern)
+		return result;
 
 	/* Try unwrapping GROUP{1,1} */
 	return tryUnwrapGroup(pattern);

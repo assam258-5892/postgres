@@ -74,6 +74,7 @@ typedef struct RPRPikeCompiler
 
 	/* capture of one copy for a run */
 	bool		capturing;
+	bool		capWide;		/* the capture needed an operand word */
 	uint32	   *capBuf;
 	int64		capN;
 	int64		capCap;
@@ -192,7 +193,7 @@ pike_word(RPRPikeCompiler *c, uint32 w)
 #define PIKE_END_BITS		10
 #define PIKE_LOOP_BITS		3
 
-/* SEG words an operand needs: none when its field holds it */
+/* Operand words an operand needs: none when its field holds it */
 static inline int
 pike_seg(int64 v, int bits)
 {
@@ -214,19 +215,49 @@ pike_jmp_len(int64 x)
 static inline int
 pike_end_len(int16 loop, int64 x, int64 y)
 {
-	return 1 + (loop >= (1 << PIKE_LOOP_BITS) ? 1 : 0) +
+	return 1 + (loop >= RPR_PIKE_W_LOOP_X ? 1 : 0) +
 		pike_seg(x, PIKE_END_BITS) + pike_seg(y, PIKE_END_BITS);
 }
 
-/* Emit the SEG word v needs, if any, and return its low bits */
+/*
+ * Field bits for operand v, taken from the end of the instruction.  One too
+ * wide goes to the operand word ext[*next], which sits that many words after
+ * the word after the instruction word; the field locates it, and the word
+ * holds the target taken from its own place.  The caller fixes the words
+ * after the instruction word first, so (*next) is final for this operand.
+ */
 static uint32
-pike_emit_low(RPRPikeCompiler *c, uint32 code, int64 v, int bits)
+pike_field(RPRPikeCompiler *c, int64 v, int bits, int len, uint32 *ext,
+		   int *next, bool *wide)
 {
-	int64		low = v & (((int64) 1 << bits) - 1);
+	int64		w;
 
-	if (!FITS(v, bits))
-		pike_word(c, code | (((uint32) ((v - low) >> bits) & 0xFFFFFFF) << 4));
-	return (uint32) low;
+	*wide = !FITS(v, bits);
+	if (!*wide)
+		return (uint32) (v & (((int64) 1 << bits) - 1));
+	if (c->capturing)
+	{
+		/* a replayed copy has no fixed place; pike_emit_run gives it up */
+		c->capWide = true;
+		ext[*next] = 0;
+	}
+	else
+	{
+		/* the target itself; c->pc is where the instruction word goes */
+		w = c->pc + len + v;
+		Assert(w >= 0 && w <= PG_INT32_MAX);
+		ext[*next] = (uint32) w;
+	}
+	return (uint32) (*next)++;
+}
+
+/* The instruction word, then its operand words */
+static void
+pike_emit_ext(RPRPikeCompiler *c, uint32 w, const uint32 *ext, int next)
+{
+	pike_word(c, w);
+	for (int i = 0; i < next; i++)
+		pike_word(c, ext[i]);
 }
 
 static void
@@ -245,32 +276,55 @@ pike_emit_split(RPRPikeCompiler *c, bool reluctant, int64 more, int64 less)
 {
 	int64		x = reluctant ? less : more;
 	int64		y = reluctant ? more : less;
-	uint32		lx = pike_emit_low(c, RPR_PIKE_W_SEGX, x, PIKE_SPLIT_BITS);
-	uint32		ly = pike_emit_low(c, RPR_PIKE_W_SEGY, y, PIKE_SPLIT_BITS);
+	uint32		ext[2];
+	int			next = 0;
+	bool		wx,
+				wy;
+	int			len = pike_split_len(x, y);
+	uint32		lx = pike_field(c, x, PIKE_SPLIT_BITS, len, ext, &next, &wx);
+	uint32		ly = pike_field(c, y, PIKE_SPLIT_BITS, len, ext, &next, &wy);
+	uint32		code = RPR_PIKE_W_SPLIT + (wx ? 1 : 0) + (wy ? 2 : 0);
 
-	pike_word(c, RPR_PIKE_W_SPLIT | (lx << 4) | (ly << 18));
+	pike_emit_ext(c, code | (lx << 4) | (ly << 18), ext, next);
 }
 
 static void
 pike_emit_jmp(RPRPikeCompiler *c, int64 x)
 {
-	uint32		lx = pike_emit_low(c, RPR_PIKE_W_SEGX, x, PIKE_JMP_BITS);
+	uint32		ext[1];
+	int			next = 0;
+	bool		wx;
+	uint32		lx = pike_field(c, x, PIKE_JMP_BITS, pike_jmp_len(x), ext,
+								&next, &wx);
 
-	pike_word(c, RPR_PIKE_W_JMP | (lx << 4));
+	pike_emit_ext(c, (wx ? RPR_PIKE_W_JMP_X : RPR_PIKE_W_JMP) | (lx << 4),
+				  ext, next);
 }
 
 static void
 pike_emit_end(RPRPikeCompiler *c, uint8 flags, int16 loop, int64 x, int64 y)
 {
-	uint32		lx = pike_emit_low(c, RPR_PIKE_W_SEGX, x, PIKE_END_BITS);
-	uint32		ly = pike_emit_low(c, RPR_PIKE_W_SEGY, y, PIKE_END_BITS);
-	uint32		ll = (uint32) loop & ((1 << PIKE_LOOP_BITS) - 1);
+	uint32		ext[3];
+	int			next = 0;
+	bool		wx,
+				wy;
+	int			len = pike_end_len(loop, x, y);
+	uint32		ll = (uint32) loop;
+	uint32		lx,
+				ly,
+				code;
 
-	if (loop >= (1 << PIKE_LOOP_BITS))
-		pike_word(c, RPR_PIKE_W_SEGL |
-				  ((uint32) (loop >> PIKE_LOOP_BITS) << 4));
-	pike_word(c, RPR_PIKE_W_END | ((uint32) flags << 4) | (ll << 9) |
-			  (lx << 12) | (ly << 22));
+	/* the loop id word comes first, at the word after the instruction */
+	if (loop >= RPR_PIKE_W_LOOP_X)
+	{
+		ext[next++] = (uint32) loop;
+		ll = RPR_PIKE_W_LOOP_X;
+	}
+	lx = pike_field(c, x, PIKE_END_BITS, len, ext, &next, &wx);
+	ly = pike_field(c, y, PIKE_END_BITS, len, ext, &next, &wy);
+	code = RPR_PIKE_W_END + (wx ? 1 : 0) + (wy ? 2 : 0);
+	pike_emit_ext(c, code | ((uint32) flags << 4) | (ll << 9) |
+				  (lx << 12) | (ly << 22), ext, next);
 }
 
 /***********************************************************************
@@ -294,6 +348,7 @@ pike_emit_run(RPRPikeCompiler *c, PikeCopyFn fn, void *arg, int64 n, int64 len)
 	uint32	   *buf;
 	int32	   *phaseId;
 	uint32		tmp[RPR_PIKE_BLOCK];
+	int32		saveJ;
 
 	if (c->capturing || n < 3 || len == 0 || len > PIKE_RUN_MAX_COPY)
 	{
@@ -305,11 +360,25 @@ pike_emit_run(RPRPikeCompiler *c, PikeCopyFn fn, void *arg, int64 n, int64 len)
 		return;
 	}
 
+	saveJ = c->domJ;
 	c->capturing = true;
+	c->capWide = false;
 	c->capN = 0;
 	fn(c, arg);
 	c->capturing = false;
 	Assert(c->capN == len);
+
+	/* an operand word holds a target pc, so emit each copy in place */
+	if (c->capWide)
+	{
+		c->domJ = saveJ;
+		for (int64 i = 0; i < n; i++)
+		{
+			CHECK_FOR_INTERRUPTS();
+			fn(c, arg);
+		}
+		return;
+	}
 	buf = palloc(sizeof(uint32) * len);
 	memcpy(buf, c->capBuf, sizeof(uint32) * len);
 
