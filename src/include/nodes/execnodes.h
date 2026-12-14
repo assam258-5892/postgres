@@ -2614,6 +2614,48 @@ typedef struct RPRElemNumbering
 } RPRElemNumbering;
 
 /*
+ * RPRElemAct - what the expansion does on one element
+ *
+ * Built once per pattern from the element array: the ops of an EXPAND and a
+ * ROUTE step on it, with the pattern's flags folded in, the few flags an op
+ * still reads (RPR_OP_* and RPR_AF_* in execRPR.c), the successors, the
+ * bounds the count is compared with, and for each move the arithmetic on
+ * the state number worked out in advance (RPRElemEdge, see nfa_state_move()).  loopMax is max, or PG_INT32_MAX when unbounded.
+ */
+typedef struct RPRElemEdge
+{
+	int64		srcBase;		/* source element's first state number */
+	int64		dstBase;		/* target element's first state number */
+	int64		dstRadix;		/* target's radix: multiplier going in or
+								 * across */
+	const RPRDivisor *srcDiv;	/* source's own radix: drops its count */
+	const RPRDivisor *dstDiv;	/* target's own radix: reads an END's count */
+	int32		clamp;			/* END target: its count grows below this */
+	int16		dst;			/* target element */
+	uint8		kind;			/* RPR_EDGE_* in execRPR.c */
+	bool		toEnd;			/* target is an END: count the iteration */
+} RPRElemEdge;
+
+typedef struct RPRElemAct
+{
+	uint8		ops[2];			/* op of an EXPAND and a ROUTE step on it */
+	uint8		flags;			/* RPR_AF_* */
+	uint8		varId;			/* VAR: its variable */
+	int16		next;			/* RPRPatternElement.next */
+	int16		jump;			/* RPRPatternElement.jump */
+	int16		skip;			/* BEGIN: where skipping the group lands */
+	int32		min;			/* the count may exit at or above this */
+	int32		loopMax;		/* the count may loop below this */
+	int32		incClamp;		/* VAR: a match counts while below this */
+	int64		base;			/* first state number of the element */
+	int64		countMask;		/* radix - 1 when a power of two, else -1 */
+	const RPRDivisor *div;		/* radix of its own count */
+	RPRElemEdge eNext;			/* to next; SEP: from its ALT to next */
+	RPRElemEdge eJump;			/* END: back to the body's first element */
+	RPRElemEdge eSkip;			/* BEGIN: past the group */
+} RPRElemAct;
+
+/*
  * RPRStateSet - sets of NFA state numbers sharing one structure
  *
  * Leaves of one cache line each under arrays of up to RPR_SET_FANOUT
@@ -2786,6 +2828,7 @@ typedef struct WindowAggState
 								 * ExecRPRCleanupDeadContexts() */
 	RPRElemNumbering *nfaNumbering; /* each element's place in the state
 									 * numbering */
+	RPRElemAct *nfaActs;		/* each element's expansion action */
 	RPRStateSet nfaSeen;		/* states the advancing context has reached,
 								 * and, when the pattern is mergeable, those
 								 * parked on this row by any context */

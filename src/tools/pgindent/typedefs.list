@@ -2520,6 +2520,8 @@ RPRDepth
 RPRDivisor
 RPRElemFlags
 RPRElemIdx
+RPRElemAct
+RPRElemEdge
 RPRElemNumbering
 RPRNFAContext
 RPRNFAState
