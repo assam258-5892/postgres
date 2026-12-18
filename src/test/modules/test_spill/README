@@ -7,18 +7,21 @@ t/001_semantics.pl을 빼면 너무 느리거나 빌드에 너무 많이 의존�
 실행하지 않으며, PG_TEST_EXTRA가 이들을 지정할 때만 실행한다.
 
 t/001_semantics.pl은 기본으로 실행한다.  파일이 담고 있는 메모리처럼 스트레스
-테스트가 다루지 못하는 BufFile 동작과, temp_file_limit에서 put이 실패한
-뒤에도 tuplestore를 계속 사용할 수 있는지를 검사하고, 하나라도 성립하지
-않으면 실패한다.  세그먼트의 1GB 끝 근처에 쓰는 검사는 파일이 sparse하지 않은
-곳에서 그만큼 디스크를 쓰므로 PG_TEST_EXTRA=spill_stress일 때만 실행한다.
+테스트가 다루지 못하는 BufFile 동작과, 행이 많은 넘친 tuplestore에서의
+seek과, temp_file_limit에서 put이 실패한 뒤에도 tuplestore를 계속 사용할 수
+있는지를 검사하고, 하나라도 성립하지 않으면 실패한다.  행을 쓴 뒤 그 행의
+색인 항목을 쓰기 전에 실패하는 put은 다루지 않는다.  세그먼트의 1GB 끝
+근처에 쓰는 검사는 파일이 sparse하지 않은 곳에서 그만큼 디스크를 쓰므로
+PG_TEST_EXTRA=spill_stress일 때만 실행한다.
 
 t/002_stress.pl은 PG_TEST_EXTRA=spill_stress일 때 실행한다.  임시 BufFile과
 fileset BufFile에 대한 무작위 연산을, 파일 시작 근처와 첫 1GB 세그먼트의 끝
 주변에서 메모리 내 모델과 대조해 검사한다; 후자는 시드마다 약 1GB를 쓴다.
 메모리에 머무는 tuplestore와 넘치는 tuplestore에 대한 무작위 호출을 서로
-대조해 검사한다.  SPILL_STRESS_SEEDS, SPILL_STRESS_BOUNDARY_SEEDS,
-SPILL_STRESS_OPS가 그 규모를 정한다.  각 행의 첫 실패는 그것을 재현하는
-구문과 함께 기록된다.
+대조해 검사하며, 몇 바이트짜리 행으로도 검사하는데, 이 행들은 넘친 저장소에
+행이 많도록 시드의 8분의 1과 8배의 연산을 쓴다.  SPILL_STRESS_SEEDS,
+SPILL_STRESS_BOUNDARY_SEEDS, SPILL_STRESS_OPS가 그 규모를 정한다.  각 행의
+첫 실패는 그것을 재현하는 구문과 함께 기록된다.
 
 t/003_window.pl은 PG_TEST_EXTRA=spill_stress일 때 실행한다.  무작위 윈도우
 쿼리(프레임 모드, 경계, 제외, 파티셔닝, 함수)와 고정된 커서, CTE, 전이

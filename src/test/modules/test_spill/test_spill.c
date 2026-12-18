@@ -7,8 +7,8 @@
  * test_spill_buffile_stress()는 무작위 동작으로 BufFile을 구동하고, 모든
  * 결과를 메모리 내 모델과 대조해 검사한다.
  *
- * test_spill_buffile_semantics()는 고정된 BufFile 케이스를 검사하고, 각각이
- * 성립하는지 보고한다.
+ * test_spill_buffile_semantics()는 고정된 BufFile 케이스와 넘친
+ * tuplestore의 seek을 검사하고, 각각이 성립하는지 보고한다.
  *
  * test_spill_tuplestore_stress()는 같은 무작위 호출을 메모리에 머무는
  * tuplestore와 넘치는 tuplestore에 적용하고, 모든 결과가 일치하는지
@@ -853,6 +853,126 @@ put_check(ReturnSetInfo *rsinfo, const char *name, bool holds)
 }
 
 /*
+ * 많은 행을 담은 넘친 저장소에서의 seek: 세 읽기 포인터가 차례로 멀리
+ * 떨어진 행에 닿고, 포인터 2는 포인터 1 바로 다음에 닿으며, 올바른 키를
+ * 다시 읽어야 한다.
+ */
+static bool
+check_index_seeks(void)
+{
+	int			eflags = EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND;
+	int64		nrows = 300000;
+	int64		prev = 0;
+	TupleDesc	desc;
+	Tuplestorestate *ts;
+	TupleTableSlot *slot;
+	Datum		values[1];
+	bool		nulls[1] = {false};
+	bool		isnull;
+	bool		ok = true;
+
+	desc = CreateTemplateTupleDesc(1);
+	TupleDescInitEntry(desc, 1, "k", INT8OID, -1, 0);
+	TupleDescFinalize(desc);
+	ts = tuplestore_begin_heap(true, false, 64);
+	tuplestore_set_eflags(ts, eflags);
+	for (int p = 1; p < 3; p++)
+		(void) tuplestore_alloc_read_pointer(ts, eflags);
+	slot = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
+	for (int64 i = 0; i < nrows; i++)
+	{
+		values[0] = Int64GetDatum(i);
+		tuplestore_putvalues(ts, desc, values, nulls);
+	}
+
+	for (int64 k = 0; ok && k < 300; k++)
+	{
+		int			p = k % 3;
+		int64		target = p == 2 ? prev + 3 : (k * 7919) % nrows;
+
+		tuplestore_select_read_pointer(ts, p);
+		ok = tuplestore_seek(ts, target) &&
+			tuplestore_gettupleslot(ts, true, false, slot) &&
+			DatumGetInt64(slot_getattr(slot, 1, &isnull)) == target;
+		prev = target;
+	}
+
+	/* 마지막 행 다음, 그리고 뒤로 가면 마지막 행이 나오는 EOF에서 */
+	ok = ok && tuplestore_seek(ts, nrows) &&
+		tuplestore_gettupleslot(ts, false, false, slot) &&
+		DatumGetInt64(slot_getattr(slot, 1, &isnull)) == nrows - 2;
+	ok = ok && tuplestore_seek(ts, nrows + 1) &&
+		tuplestore_gettupleslot(ts, false, false, slot) &&
+		DatumGetInt64(slot_getattr(slot, 1, &isnull)) == nrows - 1;
+	ok = ok && !tuplestore_seek(ts, nrows + 2);
+
+	ExecDropSingleTupleTableSlot(slot);
+	tuplestore_end(ts);
+	return ok;
+}
+
+/*
+ * 역방향 스캔이 없어 색인 파일이 없는 스필한 저장소에서의 seek: 세 읽기
+ * 포인터가 번갈아 행들을 앞으로 건너가며, 목표가 뒤에 있으면 처음부터 다시
+ * 시작한다.
+ */
+static bool
+check_forward_seeks(void)
+{
+	int			eflags = EXEC_FLAG_REWIND;
+	int64		nrows = 300000;
+	int64		at[3] = {0, 0, 0};
+	TupleDesc	desc;
+	Tuplestorestate *ts;
+	TupleTableSlot *slot;
+	Datum		values[1];
+	bool		nulls[1] = {false};
+	bool		isnull;
+	bool		ok = true;
+
+	desc = CreateTemplateTupleDesc(1);
+	TupleDescInitEntry(desc, 1, "k", INT8OID, -1, 0);
+	TupleDescFinalize(desc);
+	ts = tuplestore_begin_heap(false, false, 64);
+	tuplestore_set_eflags(ts, eflags);
+	for (int p = 1; p < 3; p++)
+		(void) tuplestore_alloc_read_pointer(ts, eflags);
+	slot = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
+	for (int64 i = 0; i < nrows; i++)
+	{
+		values[0] = Int64GetDatum(i);
+		tuplestore_putvalues(ts, desc, values, nulls);
+	}
+
+	for (int64 k = 0; ok && k < 60; k++)
+	{
+		int			p = k % 3;
+		int64		target = (k * 7919) % nrows;
+
+		tuplestore_select_read_pointer(ts, p);
+		if (target < at[p])
+			tuplestore_rescan(ts);
+		ok = tuplestore_seek(ts, target) &&
+			tuplestore_gettupleslot(ts, true, false, slot) &&
+			DatumGetInt64(slot_getattr(slot, 1, &isnull)) == target;
+		at[p] = target + 1;
+	}
+
+	/* 마지막 행 뒤에서는 읽히는 것이 없다; 그다음 EOF, 그 너머로는 seek 불가 */
+	ok = ok && tuplestore_seek(ts, nrows) &&
+		!tuplestore_gettupleslot(ts, true, false, slot);
+	tuplestore_rescan(ts);
+	ok = ok && tuplestore_seek(ts, nrows + 1) &&
+		tuplestore_tell(ts) == nrows + 1 &&
+		!tuplestore_gettupleslot(ts, true, false, slot);
+	ok = ok && !tuplestore_seek(ts, nrows + 2);
+
+	ExecDropSingleTupleTableSlot(slot);
+	tuplestore_end(ts);
+	return ok;
+}
+
+/*
  * 1GB 세그먼트의 끝 근처에 쓰는 검사는 파일이 sparse가 아닌 곳에서 그만큼
  * 디스크가 필요하므로 'segments'가 참일 때만 돈다
  */
@@ -886,6 +1006,8 @@ test_spill_buffile_semantics(PG_FUNCTION_ARGS)
 	check_wide_memory(&write_kept, &read_kept);
 	put_check(rsinfo, "wide_sequential_write_keeps_memory", write_kept);
 	put_check(rsinfo, "wide_sequential_read_keeps_memory", read_kept);
+	put_check(rsinfo, "tuplestore_seeks_by_index", check_index_seeks());
+	put_check(rsinfo, "tuplestore_seeks_forward", check_forward_seeks());
 	return (Datum) 0;
 }
 
@@ -913,6 +1035,7 @@ typedef struct TupstoreSpillStress
 	int32	   *width;			/* 키별 페이로드 폭 */
 	int64		widthsize;
 	int			maxwidth;
+	bool		narrow;			/* 몇 바이트짜리 행, 드물게 비워짐 */
 	int64		bytes;
 	char	   *payload;
 	pg_prng_state rng;
@@ -950,7 +1073,9 @@ ts_put(TupstoreSpillStress *t)
 	bool		nulls[2] = {false, false};
 	text	   *p;
 
-	if (c < 60)
+	if (t->narrow)
+		w = ts_rnd(t, 1, 8);
+	else if (c < 60)
 		w = ts_rnd(t, 1, 200);
 	else if (c < 85)
 		w = ts_rnd(t, 200, 2000);
@@ -1091,7 +1216,8 @@ ts_pointer(TupstoreSpillStress *t)
 	}
 	else
 	{
-		if (!t->trimming)
+		/* 좁은 행에서는 초기에만 한다. 아니면 저장소가 결코 넘치지 않는다 */
+		if (!t->trimming || (t->narrow && t->nextkey >= 500))
 			return;
 		snprintf(t->lastop, sizeof(t->lastop), "trim");
 		for (int i = 0; i < 2; i++)
@@ -1115,10 +1241,11 @@ ts_compare_state(TupstoreSpillStress *t)
  * test_spill_tuplestore_stress(seed, nops, maxwidth)
  *
  * 두 저장소 모두에 무작위 호출을 nops번 실행하며, 행은 최대 maxwidth
- * 바이트이다.  일부 시드는 trim하고 역방향으로 이동하지 않는다; 나머지
- * 시드는 읽기 포인터에 무작위 BACKWARD 및 REWIND 플래그를 주고 trim하지
- * 않는데, 한 저장소만 trim하고 다른 저장소는 trim하지 않으면 비교할 수 없기
- * 때문이다.
+ * 바이트이다.  maxwidth가 0이면 행은 1에서 8바이트이고 저장소는 드물게
+ * 비워지므로, 넘친 저장소는 파일 크기에 비해 많은 행을 얻는다.
+ * tuplestore_trim()은 메모리에 있는 저장소에만 작용하므로, trim하는 시드는
+ * 역방향으로 이동하지 않는다.  나머지 시드는 읽기 포인터에 무작위
+ * BACKWARD 및 REWIND 플래그를 주고 trim하지 않는다.
  */
 PG_FUNCTION_INFO_V1(test_spill_tuplestore_stress);
 Datum
@@ -1132,6 +1259,7 @@ test_spill_tuplestore_stress(PG_FUNCTION_ARGS)
 
 	memset(&t, 0, sizeof(t));
 	pg_prng_seed(&t.rng, (uint64) seed);
+	t.narrow = maxwidth == 0;
 	t.maxwidth = Max(maxwidth, 9000);
 	t.payload = palloc(t.maxwidth);
 	t.widthsize = 1024;
@@ -1182,7 +1310,7 @@ test_spill_tuplestore_stress(PG_FUNCTION_ARGS)
 			ts_seek(&t);
 		else if (c < 998)
 			ts_pointer(&t);
-		else
+		else if (!t.narrow || ts_rnd(&t, 0, 399) == 0)
 		{
 			snprintf(t.lastop, sizeof(t.lastop), "clear");
 			for (int i = 0; i < 2; i++)
@@ -1317,8 +1445,9 @@ ts_put_until_failure(Tuplestorestate *ts, TupleDesc desc, Datum *values,
  * temp_file_limit을 넘는 put은 저장소를 이전 그대로 사용 가능하게 남기며,
  * 바로 뒤에 비워질 때도 마찬가지다.  put은 덤프 전에 거부되거나,
  * 'spilled'이면 파일 안으로 도중에 실패한다.  'trimmed'이면 저장소는 뒤로
- * 갈 수 없고, 덤프가 거부될 때 메모리에 trim된 행을 가지고 있다.  검사가
- * 실패하면 오류를 일으키고, 그렇지 않으면 true를 반환한다.
+ * 갈 수 없고, 덤프가 거부될 때 메모리에 trim된 행을 가지고 있다.
+ * 'backward'가 아니면 스필한 저장소에 색인 파일이 없다.  검사가 실패하면
+ * 오류를 일으키고, 그렇지 않으면 true를 반환한다.
  */
 PG_FUNCTION_INFO_V1(test_spill_tuplestore_failed_put);
 Datum
@@ -1326,7 +1455,9 @@ test_spill_tuplestore_failed_put(PG_FUNCTION_ARGS)
 {
 	bool		spilled = PG_GETARG_BOOL(0);
 	bool		trimmed = PG_GETARG_BOOL(1);
-	int			eflags = trimmed ? 0 : EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND;
+	bool		backward = PG_GETARG_BOOL(2) && !trimmed;
+	int			eflags = trimmed ? 0 :
+		(backward ? EXEC_FLAG_BACKWARD : 0) | EXEC_FLAG_REWIND;
 	int64		back;
 	TupleDesc	desc;
 	Tuplestorestate *ts;
@@ -1344,7 +1475,7 @@ test_spill_tuplestore_failed_put(PG_FUNCTION_ARGS)
 	values[1] = PointerGetDatum(cstring_to_text_with_len(payload,
 														 sizeof(payload)));
 
-	ts = tuplestore_begin_heap(!trimmed, false, 64);
+	ts = tuplestore_begin_heap(backward, false, 64);
 	tuplestore_set_eflags(ts, eflags);
 	(void) tuplestore_alloc_read_pointer(ts, eflags);
 	slot = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
@@ -1380,7 +1511,7 @@ test_spill_tuplestore_failed_put(PG_FUNCTION_ARGS)
 							   spilled ? "1024" : "16", &back);
 
 	/* 끝에 있던 포인터는 여전히 같은 행을 뒤에 두고 있다 */
-	if (!trimmed)
+	if (backward)
 	{
 		tuplestore_select_read_pointer(ts, 1);
 		ts_expect_row(ts, slot, false, back);
@@ -1410,8 +1541,11 @@ test_spill_tuplestore_failed_put(PG_FUNCTION_ARGS)
 		(void) tuplestore_skiptuples(ts, 30000, true);
 		ts_expect_row(ts, slot, true, 30000);
 		/* 뒤로 가기는 방금 가져온 행의 앞 행부터 시작한다 */
-		(void) tuplestore_skiptuples(ts, 20000, false);
-		ts_expect_row(ts, slot, false, 9999);
+		if (backward)
+		{
+			(void) tuplestore_skiptuples(ts, 20000, false);
+			ts_expect_row(ts, slot, false, 9999);
+		}
 		tuplestore_select_read_pointer(ts, 1);
 		tuplestore_rescan(ts);
 		(void) tuplestore_skiptuples(ts, 45000, true);
