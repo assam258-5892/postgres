@@ -1608,6 +1608,13 @@ ExecHashJoinSaveTuple(MinimalTuple tuple, uint32 hashvalue,
 		MemoryContext oldctx = MemoryContextSwitchTo(hashtable->spillCxt);
 
 		file = BufFileCreateTemp(false);
+
+		/*
+		 * 배치마다 내부(inner) 파일과 외부(outer) 파일이 있고 메모리 예산은
+		 * 각각에 버퍼 하나씩을 잡으므로, 추가 버퍼는 모두 배치 수의 두 배만큼
+		 * 곱해진다.  파일은 순서대로 쓰인 뒤 읽히므로 하나면 충분하다.
+		 */
+		BufFileLimitBuffers(file, 1);
 		*fileptr = file;
 
 		MemoryContextSwitchTo(oldctx);
