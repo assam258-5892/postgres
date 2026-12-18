@@ -289,13 +289,17 @@ void
 ExecEndCteScan(CteScanState *node)
 {
 	/*
-	 * If I am the leader, free the tuplestore.
+	 * 내가 리더이면 튜플 저장소를 해제한다.  그렇지 않으면, 리더가 먼저 끝나지
+	 * 않은 한 내 읽기 포인터를 돌려준다: LockRows가 매 패스마다 하듯 다시
+	 * 만들어지는 EvalPlanQual 트리는 매번 새 포인터를 받는다.
 	 */
 	if (node->leader == node)
 	{
 		tuplestore_end(node->cte_table);
 		node->cte_table = NULL;
 	}
+	else if (node->leader->cte_table != NULL)
+		tuplestore_free_read_pointer(node->leader->cte_table, node->readptr);
 }
 
 /* ----------------------------------------------------------------
