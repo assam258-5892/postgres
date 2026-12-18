@@ -46,6 +46,7 @@
 #include "postgres.h"
 
 #include "commands/tablespace.h"
+#include "common/int.h"
 #include "executor/instrument.h"
 #include "miscadmin.h"
 #include "pgstat.h"
@@ -850,6 +851,56 @@ BufFileTell(BufFile *file, int *fileno, pgoff_t *offset)
 }
 
 /*
+ * BufFileSeekPos
+ *
+ * BufFileSeek()와 같지만, 위치를 논리 파일 안의 바이트 오프셋 하나로 받는다.
+ *
+ * 결과는 정상이면 0이고, 위치가 음수가 되거나, 오버플로하거나, 파일의
+ * 마지막 세그먼트를 넘어서면 EOF이며, 이때 논리 위치는 움직이지 않는다.
+ */
+int
+BufFileSeekPos(BufFile *file, int64 offset, int whence)
+{
+	int64		newPos;
+
+	switch (whence)
+	{
+		case SEEK_SET:
+			newPos = offset;
+			break;
+		case SEEK_CUR:
+			if (pg_add_s64_overflow(BufFileTellPos(file), offset, &newPos))
+				return EOF;
+			break;
+		case SEEK_END:
+			/* BufFileSize()는 내려쓴 것만 본다 */
+			BufFileFlush(file);
+			if (pg_add_s64_overflow(BufFileSize(file), offset, &newPos))
+				return EOF;
+			break;
+		default:
+			elog(ERROR, "invalid whence: %d", whence);
+			return EOF;
+	}
+	if (newPos < 0 || newPos / MAX_PHYSICAL_FILESIZE > INT_MAX)
+		return EOF;
+	return BufFileSeek(file, (int) (newPos / MAX_PHYSICAL_FILESIZE),
+					   (pgoff_t) (newPos % MAX_PHYSICAL_FILESIZE), SEEK_SET);
+}
+
+/*
+ * BufFileTellPos
+ *
+ * ftell()과 같다: 논리 파일의 시작으로부터의 바이트 단위 위치이다.
+ */
+int64
+BufFileTellPos(BufFile *file)
+{
+	return (int64) file->curFile * MAX_PHYSICAL_FILESIZE +
+		file->curOffset + file->pos;
+}
+
+/*
  * BufFileSeekBlock --- block-oriented seek
  *
  * Performs absolute seek to the start of the n'th BLCKSZ-sized block of
@@ -933,18 +984,19 @@ BufFileAppend(BufFile *target, BufFile *source)
 }
 
 /*
- * BufFileTruncate
+ * BufFileTruncatePos
  *
- * BufFile을 주어진 fileno와 offset으로 자른다.
+ * BufFile을 주어진 크기로 자른다.
  */
 void
-BufFileTruncate(BufFile *file, int fileno, pgoff_t offset)
+BufFileTruncatePos(BufFile *file, int64 size)
 {
-	int64		size = (int64) fileno * MAX_PHYSICAL_FILESIZE + offset;
+	int			fileno;
+	pgoff_t		offset;
 	int64		bufstart;
 
 	Assert(!file->readOnly);
-	Assert(fileno >= 0 && offset >= 0);
+	Assert(size >= 0);
 
 	/*
 	 * 아직 쓰지 않은 데이터를 내려쓰되, 나중에 다른 곳에서 열 수 있는
@@ -954,10 +1006,7 @@ BufFileTruncate(BufFile *file, int fileno, pgoff_t offset)
 	if (file->fileset != NULL)
 		BufFileFlush(file);
 
-	/*
-	 * BufFileSeek()처럼 그 지점을 바로 앞 바이트가 있는 세그먼트로 나타낸다.
-	 * BufFileTell()은 세그먼트를 넘어선 오프셋을 줄 수 있다.
-	 */
+	/* 남는 마지막 구성 파일과 그 파일이 끝나는 곳 */
 	fileno = size > 0 ? (int) ((size - 1) / MAX_PHYSICAL_FILESIZE) : 0;
 	offset = (pgoff_t) (size - (int64) fileno * MAX_PHYSICAL_FILESIZE);
 
@@ -1009,11 +1058,12 @@ BufFileTruncate(BufFile *file, int fileno, pgoff_t offset)
 }
 
 /*
- * BufFileCreateFileSet으로 만든 BufFile을 주어진 fileno와 offset까지 자른다.
+ * BufFileTruncatePos()와 같지만, 크기를 세그먼트 번호와 그 안의 오프셋으로
+ * 받는다.
  */
 void
 BufFileTruncateFileSet(BufFile *file, int fileno, pgoff_t offset)
 {
-	Assert(file->fileset != NULL);
-	BufFileTruncate(file, fileno, offset);
+	Assert(file->fileset != NULL && fileno >= 0);
+	BufFileTruncatePos(file, (int64) fileno * MAX_PHYSICAL_FILESIZE + offset);
 }

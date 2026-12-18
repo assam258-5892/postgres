@@ -349,33 +349,15 @@ op_fileset(BufFileSpillStress *s)
 	}
 }
 
-/* 임시 파일을 세그먼트 번호와 그 안의 오프셋까지 뒤로 잘라낸다 */
-static void
-truncate_temp(BufFile *f, int fileno, pgoff_t offset)
-{
-	BufFileTruncate(f, fileno, offset);
-}
-
-/*
- * 실패한 쓰기를 되돌릴 때처럼 임시 파일을 뒤로 잘라낸다.  세그먼트 끝에서의
- * 자르기는 다음 세그먼트의 시작으로도, 꽉 찬 세그먼트의 오프셋으로도
- * 지정한다.
- */
+/* 실패한 쓰기를 되돌릴 때처럼 임시 파일을 뒤로 잘라낸다 */
 static void
 op_truncate_temp(BufFileSpillStress *s)
 {
 	int64		target = rnd_pos(s);
-	int			fileno = (int) (target / SEGSIZE);
-	pgoff_t		offset = (pgoff_t) (target % SEGSIZE);
 
-	if (offset == 0 && fileno > 0 && rnd(s, 0, 1) == 0)
-	{
-		fileno--;
-		offset = (pgoff_t) SEGSIZE;
-	}
-	snprintf(s->lastop, sizeof(s->lastop), "truncate temporary to (%d, " INT64_FORMAT ")",
-			 fileno, (int64) offset);
-	truncate_temp(s->f, fileno, offset);
+	snprintf(s->lastop, sizeof(s->lastop), "truncate temporary to " INT64_FORMAT,
+			 target);
+	BufFileTruncatePos(s->f, target);
 	memset(s->data + (target - s->base), 0, s->size - target);
 	s->size = target;
 	s->pos = Min(s->pos, target);
@@ -602,7 +584,7 @@ check_truncate_temp_across_segments(void)
 
 	write_out(f, 0, (pgoff_t) (SEGSIZE - 5), "0123456789", 10);
 	BufFileSeek(f, 1, 5, SEEK_SET);
-	truncate_temp(f, 0, (pgoff_t) (SEGSIZE - 2));
+	BufFileTruncatePos(f, SEGSIZE - 2);
 	BufFileTell(f, &fileno, &offset);
 	ok = fileno == 0 && offset == SEGSIZE - 2 && BufFileRead(f, buf, 1) == 0;
 	write_out(f, 0, (pgoff_t) (SEGSIZE - 2), "ab", 2);
@@ -689,13 +671,13 @@ check_truncate_temp_in_hole(void)
 	BufFile    *f = file_with_hole();
 	bool		ok;
 
-	truncate_temp(f, 0, 100);
+	BufFileTruncatePos(f, 100);
 	ok = tell_pos(f) == 100 && reads_as(f, 0, 100, "0123456789", 10, NULL, 0);
 	BufFileWrite(f, "y", 1);
 	ok = ok && reads_as(f, 0, 101, "0123456789", 10, "y", 1);
-	truncate_temp(f, 0, 50);
+	BufFileTruncatePos(f, 50);
 	ok = ok && reads_as(f, 0, 50, "0123456789", 10, NULL, 0);
-	truncate_temp(f, 0, 5);
+	BufFileTruncatePos(f, 5);
 	ok = ok && reads_as(f, 0, 5, "01234", 5, NULL, 0);
 	BufFileClose(f);
 	return ok;
@@ -708,14 +690,14 @@ check_truncate_temp_at_buffer(void)
 	BufFile    *f = file_with_hole();
 	bool		ok;
 
-	truncate_temp(f, 0, 3 * BLCKSZ);
+	BufFileTruncatePos(f, 3 * BLCKSZ);
 	ok = tell_pos(f) == 3 * BLCKSZ &&
 		reads_as(f, 0, 3 * BLCKSZ, "0123456789", 10, NULL, 0);
 	BufFileClose(f);
 
 	f = file_with_hole();
 	BufFileWrite(f, "yz", 2);
-	truncate_temp(f, 0, 3 * BLCKSZ + 1);
+	BufFileTruncatePos(f, 3 * BLCKSZ + 1);
 	ok = ok && tell_pos(f) == 3 * BLCKSZ + 1 &&
 		reads_as(f, 0, 3 * BLCKSZ + 1, "0123456789", 10, "x", 1);
 	BufFileClose(f);
@@ -739,9 +721,9 @@ check_truncate_temp_on_disk(void)
 	write_out(f, 0, 0, data, 100);
 	seek_to(f, 50);
 	BufFileReadExact(f, &c, 1);
-	truncate_temp(f, 0, 70);
+	BufFileTruncatePos(f, 70);
 	ok = reads_as(f, 0, 70, data, 70, NULL, 0);
-	truncate_temp(f, 0, 20);
+	BufFileTruncatePos(f, 20);
 	ok = ok && reads_as(f, 0, 20, data, 20, NULL, 0);
 	BufFileClose(f);
 
@@ -749,42 +731,33 @@ check_truncate_temp_on_disk(void)
 	write_out(f, 0, 0, data, 100);
 	seek_to(f, 100);
 	BufFileWrite(f, data, 50);
-	truncate_temp(f, 0, 80);
+	BufFileTruncatePos(f, 80);
 	ok = ok && reads_as(f, 0, 80, data, 80, NULL, 0);
 	BufFileClose(f);
 	return ok;
 }
 
-/*
- * 꽉 찬 세그먼트의 끝과 그 너머에서의 자르기를 그 세그먼트나 다음
- * 세그먼트의 오프셋으로 지정한 것과, 두 세그먼트에 걸친 버퍼 안으로의 자르기
- */
+/* 꽉 찬 세그먼트의 끝 주변에서의 자르기 */
 static bool
 check_truncate_temp_segment_end(void)
 {
 	BufFile    *f;
 	bool		ok = true;
 
-	/* 끝에서, 첫 세그먼트의 끝으로도 다음 세그먼트로도 준다 */
-	for (int form = 0; form < 2; form++)
-	{
-		f = BufFileCreateTemp(false);
-		write_out(f, 0, (pgoff_t) (SEGSIZE - 5), "0123456789", 10);
-		BufFileSeek(f, 1, 0, SEEK_SET);
-		if (form == 0)
-			truncate_temp(f, 0, (pgoff_t) SEGSIZE);
-		else
-			truncate_temp(f, 1, 0);
-		ok = ok && tell_pos(f) == SEGSIZE;
-		BufFileWrite(f, "ab", 2);
-		ok = ok && reads_as(f, SEGSIZE - 5, 7, "01234ab", 7, NULL, 0);
-		BufFileClose(f);
-	}
-
-	/* 그 너머에서, 첫 세그먼트의 오프셋으로 준다 */
+	/* 끝에서 */
 	f = BufFileCreateTemp(false);
 	write_out(f, 0, (pgoff_t) (SEGSIZE - 5), "0123456789", 10);
-	truncate_temp(f, 0, (pgoff_t) (SEGSIZE + 3));
+	BufFileSeekPos(f, SEGSIZE, SEEK_SET);
+	BufFileTruncatePos(f, SEGSIZE);
+	ok = ok && tell_pos(f) == SEGSIZE;
+	BufFileWrite(f, "ab", 2);
+	ok = ok && reads_as(f, SEGSIZE - 5, 7, "01234ab", 7, NULL, 0);
+	BufFileClose(f);
+
+	/* 그 너머에서 */
+	f = BufFileCreateTemp(false);
+	write_out(f, 0, (pgoff_t) (SEGSIZE - 5), "0123456789", 10);
+	BufFileTruncatePos(f, SEGSIZE + 3);
 	ok = ok && reads_as(f, SEGSIZE - 5, 8, "01234567", 8, NULL, 0);
 	BufFileClose(f);
 
@@ -792,9 +765,9 @@ check_truncate_temp_segment_end(void)
 	f = BufFileCreateTemp(false);
 	seek_to(f, SEGSIZE - 10);
 	BufFileWrite(f, "0123456789abcdefghij", 20);
-	truncate_temp(f, 1, 5);
+	BufFileTruncatePos(f, SEGSIZE + 5);
 	ok = ok && reads_as(f, SEGSIZE - 10, 15, "0123456789abcde", 15, NULL, 0);
-	truncate_temp(f, 0, (pgoff_t) (SEGSIZE - 20));
+	BufFileTruncatePos(f, SEGSIZE - 20);
 	ok = ok && tell_pos(f) == SEGSIZE - 20 &&
 		reads_as(f, SEGSIZE - 25, 5, NULL, 0, NULL, 0);
 	BufFileClose(f);
@@ -821,6 +794,50 @@ check_truncate_fileset_unwritten(void)
 		reads_as(f, SEGSIZE - 10, 15, "0123456789abcde", 15, NULL, 0);
 	BufFileClose(f);
 	FileSetDeleteAll(&fs);
+	return ok;
+}
+
+/*
+ * 위치를 하나의 오프셋으로 받는 함수들.  실패한 seek은 아무것도 옮기지
+ * 않는다.  세그먼트를 넘는 seek은 두 번째 세그먼트가 필요하므로
+ * 'segments'일 때만 돈다.
+ */
+static bool
+check_pos_functions(bool segments)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	char		buf[10];
+	bool		ok;
+
+	BufFileWrite(f, "0123456789", 10);
+	/* SEEK_END는 아직 버퍼에 있는 것을 계산에 넣는다 */
+	ok = BufFileSeekPos(f, -3, SEEK_END) == 0 && BufFileTellPos(f) == 7 &&
+		BufFileSeekPos(f, 0, SEEK_END) == 0 &&
+		BufFileTellPos(f) == 10 &&
+		BufFileSeekPos(f, 2, SEEK_SET) == 0 && BufFileTellPos(f) == 2 &&
+		BufFileSeekPos(f, 3, SEEK_CUR) == 0 &&
+		BufFileRead(f, buf, 10) == 5 && memcmp(buf, "56789", 5) == 0;
+	ok = ok && BufFileSeekPos(f, -11, SEEK_CUR) == EOF &&
+		BufFileSeekPos(f, PG_INT64_MAX, SEEK_CUR) == EOF &&
+		BufFileSeekPos(f, -1, SEEK_SET) == EOF &&
+		BufFileSeekPos(f, SEGSIZE + 1, SEEK_SET) == EOF &&
+		BufFileTellPos(f) == 10;
+
+	/* 위치로 뒤로 잘라낸 임시 파일 */
+	BufFileTruncatePos(f, 4);
+	ok = ok && BufFileTellPos(f) == 4 &&
+		BufFileSeekPos(f, 0, SEEK_SET) == 0 &&
+		BufFileRead(f, buf, 10) == 4 && memcmp(buf, "0123", 4) == 0;
+
+	if (segments)
+	{
+		write_out(f, 0, (pgoff_t) (SEGSIZE - 5), "0123456789", 10);
+		ok = ok && BufFileSeekPos(f, SEGSIZE - 3, SEEK_SET) == 0 &&
+			BufFileSeekPos(f, 5, SEEK_CUR) == 0 &&
+			BufFileTellPos(f) == SEGSIZE + 2 &&
+			BufFileRead(f, buf, 10) == 3 && memcmp(buf, "789", 3) == 0;
+	}
+	BufFileClose(f);
 	return ok;
 }
 
@@ -865,6 +882,7 @@ test_spill_buffile_semantics(PG_FUNCTION_ARGS)
 		put_check(rsinfo, "truncate_fileset_unwritten_across_segments",
 				  check_truncate_fileset_unwritten());
 	}
+	put_check(rsinfo, "position_functions", check_pos_functions(segments));
 	check_wide_memory(&write_kept, &read_kept);
 	put_check(rsinfo, "wide_sequential_write_keeps_memory", write_kept);
 	put_check(rsinfo, "wide_sequential_read_keeps_memory", read_kept);
