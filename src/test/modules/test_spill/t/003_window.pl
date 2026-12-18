@@ -333,6 +333,56 @@ END $$;
 CREATE TRIGGER e1t AFTER UPDATE ON e1 REFERENCING NEW TABLE AS newt
   FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.e1_trig();
 UPDATE e1 SET i = i + 1;
+},
+	# 결과만 비교한다; 스캔들이 자기 읽기 포인터를 따로 잡지 않는지는 여기서
+	# 검사하지 않는다
+	'transition table queries that stop or fail part way' => q{
+CREATE TEMP TABLE e2 (i int, p text);
+INSERT INTO e2 SELECT i, repeat('x', 100) FROM generate_series(1, 20000) i;
+CREATE FUNCTION pg_temp.e2_trig() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE s bigint := 0; v int; n int := 0;
+BEGIN
+  -- 각 쿼리는 넘친 테이블의 서로 다른 블록에서 멈춘다
+  FOR k IN 0..19999 BY 97 LOOP
+    SELECT i INTO v FROM newt OFFSET k LIMIT 1;
+    s := s + v;
+  END LOOP;
+  IF s <> (SELECT sum(k + 2) FROM generate_series(0, 19999, 97) k) THEN
+    RAISE EXCEPTION 'offset sum %', s;
+  END IF;
+  RAISE NOTICE 'sum %', s;
+  -- 각 쿼리는 도중에 실패하고, 그 오류를 잡는다
+  FOR k IN 1..20000 BY 97 LOOP
+    BEGIN
+      PERFORM 1 FROM newt WHERE 1 / (i - 1 - k) IS NULL;
+    EXCEPTION WHEN division_by_zero THEN
+      n := n + 1;
+    END;
+  END LOOP;
+  RAISE NOTICE 'caught %', n;
+  -- 바깥 스캔과, 그 각 행마다 다시 스캔하는 서브플랜이 교차해 진행된다;
+  -- 서브플랜은 바깥 행을 지나서, 그 앞에서, 또는 끝에서 멈춘다
+  SELECT sum((SELECT b.i FROM newt b WHERE b.i > a.i LIMIT 1)) INTO s
+    FROM newt a WHERE a.i % 1000 = 0;
+  IF s <> (SELECT sum(a + 1) FROM generate_series(1000, 20000, 1000) a) THEN
+    RAISE EXCEPTION 'next %', s;
+  END IF;
+  SELECT sum((SELECT b.i FROM newt b WHERE b.i > a.i - 500 LIMIT 1)) INTO s
+    FROM newt a WHERE a.i % 1000 = 0;
+  IF s <> (SELECT sum(a - 499) FROM generate_series(1000, 20000, 1000) a) THEN
+    RAISE EXCEPTION 'behind %', s;
+  END IF;
+  SELECT sum((SELECT count(*) FROM newt b WHERE b.i > a.i)) INTO s
+    FROM newt a WHERE a.i % 1000 = 0;
+  IF s <> (SELECT sum(20001 - a) FROM generate_series(1000, 20000, 1000) a) THEN
+    RAISE EXCEPTION 'rest %', s;
+  END IF;
+  RAISE NOTICE 'interleaved ok';
+  RETURN NULL;
+END $$;
+CREATE TRIGGER e2t AFTER UPDATE ON e2 REFERENCING NEW TABLE AS newt
+  FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.e2_trig();
+UPDATE e2 SET i = i + 1;
 },);
 
 foreach my $name (sort keys %scenarios)

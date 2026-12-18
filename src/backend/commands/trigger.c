@@ -5103,14 +5103,18 @@ MakeTransitionCaptureState(TriggerDesc *trigdesc, Oid relid, CmdType cmdType)
 	saveResourceOwner = CurrentResourceOwner;
 	CurrentResourceOwner = CurTransactionResourceOwner;
 
+	/*
+	 * 임의 접근(random access)이면 스필한 테이블에 색인 파일이 생기므로,
+	 * 읽기 포인터 0을 함께 쓰는 스캔들이 자기 행으로 한 번에 돌아간다.
+	 */
 	if (need_old_upd && upd_table->old_tuplestore == NULL)
-		upd_table->old_tuplestore = tuplestore_begin_heap(false, false, work_mem);
+		upd_table->old_tuplestore = tuplestore_begin_heap(true, false, work_mem);
 	if (need_new_upd && upd_table->new_tuplestore == NULL)
-		upd_table->new_tuplestore = tuplestore_begin_heap(false, false, work_mem);
+		upd_table->new_tuplestore = tuplestore_begin_heap(true, false, work_mem);
 	if (need_old_del && del_table->old_tuplestore == NULL)
-		del_table->old_tuplestore = tuplestore_begin_heap(false, false, work_mem);
+		del_table->old_tuplestore = tuplestore_begin_heap(true, false, work_mem);
 	if (need_new_ins && ins_table->new_tuplestore == NULL)
-		ins_table->new_tuplestore = tuplestore_begin_heap(false, false, work_mem);
+		ins_table->new_tuplestore = tuplestore_begin_heap(true, false, work_mem);
 
 	CurrentResourceOwner = saveResourceOwner;
 	MemoryContextSwitchTo(oldcxt);

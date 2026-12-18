@@ -3320,6 +3320,11 @@ _SPI_find_ENR_by_name(const char *name)
  * connection; if SPI_register_relation() is called, all portals created on
  * this SPI connection must be closed.  Remaining portals (e.g. returned using
  * a refcursor) will be closed at SPI_finish time.
+ *
+ * ENR의 스캔들은 읽기 포인터 0을 통해 그 튜플 저장소를 읽으며, 각자 자기
+ * 행으로 seek하므로 튜플 저장소는 되감기를 허용해야 한다.  임의 접근도
+ * 허용하는 것이 좋다.  그렇지 않으면 스필한 뒤 번갈아 도는 스캔들이 자기
+ * 행으로 돌아가려고 처음부터 행을 건너간다.
  */
 int
 SPI_register_relation(EphemeralNamedRelation enr)

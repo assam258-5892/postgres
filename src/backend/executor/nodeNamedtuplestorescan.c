@@ -31,17 +31,37 @@ static TupleTableSlot *NamedTuplestoreScanNext(NamedTuplestoreScanState *node);
 static TupleTableSlot *
 NamedTuplestoreScanNext(NamedTuplestoreScanState *node)
 {
+	Tuplestorestate *ts = node->relation;
 	TupleTableSlot *slot;
+	int64		cur;
 
 	/* We intentionally do not support backward scan. */
 	Assert(ScanDirectionIsForward(node->ss.ps.state->es_direction));
 
 	/*
+	 * 다른 스캔이 읽기 포인터 0을 옮겼으면 그것을 내 행으로 옮긴다.
+	 * tuplestore_seek()는 역방향 기능(backward capability)이 있을 때만 뒤로
+	 * 이동하므로 뒤로 갈 때는 먼저 되감는다.  스필한 저장소에서 그다음 seek은,
+	 * 전이 테이블처럼 색인 파일이 있으면 그 행으로 바로 가고, 임의 접근 없이
+	 * 등록된 저장소처럼 없으면 행들을 하나씩 건너간다.
+	 */
+	tuplestore_select_read_pointer(ts, 0);
+	cur = tuplestore_tell(ts);
+	if (cur != node->row)
+	{
+		if (node->row < cur)
+			tuplestore_rescan(ts);
+		if (!tuplestore_seek(ts, node->row))
+			elog(ERROR, "could not seek to row " INT64_FORMAT " of named tuplestore",
+				 node->row);
+	}
+
+	/*
 	 * Get the next tuple from tuplestore. Return NULL if no more tuples.
 	 */
 	slot = node->ss.ss_ScanTupleSlot;
-	tuplestore_select_read_pointer(node->relation, node->readptr);
-	(void) tuplestore_gettupleslot(node->relation, true, false, slot);
+	(void) tuplestore_gettupleslot(ts, true, false, slot);
+	node->row = tuplestore_tell(ts);
 	return slot;
 }
 
@@ -110,22 +130,12 @@ ExecInitNamedTuplestoreScan(NamedTuplestoreScan *node, EState *estate, int eflag
 	Assert(enr->reldata);
 	scanstate->relation = (Tuplestorestate *) enr->reldata;
 	scanstate->tupdesc = ENRMetadataGetTupDesc(&(enr->md));
-	scanstate->readptr =
-		tuplestore_alloc_read_pointer(scanstate->relation, EXEC_FLAG_REWIND);
 
 	/*
-	 * The new read pointer copies its position from read pointer 0, which
-	 * could be anywhere, so explicitly rewind it.
+	 * 스캔들은 읽기 포인터 0을 공유하고 각자 자기 행을 유지하므로, 스캔은
+	 * 튜플 저장소에서 돌려줘야 할 것을 아무것도 가져가지 않는다.
 	 */
-	tuplestore_select_read_pointer(scanstate->relation, scanstate->readptr);
-	tuplestore_rescan(scanstate->relation);
-
-	/*
-	 * XXX: Should we add a function to free that read pointer when done?
-	 *
-	 * This was attempted, but it did not improve performance or memory usage
-	 * in any tested cases.
-	 */
+	scanstate->row = 0;
 
 	/*
 	 * Miscellaneous initialization
@@ -164,16 +174,11 @@ ExecInitNamedTuplestoreScan(NamedTuplestoreScan *node, EState *estate, int eflag
 void
 ExecReScanNamedTuplestoreScan(NamedTuplestoreScanState *node)
 {
-	Tuplestorestate *tuplestorestate = node->relation;
-
 	if (node->ss.ps.ps_ResultTupleSlot)
 		ExecClearTuple(node->ss.ps.ps_ResultTupleSlot);
 
 	ExecScanReScan(&node->ss);
 
-	/*
-	 * Rewind my own pointer.
-	 */
-	tuplestore_select_read_pointer(tuplestorestate, node->readptr);
-	tuplestore_rescan(tuplestorestate);
+	/* 다음 읽기는 처음부터 시작한다 */
+	node->row = 0;
 }
