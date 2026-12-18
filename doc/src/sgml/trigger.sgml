@@ -420,6 +420,13 @@
     commands issued within the trigger function.
    </para>
 
+   <para>
+    <xref linkend="guc-work-mem"/>에 들어가지 않는 전이 테이블은 임시 파일 두
+    개에 기록된다.  하나는 행을 담고, 다른 하나는 행의 위치를 담으며 행마다
+    8바이트를 차지한다.  둘 다 <xref linkend="guc-temp-file-limit"/>에
+    포함된다.
+   </para>
+
   </sect1>
 
   <sect1 id="trigger-datachanges">
@@ -804,6 +811,12 @@ typedef struct Trigger
         containing zero or more rows in the format specified by
         <structfield>tg_relation</structfield>, or a <symbol>NULL</symbol> pointer
         if there is no <literal>NEW TABLE</literal> transition relation.
+       </para>
+       <para>
+        전이 릴레이션을 참조하는 쿼리는 읽기 포인터 0을 통해 그 튜플 저장소를
+        읽으므로, <structfield>tg_oldtable</structfield>이나
+        <structfield>tg_newtable</structfield>을 직접 읽기도 하는 코드는 자기
+        읽기 포인터를 따로 할당해야 한다.
        </para>
       </listitem>
      </varlistentry>
