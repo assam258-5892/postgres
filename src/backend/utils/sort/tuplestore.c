@@ -26,7 +26,9 @@
  * 건너간다.
  *
  * Upon creation, a tuplestore supports a single read pointer, numbered 0.
- * Additional read pointers can be created using tuplestore_alloc_read_pointer.
+ * 추가 읽기 포인터는 tuplestore_alloc_read_pointer로 만들 수 있고, 다 쓰면
+ * tuplestore_free_read_pointer로 반납하며, 나중의 할당이 해제된 슬롯을
+ * 재사용한다.  0번 포인터는 해제할 수 없다.
  * Mark/restore behavior is supported by copying read pointers.
  *
  * 역방향 스캔은 호출자가 그 기능을 요청할 때만 허용된다.  기능 요청은
@@ -98,6 +100,10 @@ typedef enum
  * 또는 put이면 방금 쓴 행으로) 곧바로 설정하며, 파일이 남겨진 위치는 결코
  * 믿지 않는다.
  *
+ * unused는 tuplestore_free_read_pointer()가 설정한다.  그러면 그 슬롯은
+ * EOF에 머물고, 블록을 점유하지 않으며, tuplestore_alloc_read_pointer()가
+ * 재사용하기를 기다린다.
+ *
  * row is the absolute row number of the next record to be read by this
  * pointer, counting from 0 as the first record inserted after tuplestore
  * creation or tuplestore_clear().  (Note that tuplestore_trim() does not
@@ -117,6 +123,7 @@ typedef struct
 {
 	int			eflags;			/* capability flags */
 	bool		eof_reached;	/* read has reached EOF */
+	bool		unused;			/* 해제되어 재사용을 기다림 */
 	int64		heldblk;		/* BufFile에서 점유한 파일 블록, 없으면 -1 */
 	int64		idxheldblk;		/* 점유한 색인 파일 블록, 없으면 -1 */
 	/* remaining fields are only valid when !eof_reached */
@@ -216,7 +223,8 @@ struct Tuplestorestate
 	 */
 	TSReadPointer *readptrs;	/* array of read pointers */
 	int			activeptr;		/* index of the active read pointer */
-	int			readptrcount;	/* number of pointers currently valid */
+	int			readptrcount;	/* 사용 중이거나 해제된 슬롯 수 */
+	int			readptrsinuse;	/* 사용 중인 슬롯 수 */
 	int			readptrsize;	/* allocated length of readptrs array */
 
 	/*
@@ -419,11 +427,13 @@ tuplestore_begin_common(int eflags, bool interXact, int maxKBytes)
 
 	state->activeptr = 0;
 	state->readptrcount = 1;
+	state->readptrsinuse = 1;
 	state->readptrsize = 8;		/* arbitrary */
 	state->readptrs = palloc_array(TSReadPointer, state->readptrsize);
 
 	state->readptrs[0].eflags = eflags;
 	state->readptrs[0].eof_reached = false;
+	state->readptrs[0].unused = false;
 	state->readptrs[0].row = 0;
 	state->readptrs[0].current = 0;
 	state->readptrs[0].heldblk = -1;
@@ -534,13 +544,15 @@ tuplestore_use_stepping_stones(Tuplestorestate *state)
  * Returns the pointer's index.
  *
  * The new pointer initially copies the position of read pointer 0.
- * It can have its own eflags, but if any data has been inserted into
- * the tuplestore, these eflags must not represent an increase in
- * requirements.
+ * 새 포인터는 자신만의 eflags를 가질 수 있지만, tuplestore에 데이터가
+ * 하나라도 삽입되었다면 이 eflags가 요구 사항의 증가를 나타내서는 안 된다.
+ * tuplestore_free_read_pointer()가 해제한 슬롯은 재사용된다.
  */
 int
 tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 {
+	int			ptr;
+
 	/* Check for possible increase of requirements */
 	if (state->status != TSS_INMEM || state->tuples != 0)
 	{
@@ -548,8 +560,18 @@ tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 			elog(ERROR, "too late to require new tuplestore eflags");
 	}
 
-	/* Make room for another read pointer if needed */
-	if (state->readptrcount >= state->readptrsize)
+	/* 해제된 슬롯이 있으면 재사용하고, 없으면 자리를 하나 더 만든다 */
+	ptr = state->readptrcount;
+	if (state->readptrsinuse < state->readptrcount)
+	{
+		for (ptr = 1; ptr < state->readptrcount; ptr++)
+		{
+			if (state->readptrs[ptr].unused)
+				break;
+		}
+	}
+	if (ptr == state->readptrcount &&
+		state->readptrcount >= state->readptrsize)
 	{
 		int			newcnt = state->readptrsize * 2;
 
@@ -558,8 +580,9 @@ tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 	}
 
 	/* And set it up */
-	state->readptrs[state->readptrcount] = state->readptrs[0];
-	state->readptrs[state->readptrcount].eflags = eflags;
+	state->readptrs[ptr] = state->readptrs[0];
+	state->readptrs[ptr].eflags = eflags;
+	state->readptrs[ptr].unused = false;
 
 	/*
 	 * In READFILE state the active read pointer's position is the temp file's
@@ -569,22 +592,52 @@ tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 	if (state->status == TSS_READFILE &&
 		state->activeptr == 0 &&
 		!state->readptrs[0].eof_reached)
-		state->readptrs[state->readptrcount].pos =
-			BufFileTellPos(state->myfile);
+		state->readptrs[ptr].pos = BufFileTellPos(state->myfile);
 
 	state->eflags |= eflags;
 
-	state->readptrcount++;
-	state->readptrs[state->readptrcount - 1].heldblk = -1;
-	state->readptrs[state->readptrcount - 1].idxheldblk = -1;
+	if (ptr == state->readptrcount)
+		state->readptrcount++;
+	state->readptrsinuse++;
+	state->readptrs[ptr].heldblk = -1;
+	state->readptrs[ptr].idxheldblk = -1;
 	if (state->status != TSS_INMEM)
-		hold_block(state, state->readptrcount - 1,
+		hold_block(state, ptr,
 				   state->status != TSS_READFILE || state->activeptr != 0 ?
 				   state->readptrs[0].heldblk :
 				   state->readptrs[0].eof_reached ? -1 :
 				   BufFileRestBlock(state->myfile));
 
-	return state->readptrcount - 1;
+	return ptr;
+}
+
+/*
+ * tuplestore_free_read_pointer - 다 쓴 읽기 포인터를 반납한다
+ *
+ * 그 슬롯은 블록을 점유하지 않으며 tuplestore_alloc_read_pointer()가
+ * 재사용하기를 기다린다.  그것이 활성이면 0번 읽기 포인터가 활성이 된다.
+ * 새 포인터가 0번 읽기 포인터를 복사하므로 0번 읽기 포인터는 해제할 수
+ * 없다.  해제된 슬롯은 eflags를 유지하므로 전체 eflags는 그 슬롯이 재사용될
+ * 때까지 바뀌지 않는다.  여기서 플래그를 없애면 그 플래그가 필요한 나중의
+ * 할당이 실패하게 된다.
+ */
+void
+tuplestore_free_read_pointer(Tuplestorestate *state, int ptr)
+{
+	TSReadPointer *readptr = &state->readptrs[ptr];
+
+	Assert(ptr > 0 && ptr < state->readptrcount);
+	Assert(!readptr->unused);
+
+	if (ptr == state->activeptr)
+		tuplestore_select_read_pointer(state, 0);
+
+	hold_block(state, ptr, -1);
+	readptr->eof_reached = true;
+	readptr->unused = true;
+	state->readptrsinuse--;
+
+	check_read_pointer_rows(state);
 }
 
 /*
@@ -669,6 +722,8 @@ tuplestore_clear(Tuplestorestate *state)
 	readptr = state->readptrs;
 	for (i = 0; i < state->readptrcount; readptr++, i++)
 	{
+		if (readptr->unused)
+			continue;
 		readptr->eof_reached = false;
 		readptr->row = 0;
 		readptr->current = 0;
@@ -705,6 +760,8 @@ tuplestore_select_read_pointer(Tuplestorestate *state, int ptr)
 	TSReadPointer *oldptr;
 
 	Assert(ptr >= 0 && ptr < state->readptrcount);
+	if (unlikely(state->readptrs[ptr].unused))
+		elog(ERROR, "cannot use freed tuplestore read pointer %d", ptr);
 
 	check_read_pointer_rows(state);
 
@@ -1057,7 +1114,8 @@ put_inmem(Tuplestorestate *state, void *tuple)
 		readptr = state->readptrs;
 		for (i = 0; i < state->readptrcount; readptr++, i++)
 		{
-			if (readptr->eof_reached && i != state->activeptr)
+			if (readptr->eof_reached && !readptr->unused &&
+				i != state->activeptr)
 			{
 				readptr->eof_reached = false;
 				readptr->row = state->tuples - 1;
@@ -1152,7 +1210,8 @@ put_writefile(Tuplestorestate *state, void *tuple)
 	readptr = state->readptrs;
 	for (i = 0; i < state->readptrcount; readptr++, i++)
 	{
-		if (readptr->eof_reached && i != state->activeptr)
+		if (readptr->eof_reached && !readptr->unused &&
+			i != state->activeptr)
 		{
 			readptr->eof_reached = false;
 			readptr->row = state->tuples;
@@ -1957,6 +2016,9 @@ tuplestore_copy_read_pointer(Tuplestorestate *state,
 
 	Assert(srcptr >= 0 && srcptr < state->readptrcount);
 	Assert(destptr >= 0 && destptr < state->readptrcount);
+	if (unlikely(sptr->unused || dptr->unused))
+		elog(ERROR, "cannot use freed tuplestore read pointer %d",
+			 sptr->unused ? srcptr : destptr);
 
 	/* Assigning to self is a no-op */
 	if (srcptr == destptr)
@@ -2163,13 +2225,23 @@ check_read_pointer_rows(Tuplestorestate *state)
 	/* base is the row number of memtuples[0], if we're in INMEM state */
 	int64		base = state->tuples - state->memtupcount;
 
+	int			inuse = 0;
+
 	if (state->status == TSS_INMEM)
 		Assert(base == state->rowstrimmed - state->memtupdeleted);
 
 	for (int i = 0; i < state->readptrcount; i++)
 	{
+		if (!state->readptrs[i].unused)
+			inuse++;
+	}
+	Assert(inuse == state->readptrsinuse);
+
+	for (int i = 0; i < state->readptrcount; i++)
+	{
 		TSReadPointer *readptr = &state->readptrs[i];
 
+		Assert(readptr->eof_reached || !readptr->unused);
 		if (readptr->eof_reached)
 			continue;			/* row is not valid in eof_reached state */
 		/* row mustn't be before oldest tuple, nor beyond the EOF point */
@@ -2345,6 +2417,8 @@ static void
 hold_block(Tuplestorestate *state, int ptr, int64 blk)
 {
 	int64	   *held = ptr >= 0 ? &state->readptrs[ptr].heldblk : &state->writeblk;
+
+	Assert(ptr < 0 || blk < 0 || !state->readptrs[ptr].unused);
 
 	/* 위치가 있는 행의 색인 블록은 그 데이터 블록과 함께 간다 */
 	if (state->idxfile)

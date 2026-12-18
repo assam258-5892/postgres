@@ -3723,6 +3723,97 @@ check_store_pool_follows_pointers(void)
 }
 
 /*
+ * 자기 포인터를 하나씩 받는 짧은 스캔 쉰 개가 각자 자기만의 블록에서 멈추고
+ * 포인터를 해제한다.  모든 스캔이 슬롯 1을 다시 쓰며, 풀은 스캔들이 멈춘
+ * 블록만큼 커지지 않는다.
+ */
+static bool
+check_freed_pointers_drop_holds(void)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+											  "test_spill free",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
+	TupstoreSpillBuf b;
+	int64		before;
+	bool		ok = true;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 1, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 0, true, 1);
+	before = context_used(cxt);
+
+	/* 100바이트 행, 블록마다 약 70개: 스캔 i는 블록 i에서 멈춘다 */
+	for (int i = 0; i < 50 && ok; i++)
+	{
+		int			ptr = tuplestore_alloc_read_pointer(b.ts, EXEC_FLAG_REWIND);
+
+		ok = ptr == 1;
+		tuplestore_select_read_pointer(b.ts, ptr);
+		tuplestore_rescan(b.ts);
+		for (int64 k = 0; k <= (int64) i * 70 && ok; k++)
+		{
+			bool		isnull;
+
+			ok = tuplestore_gettupleslot(b.ts, true, false, b.slot) &&
+				DatumGetInt64(slot_getattr(b.slot, 1, &isnull)) == k &&
+				!isnull;
+		}
+		tuplestore_free_read_pointer(b.ts, ptr);
+	}
+	/* 역방향 스캔이 없으면 데이터 파일 하나뿐이며, 그 풀은 찰 수 있다 */
+	ok = ok && context_used(cxt) - before < 3 * BLCKSZ;
+	ok = tsb_end(&b) && ok;
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
+	return ok;
+}
+
+/*
+ * 쉬는 동안 해제한 포인터와 활성 상태에서 해제한 포인터는 행이 추가되고,
+ * 저장소가 비워지고 다시 넘쳐도 해제된 채로 남는다; 그 뒤 할당은 해제된
+ * 가장 낮은 슬롯부터 다시 쓰고, 다시 쓰인 포인터는 포인터 0의 복사본으로서
+ * 처음부터 읽는다.  해제된 포인터가 되살아나는 것은 tuplestore.c의
+ * 어서션(assertion)만 잡아낸다.
+ */
+static bool
+check_freed_pointers_stay_freed(void)
+{
+	TupstoreSpillBuf b;
+	bool		ok;
+	bool		isnull;
+	int			p1;
+	int			p2;
+	int			p3;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 3, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 1, true, 2000);
+	(void) tsb_read(&b, 2, true, 1000);
+	tuplestore_free_read_pointer(b.ts, 1);
+	tuplestore_free_read_pointer(b.ts, 2);
+	b.active = 0;
+	tsb_put(&b, 1000);
+	tuplestore_clear(b.ts);
+	b.nextkey = 0;
+	b.pos[0] = 0;
+	b.eof[0] = false;
+	tsb_put(&b, 4000);
+
+	p1 = tuplestore_alloc_read_pointer(b.ts, EXEC_FLAG_REWIND);
+	p2 = tuplestore_alloc_read_pointer(b.ts, EXEC_FLAG_REWIND);
+	p3 = tuplestore_alloc_read_pointer(b.ts, EXEC_FLAG_REWIND);
+	ok = p1 == 1 && p2 == 2 && p3 == 3;
+
+	tuplestore_select_read_pointer(b.ts, p2);
+	for (int64 k = 0; k < 100 && ok; k++)
+		ok = tuplestore_gettupleslot(b.ts, true, false, b.slot) &&
+			DatumGetInt64(slot_getattr(b.slot, 1, &isnull)) == k && !isnull;
+	ok = ok && tsb_read(&b, 0, true, 4000) == 4000;
+	return tsb_end(&b) && ok;
+}
+
+/*
  * 'a'로 된 'nblocks'개 블록과 'tail' 바이트를 더한 파일.  'held'의
  * 블록들은 일부만 읽혀 버퍼가 그것들을 담으며, BufFileHoldBlock()으로
  * 점유된 것은 없다.  'dirtyblk'가 -1이 아니면 그 블록의 오프셋 10에 'c'
@@ -4101,6 +4192,10 @@ test_spill_tuplestore_buffers(PG_FUNCTION_ARGS)
 			  check_store_restore_keeps_blocks());
 	put_check(rsinfo, "store_pool_follows_pointers",
 			  check_store_pool_follows_pointers());
+	put_check(rsinfo, "freed_pointers_drop_holds",
+			  check_freed_pointers_drop_holds());
+	put_check(rsinfo, "freed_pointers_stay_freed",
+			  check_freed_pointers_stay_freed());
 	put_check(rsinfo, "pointer_switch_is_free",
 			  check_pointer_switch_is_free());
 	put_check(rsinfo, "resting_pointer_keeps_neighbor",
