@@ -37,11 +37,11 @@
  *
  * 참고: TSS_WRITEFILE 상태에서 임시 파일의 seek 위치는 현재 쓰기 위치이거나,
  * put이 실패한 튜플 안(putstart_file 참조)이며, tuplestore의 쓰기 위치 변수는
- * 최신으로 유지되지 않는다.  Similarly, in TSS_READFILE state the temp file's
- * seek position is the active read pointer's position, and that read pointer
- * isn't kept up to date.  We update the appropriate variables using
- * BufFileTell() before switching to the other state or activating a different
- * read pointer.
+ * 최신으로 유지되지 않는다.  마찬가지로, TSS_READFILE 상태에서 임시 파일의
+ * seek 위치는 활성 읽기 포인터의 위치이거나, 그 포인터가 실패한 읽기나 seek
+ * 뒤 EOF에 있으면 어디든 될 수 있으며(TSReadPointer 참조), 그 읽기 포인터는
+ * 최신으로 유지되지 않는다.  다른 상태로 전환하거나 다른 읽기 포인터를
+ * 활성화하기 전에 BufFileTell()로 해당 변수들을 갱신한다.
  *
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
@@ -89,8 +89,11 @@ typedef enum
  * eof_reached is set true when the pointer is moved to EOF, as by a forward
  * read that fails to fetch another tuple.  While it is true, the pointer's
  * read position is implicitly equal to the write position, and we do not
- * maintain row/current/file/offset.  This rule saves us from having to
- * update such read pointers each time we write.
+ * maintain row/current/file/offset.
+ * 이 규칙 덕분에 쓸 때마다 그런 읽기 포인터를 갱신하지 않아도 된다.  파일
+ * 상태의 읽기나 seek도 끝날 때까지 이것을 설정해 두므로, 도중에 실패한
+ * 읽기나 seek은 포인터를 EOF에 남긴다.  그 뒤 EOF를 벗어나는 경로는
+ * 무엇이든 먼저 쓰기 위치로 돌아간다.
  *
  * row is the absolute row number of the next record to be read by this
  * pointer, counting from 0 as the first record inserted after tuplestore
@@ -1086,6 +1089,8 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 	TSReadPointer *readptr = &state->readptrs[state->activeptr];
 	unsigned int tuplen;
 	void	   *tup;
+	bool		waseof;
+	int64		newrow;
 
 	Assert(forward || (readptr->eflags & EXEC_FLAG_BACKWARD));
 
@@ -1150,17 +1155,21 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 			*should_free = true;
 			if (forward)
 			{
+				/*
+				 * 튜플을 다 읽을 때까지 EOF에 머물러, 읽기가 도중에 실패해도
+				 * 이후의 읽기가 믿을 위치를 남기지 않게 한다.
+				 */
+				if (readptr->eof_reached)
+					return NULL;
+				readptr->eof_reached = true;
 				if ((tuplen = getlen(state, true)) != 0)
 				{
 					tup = READTUP(state, tuplen);
+					readptr->eof_reached = false;
 					readptr->row++;
 					return tup;
 				}
-				else
-				{
-					readptr->eof_reached = true;
-					return NULL;
-				}
+				return NULL;
 			}
 
 			/*
@@ -1168,10 +1177,21 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 			 *
 			 * if all tuples are fetched already then we return last tuple,
 			 * else tuple before last returned.
+			 * 정방향 읽기처럼, 튜플을 다 읽을 때까지 EOF에 머물며, 포인터가
+			 * EOF에 있었으면 쓰기 위치에서 시작한다.
 			 *
 			 * Back up to fetch previously-returned tuple's ending length
 			 * word. If seek fails, assume we are at start of file.
 			 */
+			waseof = readptr->eof_reached;
+			if (waseof &&
+				BufFileSeek(state->myfile,
+							state->writepos_file, state->writepos_offset,
+							SEEK_SET) != 0)
+				ereport(ERROR,
+						(errcode_for_file_access(),
+						 errmsg("could not seek in tuplestore temporary file")));
+			readptr->eof_reached = true;
 			if (BufFileSeek(state->myfile, 0, -(pgoff_t) sizeof(unsigned int),
 							SEEK_CUR) != 0)
 			{
@@ -1183,11 +1203,10 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 			}
 			tuplen = getlen(state, false);
 
-			if (readptr->eof_reached)
+			if (waseof)
 			{
-				readptr->eof_reached = false;
-				readptr->row = state->tuples;
 				/* We will return the tuple returned before returning NULL */
+				newrow = state->tuples;
 			}
 			else
 			{
@@ -1210,12 +1229,13 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 						ereport(ERROR,
 								(errcode_for_file_access(),
 								 errmsg("could not seek in tuplestore temporary file")));
+					readptr->eof_reached = false;
 					readptr->row = state->rowstrimmed;
 					Assert(state->rowstrimmed == 0);
 					return NULL;
 				}
 				tuplen = getlen(state, false);
-				readptr->row--;
+				newrow = readptr->row - 1;
 			}
 
 			/*
@@ -1230,6 +1250,8 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 						(errcode_for_file_access(),
 						 errmsg("could not seek in tuplestore temporary file")));
 			tup = READTUP(state, tuplen);
+			readptr->eof_reached = false;
+			readptr->row = newrow;
 			return tup;
 
 		default:
@@ -1395,6 +1417,7 @@ tuplestore_seek(Tuplestorestate *state, int64 row)
 {
 	TSReadPointer *readptr = &state->readptrs[state->activeptr];
 	int64		cur;
+	int64		currow;
 
 	check_read_pointer_rows(state);
 
@@ -1431,33 +1454,50 @@ tuplestore_seek(Tuplestorestate *state, int64 row)
 			/* We must seek the file to the correct tuple */
 			if (readptr->eof_reached)
 			{
-				/* Return to the state of being just past the last tuple */
-				readptr->eof_reached = false;
-				readptr->row = state->tuples;
+				/*
+				 * 실패한 읽기나 seek이 파일을 다른 곳에 남겨 두었을 수
+				 * 있으므로, 쓰기 위치에서 마지막 튜플 바로 뒤에 있는 상태로
+				 * 돌아간다.
+				 */
+				if (BufFileSeek(state->myfile,
+								state->writepos_file, state->writepos_offset,
+								SEEK_SET) != 0)
+					ereport(ERROR,
+							(errcode_for_file_access(),
+							 errmsg("could not seek in tuplestore temporary file")));
+				currow = state->tuples;
 			}
+			else
+				currow = readptr->row;
 
-			while (readptr->row < row)
+			/*
+			 * 읽기처럼, 포인터가 도착할 때까지 EOF에 머물러, 단계가 도중에
+			 * 실패해도 이후의 읽기가 믿을 위치를 남기지 않게 한다.
+			 */
+			readptr->eof_reached = true;
+			while (currow < row)
 			{
 				/* This should fail only when we're advancing to "at EOF" */
 				if (!step_record_forward(state))
 				{
-					Assert(readptr->row == state->tuples);
-					readptr->eof_reached = true;
+					Assert(currow == state->tuples);
 					return true;
 				}
-				readptr->row++;
+				currow++;
 				CHECK_FOR_INTERRUPTS();
 			}
-			while (readptr->row > row)
+			while (currow > row)
 			{
 				/* This should not fail given prior test against rowstrimmed */
 				if (!step_record_backward(state))
 					ereport(ERROR,
 							(errcode_for_file_access(),
 							 errmsg("could not seek in tuplestore temporary file")));
-				readptr->row--;
+				currow--;
 				CHECK_FOR_INTERRUPTS();
 			}
+			readptr->eof_reached = false;
+			readptr->row = currow;
 			return true;
 
 		default:
@@ -1661,12 +1701,14 @@ tuplestore_rescan(Tuplestorestate *state)
 			readptr->offset = 0;
 			break;
 		case TSS_READFILE:
-			readptr->eof_reached = false;
-			readptr->row = 0;
+			/* 읽기처럼, seek이 끝날 때까지 EOF에 머문다 */
+			readptr->eof_reached = true;
 			if (BufFileSeek(state->myfile, 0, 0, SEEK_SET) != 0)
 				ereport(ERROR,
 						(errcode_for_file_access(),
 						 errmsg("could not seek in tuplestore temporary file")));
+			readptr->eof_reached = false;
+			readptr->row = 0;
 			break;
 		default:
 			elog(ERROR, "invalid tuplestore state");
@@ -1737,12 +1779,15 @@ tuplestore_copy_read_pointer(Tuplestorestate *state,
 				}
 				else
 				{
+					/* 읽기처럼, seek이 끝날 때까지 EOF에 머문다 */
+					dptr->eof_reached = true;
 					if (BufFileSeek(state->myfile,
 									dptr->file, dptr->offset,
 									SEEK_SET) != 0)
 						ereport(ERROR,
 								(errcode_for_file_access(),
 								 errmsg("could not seek in tuplestore temporary file")));
+					dptr->eof_reached = false;
 				}
 			}
 			else if (srcptr == state->activeptr)
