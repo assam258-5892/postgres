@@ -680,9 +680,9 @@ LogicalTapeCreate(LogicalTapeSet *lts)
 	/*
 	 * The only thing that currently prevents creating new tapes in leader is
 	 * the fact that BufFiles opened using BufFileOpenFileSet() are read-only
-	 * by definition, but that could be changed if it seemed worthwhile.  For
-	 * now, writing to the leader tape will raise a "Bad file descriptor"
-	 * error, so tuplesort must avoid writing to the leader tape altogether.
+	 * by definition, but that could be changed if it seemed worthwhile.
+	 * 지금은 리더 테이프에 쓰면 오류가 발생하므로, tuplesort는 리더 테이프에
+	 * 쓰는 것을 아예 피해야 한다.
 	 */
 	if (lts->fileset && lts->worker == -1)
 		elog(ERROR, "cannot create new tapes in leader process");

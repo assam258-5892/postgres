@@ -6,20 +6,29 @@ tuplestore, 그리고 이들을 사용하는 윈도우 절, 커서와 기타 호
 t/001_semantics.pl을 빼면 너무 느리거나 빌드에 너무 많이 의존해서 기본으로는
 실행하지 않으며, PG_TEST_EXTRA가 이들을 지정할 때만 실행한다.
 
-t/001_semantics.pl은 기본으로 실행한다.  파일이 담고 있는 메모리처럼 스트레스
-테스트가 다루지 못하는 BufFile 동작과, 행이 많은 넘친 tuplestore에서의
-seek과, temp_file_limit에서 put이 실패한 뒤에도 tuplestore를 계속 사용할 수
-있는지를 검사하고, 하나라도 성립하지 않으면 실패한다.  행을 쓴 뒤 그 행의
-색인 항목을 쓰기 전에 실패하는 put은 다루지 않는다.  세그먼트의 1GB 끝
-근처에 쓰는 검사는 파일이 sparse하지 않은 곳에서 그만큼 디스크를 쓰므로
-PG_TEST_EXTRA=spill_stress일 때만 실행한다.
+t/001_semantics.pl은 기본으로 실행한다.  세그먼트에 걸친 구멍, 덧붙이기,
+파일이 담고 있는 메모리처럼 스트레스 테스트가 다루지 못하는 BufFile 동작과,
+행이 많은 넘친 tuplestore에서의 seek과, temp_file_limit에서 put이 실패한
+뒤에도 tuplestore를 계속 사용할 수 있는지를 검사하고, 하나라도 성립하지
+않으면 실패한다.  행을 쓴 뒤 그 행의 색인 항목을 쓰기 전에 실패하는 put은
+다루지 않는다.  세그먼트의 1GB 끝 근처에 쓰는 검사는 파일이 sparse하지 않은
+곳에서 그만큼 디스크를 쓰므로 PG_TEST_EXTRA=spill_stress일 때만 실행한다.
 
 t/002_stress.pl은 PG_TEST_EXTRA=spill_stress일 때 실행한다.  임시 BufFile과
 fileset BufFile에 대한 무작위 연산을, 파일 시작 근처와 첫 1GB 세그먼트의 끝
 주변에서 메모리 내 모델과 대조해 검사한다; 후자는 시드마다 약 1GB를 쓴다.
 메모리에 머무는 tuplestore와 넘치는 tuplestore에 대한 무작위 호출을 서로
 대조해 검사하며, 몇 바이트짜리 행으로도 검사하는데, 이 행들은 넘친 저장소에
-행이 많도록 시드의 8분의 1과 8배의 연산을 쓴다.  SPILL_STRESS_SEEDS,
+행이 많도록 시드의 8분의 1과 8배의 연산을 쓴다.  이 시드들은 여덟 걸러
+여덟이 징검다리(stepping stones)를 쓴다.  파일 시작 근처에서는 BufFile
+연산을 temp_file_extra_buffers를 1, 3, 16으로 설정해 실행하며, 시드는 이들
+사이에 나뉜다; 세그먼트의 끝 주변에서는 시드 넷마다 1과 16을 각각 스톤이
+있을 때와 없을 때 실행하며, tuplestore 시드는 네 번째마다 256을 가진다.  그
+수를 끝까지 유지하는 것은 홀수 BufFile 시드뿐이다: 짝수 시드는
+BufFileLimitBuffers()로 그 수를 무작위로 낮추기도 하며, 낮춘 값은 임시
+파일에서는 끝까지, fileset 파일에서는 다시 열 때까지 간다.  모든 시드는
+블록을 무작위로 점유하고 풀며 걷기를 시작하고, 한 쌍 걸러 한 쌍의 시드는
+BufFileUseSteppingStones() 뒤처럼 스톤 위를 걷는다.  SPILL_STRESS_SEEDS,
 SPILL_STRESS_BOUNDARY_SEEDS, SPILL_STRESS_OPS가 그 규모를 정한다.  각 행의
 첫 실패는 그것을 재현하는 구문과 함께 기록된다.
 
@@ -41,7 +50,7 @@ SPILL_BENCH_RUNS가 케이스당 실행 횟수를 정한다.  케이스 이름�
     F   holdable 커서에 대한 FETCH NEXT(홀수)와 PRIOR(짝수) 루프
     T   큰 튜플(5kB에서 64kB)로 된 CTE
     A   넘치는 해시 집계
-    H   해시 조인
+    H   해시 조인; H3부터 H5까지는 temp_file_extra_buffers를 설정한다
     R   머지 조인의 양쪽이 읽는 CTE, 한쪽이 같은 키 그룹 하나만큼 다른
         쪽보다 앞선다
     M   내부 쪽이 파일로 넘친 같은 키 그룹들을 거슬러 가는 머지 조인
