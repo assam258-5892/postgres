@@ -3834,3 +3834,48 @@ ERROR:  null value in column "parentnotnull" of relation "trignulldiff_child" vi
 DETAIL:  Failing row contains (2, 444, null).
 DROP TABLE IF EXISTS trignulldiff_parent CASCADE;
 DROP FUNCTION IF EXISTS trignulldiff_return_parent();
+-- 서로 엇갈리는 한 전이 테이블(transition table)의 스캔들: 외부 행마다
+-- 재스캔되는 서브플랜이 그 행을 지나서, 그 앞에서, 또는 끝에서 멈춘다
+create table trans_interleave (a int);
+create function trans_interleave_trig() returns trigger language plpgsql as $$
+begin
+  raise notice 'next %, behind %, rest %',
+    (select sum((select b.a from new_table b where b.a > n.a limit 1))
+       from new_table n),
+    (select sum((select b.a from new_table b where b.a > n.a - 3 limit 1))
+       from new_table n),
+    (select sum((select count(*) from new_table b where b.a > n.a))
+       from new_table n);
+  return null;
+end $$;
+create trigger trans_interleave_trig after insert on trans_interleave
+  referencing new table as new_table
+  for each statement execute function trans_interleave_trig();
+insert into trans_interleave select generate_series(1, 10);
+NOTICE:  next 54, behind 38, rest 45
+drop table trans_interleave;
+drop function trans_interleave_trig();
+-- 스필한 테이블에서도 같다: 스캔들이 자기 행으로 한 번에 돌아간다
+create table trans_interleave_spill (a int, p text);
+create function trans_interleave_spill_trig() returns trigger
+language plpgsql as $$
+begin
+  raise notice 'next %, behind %, rest %',
+    (select sum((select b.a from new_table b where b.a > n.a limit 1))
+       from new_table n where n.a % 100 = 0),
+    (select sum((select b.a from new_table b where b.a > n.a - 3 limit 1))
+       from new_table n where n.a % 100 = 0),
+    (select sum((select count(*) from new_table b where b.a > n.a))
+       from new_table n where n.a % 100 = 0);
+  return null;
+end $$;
+create trigger trans_interleave_spill_trig after insert
+  on trans_interleave_spill referencing new table as new_table
+  for each statement execute function trans_interleave_spill_trig();
+set work_mem = '64kB';
+insert into trans_interleave_spill
+  select i, repeat('x', 100) from generate_series(1, 2000) i;
+NOTICE:  next 19019, behind 20960, rest 19000
+reset work_mem;
+drop table trans_interleave_spill;
+drop function trans_interleave_spill_trig();

@@ -805,6 +805,12 @@ typedef struct Trigger
         <structfield>tg_relation</structfield>, or a <symbol>NULL</symbol> pointer
         if there is no <literal>NEW TABLE</literal> transition relation.
        </para>
+       <para>
+        전이 릴레이션을 참조하는 쿼리는 읽기 포인터 0을 통해 그 튜플 저장소를
+        읽으므로, <structfield>tg_oldtable</structfield>이나
+        <structfield>tg_newtable</structfield>을 직접 함께 읽는 코드는 자기
+        읽기 포인터를 따로 할당해야 한다.
+       </para>
       </listitem>
      </varlistentry>
 

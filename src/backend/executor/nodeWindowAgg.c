@@ -1164,6 +1164,13 @@ prepare_tuplestore(WindowAggState *winstate)
 	/* reset default REWIND capability bit for current ptr */
 	tuplestore_set_eflags(winstate->buffer, 0);
 
+	/*
+	 * 윈도우 함수와 프레임은 위치로 행을 가져오므로, 넘친 저장소의 여분
+	 * 버퍼를 포인터가 차례로 읽어 지나가는 블록이 아니라 점프해 가는 블록에
+	 * 남긴다.
+	 */
+	tuplestore_use_stepping_stones(winstate->buffer);
+
 	/* create read pointers for aggregates, if needed */
 	if (winstate->numaggs > 0)
 	{
@@ -1384,17 +1391,6 @@ spool_tuples(WindowAggState *winstate, int64 pos)
 
 		pos = -1;
 	}
-
-	/*
-	 * If the tuplestore has spilled to disk, alternate reading and writing
-	 * becomes quite expensive due to frequent buffer flushes.  It's cheaper
-	 * to force the entire partition to get spooled in one go.
-	 *
-	 * XXX this is a horrid kluge --- it'd be better to fix the performance
-	 * problem inside tuplestore.  FIXME
-	 */
-	else if (!tuplestore_in_memory(winstate->buffer))
-		pos = -1;
 
 	outerPlan = outerPlanState(winstate);
 
