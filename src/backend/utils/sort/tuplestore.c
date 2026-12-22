@@ -1939,6 +1939,8 @@ undo_failed_put(Tuplestorestate *state)
 	}
 	if (state->status == TSS_INMEM)
 	{
+		/* Nothing was dumped, but the index file may have been created */
+		end_idxfile(state);
 		set_access(state);
 		return;
 	}
