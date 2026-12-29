@@ -146,12 +146,29 @@ CREATE FUNCTION functest_E_3(int) RETURNS bool LANGUAGE 'sql'
 
 RESET SESSION AUTHORIZATION;
 
+-- ERROR SAFE | ERROR UNSAFE
+CREATE FUNCTION functest_E_1(int) RETURNS int LANGUAGE sql
+       ERROR maybe AS 'SELECT 1';                 -- error
+CREATE FUNCTION functest_E_2(int) RETURNS int LANGUAGE sql
+       ERROR SAFE ERROR UNSAFE AS 'SELECT 1';     -- error
+-- only C and internal functions can report soft errors
+CREATE FUNCTION functest_E_2(int) RETURNS int LANGUAGE sql
+       ERROR SAFE AS 'SELECT 1';                  -- error
+CREATE FUNCTION functest_E_4(text) RETURNS name LANGUAGE internal
+       STRICT IMMUTABLE ERROR SAFE AS 'text_name';
+SELECT pg_get_functiondef('functest_E_4'::regproc);
+CREATE OR REPLACE FUNCTION functest_E_4(text) RETURNS name LANGUAGE sql
+       AS 'SELECT $1::name';
+SELECT proerrorsafe FROM pg_proc WHERE oid = 'functest_E_4'::regproc;
+ALTER FUNCTION functest_E_4(text) ERROR SAFE;     -- error
+DROP FUNCTION functest_E_4;
+
 --
 -- CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT | STRICT
 --
 CREATE FUNCTION functest_F_1(int) RETURNS bool LANGUAGE 'sql'
        AS 'SELECT $1 > 50';
-CREATE FUNCTION functest_F_2(int) RETURNS bool LANGUAGE 'sql'
+CREATE FUNCTION functest_F_2(int) RETURNS bool LANGUAGE 'sql' ERROR UNSAFE
        CALLED ON NULL INPUT AS 'SELECT $1 = 50';
 CREATE FUNCTION functest_F_3(int) RETURNS bool LANGUAGE 'sql'
        RETURNS NULL ON NULL INPUT AS 'SELECT $1 < 50';

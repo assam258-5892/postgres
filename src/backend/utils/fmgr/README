@@ -355,6 +355,9 @@ fcinfo->context, and does PG_RETURN_SOFT_ERROR() if it gets false.  If a
 conversion function contains an ereport(ERROR) whose cause is not a bug, add a
 comment that says why the error cannot be soft.
 
+A function that keeps these rules should be declared ERROR SAFE, which sets
+pg_proc.proerrorsafe.
+
 Conventions for callers that use the ErrorSaveContext mechanism
 to trap errors are discussed with the declaration of that struct,
 in nodes/miscnodes.h.

@@ -153,7 +153,10 @@ CREATE TYPE <replaceable class="parameter">name</replaceable>
     function must take one argument of the range type being defined, and
     return a value of the same type.  This is used to convert range values
     to a canonical form, when applicable.  See <xref
-    linkend="rangetypes-defining"/> for more information.  Creating a
+    linkend="rangetypes-defining"/> for more information.  As the range
+    type's input function calls it, it should report a range that it cannot
+    represent as a soft error and be declared <literal>ERROR SAFE</literal>;
+    see <xref linkend="sql-createfunction"/>.  Creating a
     <replaceable class="parameter">canonical</replaceable> function
     is a bit tricky, since it must be defined before the range type can be
     declared.  To do this, you must first create a shell type, which is a
@@ -242,6 +245,8 @@ CREATE TYPE <replaceable class="parameter">name</replaceable>
    it raises an error.
    (This case is mainly meant to support domain input functions, which
    might need to reject NULL inputs.)
+   If the input function reports invalid input as soft errors, declare it
+   <literal>ERROR SAFE</literal>; see <xref linkend="sql-createfunction"/>.
    The output function must be
    declared as taking one argument of the new data type.
    The output function must return type <type>cstring</type>.

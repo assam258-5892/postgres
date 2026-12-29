@@ -1789,8 +1789,8 @@ SELECT $1 \parse stmt1
         If <literal>+</literal> is appended to the command name, additional information
         about each function is shown, including volatility,
         parallel safety, owner, security classification, whether it is
-        leakproof, access privileges, language, internal name (for C and
-        internal functions only), and description.
+        leakproof, whether it is error safe, access privileges, language,
+        internal name (for C and internal functions only), and description.
         Source code for a specific function can be seen
         using <literal>\sf</literal>.
         </para>

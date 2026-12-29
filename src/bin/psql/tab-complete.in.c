@@ -1228,8 +1228,8 @@ Keywords_for_list_of_owner_roles, "PUBLIC"
 
 /* ALTER ROUTINE options */
 #define Alter_routine_options \
-Alter_procedure_options, "COST", "IMMUTABLE", "LEAKPROOF", "NOT LEAKPROOF", \
-"PARALLEL", "ROWS", "STABLE", "VOLATILE"
+Alter_procedure_options, "COST", "ERROR", "IMMUTABLE", "LEAKPROOF", \
+"NOT LEAKPROOF", "PARALLEL", "ROWS", "STABLE", "VOLATILE"
 
 /* ALTER FUNCTION options */
 #define Alter_function_options \
@@ -2294,6 +2294,9 @@ match_previous_words(int pattern_id,
 	/* ALTER FUNCTION|ROUTINE <name> (...) PARALLEL */
 	else if (Matches("ALTER", "FUNCTION|ROUTINE", MatchAny, MatchAny, "PARALLEL"))
 		COMPLETE_WITH("RESTRICTED", "SAFE", "UNSAFE");
+	/* ALTER FUNCTION|ROUTINE <name> (...) ERROR */
+	else if (Matches("ALTER", "FUNCTION|ROUTINE", MatchAny, MatchAny, "ERROR"))
+		COMPLETE_WITH("SAFE", "UNSAFE");
 	/* ALTER FUNCTION|PROCEDURE|ROUTINE <name> (...) [EXTERNAL] SECURITY */
 	else if (Matches("ALTER", "FUNCTION|PROCEDURE|ROUTINE", MatchAny, MatchAny, "SECURITY") ||
 			 Matches("ALTER", "FUNCTION|PROCEDURE|ROUTINE", MatchAny, MatchAny, "EXTERNAL", "SECURITY"))

@@ -517,6 +517,29 @@ WHERE c.castmethod = 'b' AND
                     k.castsource = c.casttarget AND
                     k.casttarget = c.castsource);
 
+-- Only C and internal functions can be error safe
+SELECT p.oid, p.proname
+FROM pg_proc p JOIN pg_language l ON p.prolang = l.oid
+WHERE p.proerrorsafe AND l.lanname NOT IN ('c', 'internal');
+
+-- List built-in casts whose function is not error safe
+SELECT c.castsource::regtype, c.casttarget::regtype, p.proname, p.prosrc
+FROM pg_cast c JOIN pg_proc p ON p.oid = c.castfunc
+WHERE c.oid < 16384 AND NOT p.proerrorsafe
+ORDER BY 1, 2;
+
+-- List built-in types whose input function is not error safe.  Apart from
+-- those that read a type name, these types accept no input.
+SELECT t.typname, p.proname
+FROM pg_type t JOIN pg_proc p ON p.oid = t.typinput
+WHERE t.oid < 16384 AND t.typtype <> 'p' AND NOT p.proerrorsafe
+ORDER BY 1;
+
+-- A range type's canonical function is called by its input function, so it
+-- must be error safe as well.
+SELECT r.rngtypid::regtype, p.proname
+FROM pg_range r JOIN pg_proc p ON p.oid = r.rngcanonical
+WHERE NOT p.proerrorsafe;
 
 -- **************** pg_conversion ****************
 

@@ -33,6 +33,7 @@ CREATE [ OR REPLACE ] FUNCTION
     | { CALLED ON NULL INPUT | RETURNS NULL ON NULL INPUT | STRICT }
     | { [ EXTERNAL ] SECURITY INVOKER | [ EXTERNAL ] SECURITY DEFINER }
     | PARALLEL { UNSAFE | RESTRICTED | SAFE }
+    | ERROR { UNSAFE | SAFE }
     | COST <replaceable class="parameter">execution_cost</replaceable>
     | ROWS <replaceable class="parameter">result_rows</replaceable>
     | SUPPORT <replaceable class="parameter">support_function</replaceable>
@@ -462,6 +463,38 @@ CREATE [ OR REPLACE ] FUNCTION
      </para>
     </listitem>
    </varlistentry>
+
+    <varlistentry>
+     <term><literal>ERROR</literal></term>
+
+     <listitem>
+     <para>
+      <literal>ERROR SAFE</literal> declares that the function reports every
+      failure that is caused by its input values as a <quote>soft</quote>
+      error if the caller asks for that, so that the caller can go on without
+      aborting the transaction.  <literal>ERROR UNSAFE</literal>, the default,
+      makes no such promise.
+     </para>
+
+     <para>
+      The declaration matters for functions that convert data types, that is,
+      cast functions, the input functions of data types, and the canonical
+      functions of range types, which are called by the input function.
+      Errors that have another cause than the input value, such as a lack of
+      memory or of privileges, are always thrown.
+     </para>
+
+     <para>
+      To report a soft error, a function must use the
+      <function>errsave()</function> or <function>ereturn()</function> macro,
+      see <filename>src/backend/utils/fmgr/README</filename> in the source
+      tree.  Therefore only functions in language <literal>C</literal> or
+      <literal>internal</literal> can be declared
+      <literal>ERROR SAFE</literal>.  The system does not verify that the
+      function keeps the promise; if it does not, its errors are thrown.
+     </para>
+     </listitem>
+    </varlistentry>
 
     <varlistentry>
      <term><literal>COST</literal> <replaceable class="parameter">execution_cost</replaceable></term>

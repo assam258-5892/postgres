@@ -300,7 +300,10 @@ describeFunctions(const char *functypes, const char *func_pattern,
 	PQExpBufferData buf;
 	PGresult   *res;
 	printQueryOpt myopt = pset.popt;
-	static const bool translate_columns[] = {false, false, false, false, true, true, true, false, true, true, false, false, false, false};
+	static const bool translate_columns[] = {false, false, false, false, true, true, true, false, true, true, true, false, false, false, false};
+
+	/* without the "Error safe?" column */
+	static const bool translate_columns_pre_20[] = {false, false, false, false, true, true, true, false, true, true, false, false, false, false};
 
 	if (strlen(functypes) != strspn(functypes, df_options))
 	{
@@ -411,6 +414,12 @@ describeFunctions(const char *functypes, const char *func_pattern,
 						  gettext_noop("yes"),
 						  gettext_noop("no"),
 						  gettext_noop("Leakproof?"));
+		if (pset.sversion >= 200000)
+			appendPQExpBuffer(&buf,
+							  ",\n CASE WHEN p.proerrorsafe THEN '%s' ELSE '%s' END as \"%s\"",
+							  gettext_noop("yes"),
+							  gettext_noop("no"),
+							  gettext_noop("Error safe?"));
 		appendPQExpBufferStr(&buf, ",\n ");
 		printACLColumn(&buf, "p.proacl");
 		appendPQExpBuffer(&buf,
@@ -599,8 +608,16 @@ describeFunctions(const char *functypes, const char *func_pattern,
 
 	myopt.title = _("List of functions");
 	myopt.translate_header = true;
-	myopt.translate_columns = translate_columns;
-	myopt.n_translate_columns = lengthof(translate_columns);
+	if (pset.sversion >= 200000)
+	{
+		myopt.translate_columns = translate_columns;
+		myopt.n_translate_columns = lengthof(translate_columns);
+	}
+	else
+	{
+		myopt.translate_columns = translate_columns_pre_20;
+		myopt.n_translate_columns = lengthof(translate_columns_pre_20);
+	}
 
 	printQuery(res, &myopt, pset.queryFout, false, pset.logfile);
 

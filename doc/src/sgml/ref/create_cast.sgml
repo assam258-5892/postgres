@@ -275,6 +275,12 @@ SELECT CAST ( 2 AS numeric ) + 4.0;
   </para>
 
   <para>
+   A cast function written in C should report a value that it cannot convert
+   as a soft error, using <function>ereturn()</function>, and be declared
+   <literal>ERROR SAFE</literal>; see <xref linkend="sql-createfunction"/>.
+  </para>
+
+  <para>
    Ordinarily a cast must have different source and target data types.
    However, it is allowed to declare a cast with identical source and
    target types if it has a cast implementation function with more than one
