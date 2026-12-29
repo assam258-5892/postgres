@@ -586,7 +586,6 @@ typedef struct ExprEvalStep
 			bool	   *checknull;
 			/* OID of domain type */
 			Oid			resulttype;
-			ErrorSaveContext *escontext;
 		}			domaincheck;
 
 		/* for EEOP_HASH_SET_INITVAL */

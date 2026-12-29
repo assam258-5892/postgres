@@ -150,14 +150,6 @@ typedef struct ExprState
 
 	Datum	   *innermost_domainval;
 	bool	   *innermost_domainnull;
-
-	/*
-	 * For expression nodes that support soft errors. Should be set to NULL if
-	 * the caller wants errors to be thrown. Callers that do not want errors
-	 * thrown should set it to a valid ErrorSaveContext before calling
-	 * ExecInitExprRec().
-	 */
-	ErrorSaveContext *escontext;
 } ExprState;
 
 
@@ -1136,9 +1128,8 @@ typedef struct JsonExprState
 	FunctionCallInfo input_fcinfo;
 
 	/*
-	 * For error-safe evaluation of coercions.  When the ON ERROR behavior is
-	 * not ERROR, a pointer to this is passed to ExecInitExprRec() when
-	 * initializing the coercion expressions or to ExecInitJsonCoercion().
+	 * For error-safe coercion of the jsonpath result to the RETURNING type,
+	 * when the ON ERROR behavior is not ERROR.
 	 *
 	 * Reset for each evaluation of EEOP_JSONEXPR_PATH.
 	 */

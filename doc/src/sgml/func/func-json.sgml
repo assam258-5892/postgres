@@ -3457,11 +3457,12 @@ ERROR:  jsonpath array subscript is out of bounds
         The <literal>ON EMPTY</literal> clause specifies the behavior if
         evaluating <replaceable>path_expression</replaceable> yields an empty
         set. The <literal>ON ERROR</literal> clause specifies the behavior
-        if an error occurs when evaluating <replaceable>path_expression</replaceable>,
-        when coercing the result value to the <literal>RETURNING</literal> type,
-        or when evaluating the <literal>ON EMPTY</literal> expression if the
-        <replaceable>path_expression</replaceable> evaluation returns an empty
-        set.
+        if an error occurs when evaluating <replaceable>path_expression</replaceable>
+        or when coercing the result value to the <literal>RETURNING</literal> type.
+        An error that occurs when evaluating the expression given in
+        <literal>ON EMPTY</literal> or <literal>ON ERROR</literal>, or when
+        coercing its value to the <literal>RETURNING</literal> type, is thrown
+        like in any other expression.
        </para>
       </listitem>
       <listitem>

@@ -563,18 +563,26 @@ SELECT JSON_EXISTS(jsonb '1', '$' DEFAULT 1 ON ERROR);
 SELECT JSON_VALUE(jsonb '1', '$' EMPTY ON ERROR);
 SELECT JSON_QUERY(jsonb '1', '$' TRUE ON ERROR);
 
--- soft errors raised by the ON ERROR or ON EMPTY DEFAULT expression must always
--- be rethrown
+-- errors raised by the ON ERROR or ON EMPTY DEFAULT expression, or by its
+-- coercion to the RETURNING type, are thrown as they are
 SELECT JSON_VALUE('"a"', '$' RETURNING sqljsonb_int_not_null DEFAULT NULL ON ERROR);
 SELECT JSON_VALUE('"a"', '$' RETURNING int DEFAULT (NULL::sqljsonb_int_not_null + 0) ON ERROR);
 SELECT JSON_QUERY('"a"', '$' RETURNING int DEFAULT (NULL::sqljsonb_int_not_null + 0) ON ERROR);
 SELECT JSON_VALUE('"a"', '$' RETURNING int DEFAULT (('a' || (random() * 0)::int)::int + 0) ON ERROR);
 SELECT JSON_QUERY('"a"', '$' RETURNING int DEFAULT (('a' || (random() * 0)::int)::int + 0) ON ERROR);
--- error. should report that the DEFAULT expression cannot be coerced to the
--- RETURNING type, not a NOT NULL violation
+-- error. should report the input error, not a NOT NULL violation
 SELECT JSON_VALUE(jsonb '{"a": 1}', '$' RETURNING sqljsonb_int_not_null DEFAULT concat('y') ON ERROR);
+-- nothing is evaluated after the cast inside the DEFAULT expression has failed
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING int DEFAULT 1 / coalesce(('a' || (random() * 0)::int)::int, 0) ON EMPTY);
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING int DEFAULT (('a' || (random() * 0)::int)::int + (1 / (random() * 0)::int)) ON EMPTY);
+-- same if the coercion to the RETURNING type is done by json_populate_type()
+SELECT JSON_QUERY(jsonb '{}', '$.a' RETURNING int DEFAULT jsonb_build_array(1) ON EMPTY);
+SELECT JSON_QUERY(jsonb '{}', '$.a' RETURNING json DEFAULT concat('{bad') ON EMPTY);
+-- same if the cast is done by a function, inside an array
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING text DEFAULT concat(NULLIF(ARRAY[(99999999999 + (random() * 0)::int8)::int, 1], ARRAY[1])) ON EMPTY);
 
--- domain constraints must not be checked once a soft error has already occurred
+-- domain constraints are not checked for a jsonpath result that cannot be
+-- coerced to the base type
 CREATE DOMAIN queryfuncs_int AS int CHECK (1 / coalesce(VALUE, 0) = 0);
 SELECT JSON_VALUE(jsonb '"x"', '$' RETURNING int DEFAULT 11 ON ERROR);
 SELECT JSON_QUERY(jsonb '["x"]', '$' RETURNING int[] DEFAULT '{11}' ON ERROR);
@@ -588,6 +596,13 @@ SELECT JSON_QUERY(jsonb '{"a": 1, "b": "B"}', '$' RETURNING compcoalesce);
 SELECT JSON_QUERY(jsonb '{"a": 1, "b": 0}', '$' RETURNING compcoalesce); -- error
 DROP TYPE compcoalesce;
 DROP DOMAIN queryfuncs_int;
+
+-- errors in the CHECK expression are not handled softly, either
+CREATE DOMAIN queryfuncs_check_err AS text CHECK (VALUE::int > 0);
+SELECT JSON_VALUE(jsonb '"x"', '$' RETURNING int DEFAULT length('a'::text::queryfuncs_check_err) ON ERROR);
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING queryfuncs_check_err DEFAULT 'a' ON EMPTY);
+SELECT JSON_VALUE(jsonb '"a"', '$' RETURNING queryfuncs_check_err);
+DROP DOMAIN queryfuncs_check_err;
 
 -- Test implicit coercion to a domain over fixed-length type specified in
 -- RETURNING

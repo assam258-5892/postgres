@@ -4484,7 +4484,7 @@ void
 ExecEvalConstraintNotNull(ExprState *state, ExprEvalStep *op)
 {
 	if (*op->resnull)
-		errsave((Node *) op->d.domaincheck.escontext,
+		ereport(ERROR,
 				(errcode(ERRCODE_NOT_NULL_VIOLATION),
 				 errmsg("domain %s does not allow null values",
 						format_type_be(op->d.domaincheck.resulttype)),
@@ -4499,7 +4499,7 @@ ExecEvalConstraintCheck(ExprState *state, ExprEvalStep *op)
 {
 	if (!*op->d.domaincheck.checknull &&
 		!DatumGetBool(*op->d.domaincheck.checkvalue))
-		errsave((Node *) op->d.domaincheck.escontext,
+		ereport(ERROR,
 				(errcode(ERRCODE_CHECK_VIOLATION),
 				 errmsg("value for domain %s violates check constraint \"%s\"",
 						format_type_be(op->d.domaincheck.resulttype),
@@ -4930,12 +4930,7 @@ ExecEvalJsonExprPath(ExprState *state, ExprEvalStep *op,
 	memset(&jsestate->error, 0, sizeof(NullableDatum));
 	memset(&jsestate->empty, 0, sizeof(NullableDatum));
 
-	/* Also reset ErrorSaveContext contents for the next row. */
-	if (jsestate->escontext.details_wanted)
-	{
-		jsestate->escontext.error_data = NULL;
-		jsestate->escontext.details_wanted = false;
-	}
+	/* Also reset the ErrorSaveContext for the next row. */
 	jsestate->escontext.error_occurred = false;
 
 	/*
@@ -5058,16 +5053,17 @@ ExecEvalJsonExprPath(ExprState *state, ExprEvalStep *op,
 		fcinfo->isnull = false;
 		*op->resvalue = FunctionCallInvoke(fcinfo);
 		if (SOFT_ERROR_OCCURRED(&jsestate->escontext))
+		{
 			error = true;
-	}
 
-	/*
-	 * When setting up the ErrorSaveContext (if needed) for capturing the
-	 * errors that occur when coercing the JsonBehavior expression, set
-	 * details_wanted to be able to show the actual error message as the
-	 * DETAIL of the error message that tells that it is the JsonBehavior
-	 * expression that caused the error; see ExecEvalJsonCoercionFinish().
-	 */
+			/*
+			 * Don't leave the error behind: we might have been called from
+			 * within the input function call of an outer evaluation of this
+			 * same ExprState.
+			 */
+			jsestate->escontext.error_occurred = false;
+		}
+	}
 
 	/* Handle ON EMPTY. */
 	if (empty)
@@ -5079,9 +5075,6 @@ ExecEvalJsonExprPath(ExprState *state, ExprEvalStep *op,
 			if (jsexpr->on_empty->btype != JSON_BEHAVIOR_ERROR)
 			{
 				jsestate->empty.value = BoolGetDatum(true);
-				/* Set up to catch coercion errors of the ON EMPTY value. */
-				jsestate->escontext.error_occurred = false;
-				jsestate->escontext.details_wanted = true;
 				/* Jump to end if the ON EMPTY behavior is to return NULL */
 				return jsestate->jump_empty >= 0 ? jsestate->jump_empty : jsestate->jump_end;
 			}
@@ -5089,9 +5082,6 @@ ExecEvalJsonExprPath(ExprState *state, ExprEvalStep *op,
 		else if (jsexpr->on_error->btype != JSON_BEHAVIOR_ERROR)
 		{
 			jsestate->error.value = BoolGetDatum(true);
-			/* Set up to catch coercion errors of the ON ERROR value. */
-			jsestate->escontext.error_occurred = false;
-			jsestate->escontext.details_wanted = true;
 			Assert(!throw_error);
 			/* Jump to end if the ON ERROR behavior is to return NULL */
 			return jsestate->jump_error >= 0 ? jsestate->jump_error : jsestate->jump_end;
@@ -5118,9 +5108,6 @@ ExecEvalJsonExprPath(ExprState *state, ExprEvalStep *op,
 		*op->resvalue = (Datum) 0;
 		*op->resnull = true;
 		jsestate->error.value = BoolGetDatum(true);
-		/* Set up to catch coercion errors of the ON ERROR value. */
-		jsestate->escontext.error_occurred = false;
-		jsestate->escontext.details_wanted = true;
 		/* Jump to end if the ON ERROR behavior is to return NULL */
 		return jsestate->jump_error >= 0 ? jsestate->jump_error : jsestate->jump_end;
 	}
@@ -5205,28 +5192,15 @@ ExecGetJsonValueItemString(JsonbValue *item, bool *resnull)
  * Coerce a jsonb value produced by ExecEvalJsonExprPath() or an ON ERROR /
  * ON EMPTY behavior expression to the target type.
  *
- * Any soft errors that occur here will be checked by
- * EEOP_JSONEXPR_COERCION_FINISH that will run after this.
+ * With an escontext, which is only given for the jsonpath result, soft errors
+ * that occur here will be checked by the EEOP_JSONEXPR_COERCION_FINISH step
+ * that runs after this.
  */
 void
 ExecEvalJsonCoercion(ExprState *state, ExprEvalStep *op,
 					 ExprContext *econtext)
 {
 	ErrorSaveContext *escontext = op->d.jsonexpr_coercion.escontext;
-
-	/*
-	 * If an error was saved while evaluating the ON ERROR or ON EMPTY DEFAULT
-	 * expression whose result we are to coerce, that result is going to be
-	 * discarded when the following COERCION_FINISH step throws the error.
-	 * Don't coerce it; doing so might throw a hard error or overwrite the
-	 * saved error.
-	 */
-	if (SOFT_ERROR_OCCURRED(escontext))
-	{
-		*op->resnull = true;
-		*op->resvalue = (Datum) 0;
-		return;
-	}
 
 	/*
 	 * Prepare to call json_populate_type() to coerce the boolean result of
@@ -5274,33 +5248,10 @@ ExecEvalJsonCoercion(ExprState *state, ExprEvalStep *op,
 									   (Node *) escontext);
 }
 
-static char *
-GetJsonBehaviorValueString(JsonBehavior *behavior)
-{
-	/*
-	 * The order of array elements must correspond to the order of
-	 * JsonBehaviorType members.
-	 */
-	const char *behavior_names[] =
-	{
-		"NULL",
-		"ERROR",
-		"EMPTY",
-		"TRUE",
-		"FALSE",
-		"UNKNOWN",
-		"EMPTY ARRAY",
-		"EMPTY OBJECT",
-		"DEFAULT"
-	};
-
-	return pstrdup(behavior_names[behavior->btype]);
-}
-
 /*
- * Checks if an error occurred in ExecEvalJsonCoercion().  If so, this sets
- * JsonExprState.error to trigger the ON ERROR handling steps, unless the
- * error is thrown when coercing a JsonBehavior value.
+ * Checks if a soft error occurred in ExecEvalJsonCoercion() when coercing the
+ * jsonpath result.  If so, this sets JsonExprState.error to trigger the ON
+ * ERROR handling steps.
  */
 void
 ExecEvalJsonCoercionFinish(ExprState *state, ExprEvalStep *op)
@@ -5309,40 +5260,11 @@ ExecEvalJsonCoercionFinish(ExprState *state, ExprEvalStep *op)
 
 	if (SOFT_ERROR_OCCURRED(&jsestate->escontext))
 	{
-		/*
-		 * jsestate->error or jsestate->empty being set means that the error
-		 * occurred when coercing the JsonBehavior value.  Throw the error in
-		 * that case with the actual coercion error message shown in the
-		 * DETAIL part.
-		 */
-		if (DatumGetBool(jsestate->error.value))
-			ereport(ERROR,
-					(errcode(ERRCODE_DATATYPE_MISMATCH),
-			/*- translator: first %s is a SQL/JSON clause (e.g. ON ERROR) */
-					 errmsg("could not coerce %s expression (%s) to the RETURNING type",
-							"ON ERROR",
-							GetJsonBehaviorValueString(jsestate->jsexpr->on_error)),
-					 errdetail("%s", jsestate->escontext.error_data->message)));
-		else if (DatumGetBool(jsestate->empty.value))
-			ereport(ERROR,
-					(errcode(ERRCODE_DATATYPE_MISMATCH),
-			/*- translator: first %s is a SQL/JSON clause (e.g. ON ERROR) */
-					 errmsg("could not coerce %s expression (%s) to the RETURNING type",
-							"ON EMPTY",
-							GetJsonBehaviorValueString(jsestate->jsexpr->on_empty)),
-					 errdetail("%s", jsestate->escontext.error_data->message)));
-
 		*op->resvalue = (Datum) 0;
 		*op->resnull = true;
 
 		jsestate->error.value = BoolGetDatum(true);
-
-		/*
-		 * Reset for next use such as for catching errors when coercing a
-		 * JsonBehavior expression.
-		 */
 		jsestate->escontext.error_occurred = false;
-		jsestate->escontext.details_wanted = true;
 	}
 }
 

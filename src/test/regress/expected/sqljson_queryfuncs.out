@@ -313,8 +313,7 @@ SELECT JSON_VALUE(jsonb '"2017-02-20"', '$' RETURNING date) + 9;
 -- Test NULL checks execution in domain types
 CREATE DOMAIN sqljsonb_int_not_null AS int NOT NULL;
 SELECT JSON_VALUE(jsonb 'null', '$' RETURNING sqljsonb_int_not_null);
-ERROR:  could not coerce ON ERROR expression (NULL) to the RETURNING type
-DETAIL:  domain sqljsonb_int_not_null does not allow null values
+ERROR:  domain sqljsonb_int_not_null does not allow null values
 SELECT JSON_VALUE(jsonb 'null', '$' RETURNING sqljsonb_int_not_null ERROR ON ERROR);
 ERROR:  domain sqljsonb_int_not_null does not allow null values
 SELECT JSON_VALUE(jsonb 'null', '$' RETURNING sqljsonb_int_not_null DEFAULT 2 ON EMPTY ERROR ON ERROR);
@@ -987,11 +986,9 @@ SELECT JSON_QUERY(jsonb '[1,2]', '$[*]' RETURNING jsonb EMPTY OBJECT ON ERROR);
 (1 row)
 
 SELECT JSON_QUERY(jsonb '[3,4]', '$[*]' RETURNING bigint[] EMPTY OBJECT ON ERROR);
-ERROR:  could not coerce ON ERROR expression (EMPTY OBJECT) to the RETURNING type
-DETAIL:  expected JSON array
+ERROR:  expected JSON array
 SELECT JSON_QUERY(jsonb '"[3,4]"', '$[*]' RETURNING bigint[] EMPTY OBJECT ON ERROR);
-ERROR:  could not coerce ON ERROR expression (EMPTY OBJECT) to the RETURNING type
-DETAIL:  expected JSON array
+ERROR:  expected JSON array
 -- Coercion fails with quotes on
 SELECT JSON_QUERY(jsonb '"123.1"', '$' RETURNING int2 error on error);
 ERROR:  invalid input syntax for type smallint: ""123.1""
@@ -1147,8 +1144,7 @@ SELECT JSON_QUERY(jsonb '{"a": 1}', '$.a' RETURNING sqljsonb_int_not_null);
 (1 row)
 
 SELECT JSON_QUERY(jsonb '{"a": 1}', '$.b' RETURNING sqljsonb_int_not_null);
-ERROR:  could not coerce ON EMPTY expression (NULL) to the RETURNING type
-DETAIL:  domain sqljsonb_int_not_null does not allow null values
+ERROR:  domain sqljsonb_int_not_null does not allow null values
 SELECT JSON_QUERY(jsonb '{"a": 1}', '$.b' RETURNING sqljsonb_int_not_null ERROR ON EMPTY ERROR ON ERROR);
 ERROR:  no SQL/JSON item found for specified path
 -- Test timestamptz passing and output
@@ -1402,8 +1398,7 @@ DROP TABLE test_jsonb_mutability;
 DROP FUNCTION ret_setint;
 CREATE DOMAIN queryfuncs_test_domain AS text CHECK (value <> 'foo');
 SELECT JSON_VALUE(jsonb '{"d1": "H"}', '$.a2' RETURNING queryfuncs_test_domain DEFAULT 'foo'::queryfuncs_test_domain ON EMPTY);
-ERROR:  could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type
-DETAIL:  value for domain queryfuncs_test_domain violates check constraint "queryfuncs_test_domain_check"
+ERROR:  value for domain queryfuncs_test_domain violates check constraint "queryfuncs_test_domain_check"
 SELECT JSON_VALUE(jsonb '{"d1": "H"}', '$.a2' RETURNING queryfuncs_test_domain DEFAULT 'foo1'::queryfuncs_test_domain ON EMPTY);
  json_value 
 ------------
@@ -1654,29 +1649,38 @@ ERROR:  invalid ON ERROR behavior
 LINE 1: SELECT JSON_QUERY(jsonb '1', '$' TRUE ON ERROR);
                                          ^
 DETAIL:  Only ERROR, NULL, EMPTY ARRAY, EMPTY OBJECT, or DEFAULT expression is allowed in ON ERROR for JSON_QUERY().
--- soft errors raised by the ON ERROR or ON EMPTY DEFAULT expression must always
--- be rethrown
+-- errors raised by the ON ERROR or ON EMPTY DEFAULT expression, or by its
+-- coercion to the RETURNING type, are thrown as they are
 SELECT JSON_VALUE('"a"', '$' RETURNING sqljsonb_int_not_null DEFAULT NULL ON ERROR);
-ERROR:  could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
-DETAIL:  domain sqljsonb_int_not_null does not allow null values
+ERROR:  domain sqljsonb_int_not_null does not allow null values
 SELECT JSON_VALUE('"a"', '$' RETURNING int DEFAULT (NULL::sqljsonb_int_not_null + 0) ON ERROR);
-ERROR:  could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
-DETAIL:  domain sqljsonb_int_not_null does not allow null values
+ERROR:  domain sqljsonb_int_not_null does not allow null values
 SELECT JSON_QUERY('"a"', '$' RETURNING int DEFAULT (NULL::sqljsonb_int_not_null + 0) ON ERROR);
-ERROR:  could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
-DETAIL:  domain sqljsonb_int_not_null does not allow null values
+ERROR:  domain sqljsonb_int_not_null does not allow null values
 SELECT JSON_VALUE('"a"', '$' RETURNING int DEFAULT (('a' || (random() * 0)::int)::int + 0) ON ERROR);
-ERROR:  could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
-DETAIL:  invalid input syntax for type integer: "a0"
+ERROR:  invalid input syntax for type integer: "a0"
 SELECT JSON_QUERY('"a"', '$' RETURNING int DEFAULT (('a' || (random() * 0)::int)::int + 0) ON ERROR);
-ERROR:  could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
-DETAIL:  invalid input syntax for type integer: "a0"
--- error. should report that the DEFAULT expression cannot be coerced to the
--- RETURNING type, not a NOT NULL violation
+ERROR:  invalid input syntax for type integer: "a0"
+-- error. should report the input error, not a NOT NULL violation
 SELECT JSON_VALUE(jsonb '{"a": 1}', '$' RETURNING sqljsonb_int_not_null DEFAULT concat('y') ON ERROR);
-ERROR:  could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
-DETAIL:  invalid input syntax for type integer: "y"
--- domain constraints must not be checked once a soft error has already occurred
+ERROR:  invalid input syntax for type integer: "y"
+-- nothing is evaluated after the cast inside the DEFAULT expression has failed
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING int DEFAULT 1 / coalesce(('a' || (random() * 0)::int)::int, 0) ON EMPTY);
+ERROR:  invalid input syntax for type integer: "a0"
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING int DEFAULT (('a' || (random() * 0)::int)::int + (1 / (random() * 0)::int)) ON EMPTY);
+ERROR:  invalid input syntax for type integer: "a0"
+-- same if the coercion to the RETURNING type is done by json_populate_type()
+SELECT JSON_QUERY(jsonb '{}', '$.a' RETURNING int DEFAULT jsonb_build_array(1) ON EMPTY);
+ERROR:  invalid input syntax for type integer: "[1]"
+SELECT JSON_QUERY(jsonb '{}', '$.a' RETURNING json DEFAULT concat('{bad') ON EMPTY);
+ERROR:  invalid input syntax for type json
+DETAIL:  Token "bad" is invalid.
+CONTEXT:  JSON data, line 1: {bad
+-- same if the cast is done by a function, inside an array
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING text DEFAULT concat(NULLIF(ARRAY[(99999999999 + (random() * 0)::int8)::int, 1], ARRAY[1])) ON EMPTY);
+ERROR:  integer out of range
+-- domain constraints are not checked for a jsonpath result that cannot be
+-- coerced to the base type
 CREATE DOMAIN queryfuncs_int AS int CHECK (1 / coalesce(VALUE, 0) = 0);
 SELECT JSON_VALUE(jsonb '"x"', '$' RETURNING int DEFAULT 11 ON ERROR);
  json_value 
@@ -1725,6 +1729,15 @@ SELECT JSON_QUERY(jsonb '{"a": 1, "b": 0}', '$' RETURNING compcoalesce); -- erro
 ERROR:  division by zero
 DROP TYPE compcoalesce;
 DROP DOMAIN queryfuncs_int;
+-- errors in the CHECK expression are not handled softly, either
+CREATE DOMAIN queryfuncs_check_err AS text CHECK (VALUE::int > 0);
+SELECT JSON_VALUE(jsonb '"x"', '$' RETURNING int DEFAULT length('a'::text::queryfuncs_check_err) ON ERROR);
+ERROR:  invalid input syntax for type integer: "a"
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING queryfuncs_check_err DEFAULT 'a' ON EMPTY);
+ERROR:  invalid input syntax for type integer: "a"
+SELECT JSON_VALUE(jsonb '"a"', '$' RETURNING queryfuncs_check_err);
+ERROR:  invalid input syntax for type integer: "a"
+DROP DOMAIN queryfuncs_check_err;
 -- Test implicit coercion to a domain over fixed-length type specified in
 -- RETURNING
 CREATE DOMAIN queryfuncs_char2 AS char(2);
@@ -1775,8 +1788,7 @@ SELECT JSON_VALUE(jsonb '1234', '$' RETURNING queryfuncs_d_varbit3  DEFAULT '010
 (1 row)
 
 SELECT JSON_VALUE(jsonb '1234', '$' RETURNING queryfuncs_d_varbit3  DEFAULT '01' ON ERROR);
-ERROR:  could not coerce ON ERROR expression (DEFAULT) to the RETURNING type
-DETAIL:  value for domain queryfuncs_d_varbit3 violates check constraint "queryfuncs_d_varbit3_check"
+ERROR:  value for domain queryfuncs_d_varbit3 violates check constraint "queryfuncs_d_varbit3_check"
 SELECT JSON_VALUE(jsonb '"111"', '$'  RETURNING bit(2) ERROR ON ERROR);
 ERROR:  bit string length 3 does not match type bit(2)
 SELECT JSON_VALUE(jsonb '1234', '$' RETURNING bit(3)  DEFAULT 1 ON ERROR);
