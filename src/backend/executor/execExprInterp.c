@@ -1247,7 +1247,8 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 			/* Leave if the previous step has failed; see ExecPushSoftStep() */
 			if (unlikely(op->d.softerr.escontext->error_occurred))
 			{
-				op->d.softerr.escontext->error_occurred = false;
+				if (!op->d.softerr.keep)
+					op->d.softerr.escontext->error_occurred = false;
 				EEO_JUMP(op->d.softerr.jumpfail);
 			}
 
@@ -3666,13 +3667,15 @@ ExecEvalArrayCoerce(ExprState *state, ExprEvalStep *op, ExprContext *econtext)
 	}
 
 	/*
-	 * Use array_map to apply the sub-expression to each array element.
+	 * Use array_map to apply the sub-expression to each array element.  If
+	 * that reports an error softly, the next step will notice.
 	 */
 	*op->resvalue = array_map(arraydatum,
 							  op->d.arraycoerce.elemexprstate,
 							  econtext,
 							  op->d.arraycoerce.resultelemtype,
-							  op->d.arraycoerce.amstate);
+							  op->d.arraycoerce.amstate,
+							  (Node *) op->d.arraycoerce.escontext);
 }
 
 /*

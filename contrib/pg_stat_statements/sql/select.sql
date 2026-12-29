@@ -268,4 +268,20 @@ SELECT calls, query FROM pg_stat_statements ORDER BY query COLLATE "C";
 DROP SCHEMA pgss_schema_1 CASCADE;
 DROP SCHEMA pgss_schema_2 CASCADE;
 DROP TABLE tab_search_same, tab_search_diff_1, tab_search_diff_2;
+-- CAST ... DEFAULT: the query ID does not depend on whether a literal can be
+-- converted, but on the shape of ARRAY[] and on the collation
+SELECT pg_stat_statements_reset() IS NOT NULL AS t;
+SELECT CAST('1' AS int DEFAULT 0 ON CONVERSION ERROR) AS lit;
+SELECT CAST('x' AS int DEFAULT 0 ON CONVERSION ERROR) AS lit;
+SELECT CAST('1' AS interval year DEFAULT NULL ON CONVERSION ERROR) AS lit;
+SELECT CAST('x' AS interval year DEFAULT NULL ON CONVERSION ERROR) AS lit;
+SELECT CAST(ARRAY['1', '2'] AS int[] DEFAULT NULL ON CONVERSION ERROR) AS arr;
+SELECT CAST(ARRAY['1', 'x'] AS int[] DEFAULT NULL ON CONVERSION ERROR) AS arr;
+SELECT CAST(ARRAY[ARRAY['1', '2']] AS int[] DEFAULT NULL ON CONVERSION ERROR) AS arr;
+SELECT CAST(ARRAY[ARRAY['1'], ARRAY['2']] AS int[] DEFAULT NULL ON CONVERSION ERROR) AS arr;
+SELECT CAST(relname AS varchar DEFAULT NULL ON CONVERSION ERROR) AS coll FROM pg_class LIMIT 0;
+SELECT CAST(relname COLLATE "C" AS varchar DEFAULT NULL ON CONVERSION ERROR) AS coll FROM pg_class LIMIT 0;
+SELECT CAST(relname COLLATE "POSIX" AS varchar DEFAULT NULL ON CONVERSION ERROR) AS coll FROM pg_class LIMIT 0;
+SELECT calls, query FROM pg_stat_statements WHERE query LIKE 'SELECT CAST%' ORDER BY query COLLATE "C";
+
 SELECT pg_stat_statements_reset() IS NOT NULL AS t;

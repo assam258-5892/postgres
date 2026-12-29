@@ -98,6 +98,23 @@ create function int8alias1cmp(int8, int8alias1) returns int
 alter operator family integer_ops using btree add
   function 1 int8alias1cmp (int8, int8alias1);
 
+-- int8alias2 binary-coercible to int8, this should not fail
+select cast('1'::int8 as int8alias2 default null on conversion error);
+select cast('1'::int8alias2 as int8 default null on conversion error);
+-- the input function and a cast function must be declared ERROR SAFE
+select cast('a' as int8alias2 default null on conversion error); -- fail
+alter function int8alias2in(cstring) error safe;
+select cast('a' as int8alias2 default null on conversion error);
+create function int8alias2(numeric) returns int8alias2
+  strict immutable language internal as 'numeric_int8';
+create cast (numeric as int8alias2) with function int8alias2(numeric);
+select cast('NaN'::numeric as int8alias2 default null on conversion error); -- fail
+alter function int8alias2(numeric) error safe;
+select cast('NaN'::numeric as int8alias2 default null on conversion error);
+drop cast (numeric as int8alias2);
+drop function int8alias2(numeric);
+
+
 create table ec0 (ff int8 primary key, f1 int8, f2 int8);
 create table ec1 (ff int8 primary key, f1 int8alias1, f2 int8alias2);
 create table ec2 (xf int8 primary key, x1 int8alias1, x2 int8alias2);

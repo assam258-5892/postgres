@@ -52,6 +52,7 @@ extern Node *applyRelabelType(Node *arg, Oid rtype, int32 rtypmod, Oid rcollid,
 							  CoercionForm rformat, int rlocation,
 							  bool overwrite_ok);
 extern Node *relabel_to_typmod(Node *expr, int32 typmod);
+extern Expr **soft_coercion_input(Expr *node);
 extern Node *strip_implicit_coercions(Node *node);
 extern bool expression_returns_set(Node *clause);
 

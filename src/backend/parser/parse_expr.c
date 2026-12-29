@@ -37,6 +37,7 @@
 #include "utils/date.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/regproc.h"
 #include "utils/timestamp.h"
 #include "utils/typcache.h"
 #include "utils/xml.h"
@@ -62,6 +63,17 @@ static Node *transformCaseExpr(ParseState *pstate, CaseExpr *c);
 static Node *transformSubLink(ParseState *pstate, SubLink *sublink);
 static Node *transformArrayExpr(ParseState *pstate, A_ArrayExpr *a,
 								Oid array_type, Oid element_type, int32 typmod);
+static Node *transformSafeTypeCast(ParseState *pstate, SafeTypeCast *tc);
+static Node *transformSafeCastArray(ParseState *pstate, A_ArrayExpr *a,
+									Oid array_type, Oid element_type, int32 typmod,
+									List **args);
+static Node *transformSafeCastSource(ParseState *pstate, List *args, int argno,
+									 Oid targetType, int32 targetTypmod,
+									 int location);
+static void check_soft_coercion(ParseState *pstate, Node *castexpr,
+								int location);
+static void safe_cast_error(ParseState *pstate, Oid sourceType, Oid targetType,
+							const char *detail, int location);
 static Node *transformRowExpr(ParseState *pstate, RowExpr *r, bool allowDefault);
 static Node *transformCoalesceExpr(ParseState *pstate, CoalesceExpr *c);
 static Node *transformMinMaxExpr(ParseState *pstate, MinMaxExpr *m);
@@ -77,6 +89,8 @@ static Node *transformWholeRowRef(ParseState *pstate,
 								  int sublevels_up, int location);
 static Node *transformIndirection(ParseState *pstate, A_Indirection *ind);
 static Node *transformTypeCast(ParseState *pstate, TypeCast *tc);
+static Node *transformCastToType(ParseState *pstate, Node *arg,
+								 Oid targetType, int32 targetTypmod, int location);
 static Node *transformCollateClause(ParseState *pstate, CollateClause *c);
 static Node *transformJsonObjectConstructor(ParseState *pstate,
 											JsonObjectConstructor *ctor);
@@ -170,6 +184,10 @@ transformExprRecurse(ParseState *pstate, Node *expr)
 
 		case T_TypeCast:
 			result = transformTypeCast(pstate, (TypeCast *) expr);
+			break;
+
+		case T_SafeTypeCast:
+			result = transformSafeTypeCast(pstate, (SafeTypeCast *) expr);
 			break;
 
 		case T_CollateClause:
@@ -2721,16 +2739,36 @@ transformWholeRowRef(ParseState *pstate, ParseNamespaceItem *nsitem,
 static Node *
 transformTypeCast(ParseState *pstate, TypeCast *tc)
 {
-	Node	   *result;
-	Node	   *arg = tc->arg;
-	Node	   *expr;
-	Oid			inputType;
 	Oid			targetType;
 	int32		targetTypmod;
 	int			location;
 
 	/* Look up the type name first */
 	typenameTypeIdAndMod(pstate, tc->typeName, &targetType, &targetTypmod);
+
+	/*
+	 * Location of the coercion is preferentially the location of the :: or
+	 * CAST symbol, but if there is none then use the location of the type
+	 * name (this can happen in TypeName 'string' syntax, for instance).
+	 */
+	location = tc->location;
+	if (location < 0)
+		location = tc->typeName->location;
+
+	return transformCastToType(pstate, tc->arg, targetType, targetTypmod,
+							   location);
+}
+
+/*
+ * Transform raw expression "arg" and cast it explicitly to the given type.
+ */
+static Node *
+transformCastToType(ParseState *pstate, Node *arg,
+					Oid targetType, int32 targetTypmod, int location)
+{
+	Node	   *result;
+	Node	   *expr;
+	Oid			inputType;
 
 	/*
 	 * If the subject of the typecast is an ARRAY[] construct and the target
@@ -2772,15 +2810,6 @@ transformTypeCast(ParseState *pstate, TypeCast *tc)
 	if (inputType == InvalidOid)
 		return expr;			/* do nothing if NULL input */
 
-	/*
-	 * Location of the coercion is preferentially the location of the :: or
-	 * CAST symbol, but if there is none then use the location of the type
-	 * name (this can happen in TypeName 'string' syntax, for instance).
-	 */
-	location = tc->location;
-	if (location < 0)
-		location = tc->typeName->location;
-
 	result = coerce_to_target_type(pstate, expr, inputType,
 								   targetType, targetTypmod,
 								   COERCION_EXPLICIT,
@@ -2795,6 +2824,355 @@ transformTypeCast(ParseState *pstate, TypeCast *tc)
 				 parser_coercion_errposition(pstate, location, expr)));
 
 	return result;
+}
+
+/*
+ * Handle CAST(expr AS type DEFAULT defexpr ON CONVERSION ERROR).
+ *
+ * See SafeTypeCastExpr for the representation.
+ */
+static Node *
+transformSafeTypeCast(ParseState *pstate, SafeTypeCast *tc)
+{
+	SafeTypeCastExpr *stc = makeNode(SafeTypeCastExpr);
+	Oid			targetType;
+	int32		targetTypmod;
+	Oid			baseType;
+	int32		baseTypmod;
+	Oid			elementType;
+	Node	   *castexpr;
+	Node	   *last_srf;
+	int			defloc = exprLocation(tc->defexpr);
+
+	typenameTypeIdAndMod(pstate, tc->typeName, &targetType, &targetTypmod);
+
+	if (tc->typeName->setof)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("cannot cast to a SETOF type using DEFAULT ... ON CONVERSION ERROR"),
+				parser_errposition(pstate, tc->typeName->location));
+	if (get_typtype(targetType) == TYPTYPE_PSEUDO)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("cannot cast to pseudo-type %s using DEFAULT ... ON CONVERSION ERROR",
+					   format_type_be(targetType)),
+				parser_errposition(pstate, tc->typeName->location));
+
+	/*
+	 * As in transformCastToType(), pass the element type down into an ARRAY[]
+	 * construct.  Each element is then a source with its own conversion.
+	 */
+	baseTypmod = targetTypmod;
+	baseType = getBaseTypeAndTypmod(targetType, &baseTypmod);
+	elementType = get_element_type(baseType);
+	if (IsA(tc->arg, A_ArrayExpr) && OidIsValid(elementType))
+	{
+		castexpr = transformSafeCastArray(pstate, (A_ArrayExpr *) tc->arg,
+										  baseType, elementType, baseTypmod,
+										  &stc->args);
+		castexpr = coerce_to_target_type(pstate, castexpr, baseType,
+										 targetType, targetTypmod,
+										 COERCION_EXPLICIT,
+										 COERCE_EXPLICIT_CAST,
+										 tc->location);
+		Assert(castexpr != NULL);
+	}
+	else
+	{
+		stc->args = list_make1(transformExprRecurse(pstate, tc->arg));
+		castexpr = transformSafeCastSource(pstate, stc->args, 0,
+										   targetType, targetTypmod,
+										   tc->location);
+	}
+	check_soft_coercion(pstate, castexpr, tc->location);
+
+	/* The DEFAULT is just CAST(defexpr AS type) */
+	last_srf = pstate->p_last_srf;
+	stc->defexpr = (Expr *) transformCastToType(pstate, tc->defexpr,
+												targetType, targetTypmod,
+												defloc);
+	if (pstate->p_last_srf != last_srf)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("set-returning functions are not allowed in CAST DEFAULT expression"),
+				parser_errposition(pstate, defloc));
+
+	stc->castexpr = (Expr *) castexpr;
+	stc->resulttype = targetType;
+	stc->resulttypmod = targetTypmod;
+	/* resultcollid will be set by parse_collate.c */
+	stc->location = tc->location;
+
+	return (Node *) stc;
+}
+
+/*
+ * Transform the ARRAY[] argument of a CAST ... DEFAULT to an array type.
+ *
+ * This mirrors transformArrayExpr() with a given target type, except that the
+ * element expressions are appended to *args, and the result is an ArrayExpr
+ * of their conversions.
+ */
+static Node *
+transformSafeCastArray(ParseState *pstate, A_ArrayExpr *a,
+					   Oid array_type, Oid element_type, int32 typmod,
+					   List **args)
+{
+	ArrayExpr  *newa = makeNode(ArrayExpr);
+	List	   *subarrays = NIL;
+	List	   *argnos = NIL;
+	Oid			coerce_type;
+	ListCell   *lc1;
+	ListCell   *lc2;
+
+	check_stack_depth();
+
+	/*
+	 * Transform all elements first, so that *args is in the order in which
+	 * they are written.
+	 */
+	foreach_ptr(Node, e, a->elements)
+	{
+		if (IsA(e, A_ArrayExpr))
+		{
+			subarrays = lappend(subarrays,
+								transformSafeCastArray(pstate,
+													   (A_ArrayExpr *) e,
+													   array_type,
+													   element_type,
+													   typmod, args));
+			argnos = lappend_int(argnos, -1);
+			newa->multidims = true;
+		}
+		else
+		{
+			Node	   *newe = transformExprRecurse(pstate, e);
+			Oid			newetype = exprType(newe);
+
+			if (newetype != INT2VECTOROID && newetype != OIDVECTOROID &&
+				type_is_array(newetype))
+				newa->multidims = true;
+			subarrays = lappend(subarrays, NULL);
+			argnos = lappend_int(argnos, list_length(*args));
+			*args = lappend(*args, newe);
+		}
+	}
+
+	coerce_type = newa->multidims ? array_type : element_type;
+
+	forboth(lc1, subarrays, lc2, argnos)
+	{
+		Node	   *elem = (Node *) lfirst(lc1);
+
+		if (elem == NULL)
+			elem = transformSafeCastSource(pstate, *args, lfirst_int(lc2),
+										   coerce_type, typmod, -1);
+		else
+			elem = coerce_to_target_type(pstate, elem, array_type,
+										 coerce_type, typmod,
+										 COERCION_EXPLICIT,
+										 COERCE_EXPLICIT_CAST,
+										 -1);
+		Assert(elem != NULL);
+		newa->elements = lappend(newa->elements, elem);
+	}
+
+	newa->array_typeid = array_type;
+	/* array_collid will be set by parse_collate.c */
+	newa->element_typeid = element_type;
+	newa->list_start = a->list_start;
+	newa->list_end = a->list_end;
+	newa->location = a->location;
+
+	return (Node *) newa;
+}
+
+/*
+ * Build the conversion of one source of a CAST ... DEFAULT.
+ *
+ * The source is the already transformed args[argno]; we may replace it.  The
+ * result is what coerce_to_target_type() makes of the source, with a
+ * SafeCastSource in its place.
+ */
+static Node *
+transformSafeCastSource(ParseState *pstate, List *args, int argno,
+						Oid targetType, int32 targetTypmod, int location)
+{
+	Node	   *src = (Node *) list_nth(args, argno);
+	CollateExpr *coll = NULL;
+	SafeCastSource *leaf = makeNode(SafeCastSource);
+	Node	   *node = (Node *) leaf;
+	Oid			inputType;
+	Node	   *result;
+
+	/*
+	 * coerce_to_target_type() puts a COLLATE on top of the coercion.  Let it
+	 * do the same here by handing it the COLLATE over our leaf.
+	 */
+	while (IsA(src, CollateExpr))
+	{
+		if (coll == NULL)
+			coll = (CollateExpr *) src;
+		src = (Node *) ((CollateExpr *) src)->arg;
+	}
+
+	/* The type of a $n is not inferred from the cast; it is just text */
+	if (IsA(src, Param) && exprType(src) == UNKNOWNOID)
+		src = coerce_type(pstate, src, UNKNOWNOID, TEXTOID, -1,
+						  COERCION_IMPLICIT, COERCE_IMPLICIT_CAST,
+						  exprLocation(src));
+
+	if (IsA(src, Const) && exprType(src) == UNKNOWNOID)
+	{
+		/*
+		 * An untyped literal is converted by the target type's input
+		 * function, never by a pg_cast entry.  Try that now; if it fails,
+		 * keep the literal and have the input function called at run time.
+		 *
+		 * Check first that the input function may be used at all, so that
+		 * this doesn't depend on the value.
+		 */
+		ErrorSaveContext escontext = {T_ErrorSaveContext};
+		int32		baseTypmod = targetTypmod;
+		Oid			baseType = getBaseTypeAndTypmod(targetType, &baseTypmod);
+		int32		inputTypmod = literal_input_typmod(baseType, baseTypmod);
+		CoerceViaIO *iocoerce = makeNode(CoerceViaIO);
+		Const	   *con;
+
+		leaf->typeId = UNKNOWNOID;
+		iocoerce->arg = (Expr *) leaf;
+		iocoerce->resulttype = baseType;
+		iocoerce->coerceformat = COERCE_EXPLICIT_CAST;
+		iocoerce->location = location;
+		check_soft_coercion(pstate, (Node *) iocoerce, exprLocation(src));
+
+		con = coerce_literal_to_base_type(pstate, (Const *) src, baseType,
+										  inputTypmod, (Node *) &escontext);
+		if (con != NULL)
+			src = (Node *) con;
+		else
+		{
+			node = (Node *) iocoerce;
+
+			/* the input function applies the typmod, so show that */
+			if (inputTypmod >= 0)
+				node = (Node *) makeRelabelType((Expr *) node, baseType,
+												inputTypmod, InvalidOid,
+												COERCE_IMPLICIT_CAST);
+		}
+		leaf->typeMod = inputTypmod;
+	}
+	else
+		leaf->typeMod = exprTypmod(src);
+
+	leaf->argno = argno;
+	leaf->typeId = exprType(src);
+	/* collation will be set by parse_collate.c */
+
+	list_nth_cell(args, argno)->ptr_value = src;
+
+	/* A leaf hides the fields of a ROW(), so that isn't supported (yet) */
+	if (leaf->typeId == RECORDOID && type_is_rowtype(getBaseType(targetType)))
+		safe_cast_error(pstate, leaf->typeId, targetType,
+						_("Conversions between row types are not supported here."),
+						exprLocation(src));
+
+	inputType = exprType(node);
+	if (coll != NULL)
+	{
+		CollateExpr *newcoll = makeNode(CollateExpr);
+
+		newcoll->arg = (Expr *) node;
+		newcoll->collOid = coll->collOid;
+		newcoll->location = coll->location;
+		node = (Node *) newcoll;
+	}
+
+	result = coerce_to_target_type(pstate, node, inputType,
+								   targetType, targetTypmod,
+								   COERCION_EXPLICIT,
+								   COERCE_EXPLICIT_CAST,
+								   location);
+	if (result == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_CANNOT_COERCE),
+				 errmsg("cannot cast type %s to %s",
+						format_type_be(inputType),
+						format_type_be(targetType)),
+				 parser_coercion_errposition(pstate, location, src)));
+
+	return result;
+}
+
+/*
+ * Check that a conversion can be the castexpr of a SafeTypeCastExpr, and
+ * complain if not.
+ */
+static void
+check_soft_coercion(ParseState *pstate, Node *castexpr, int location)
+{
+	Node	   *culprit;
+	char	   *detail;
+
+	if (is_soft_coercion(castexpr, &culprit))
+		return;
+
+	switch (nodeTag(culprit))
+	{
+		case T_FuncExpr:
+			detail = psprintf(_("Cast function %s is not declared ERROR SAFE."),
+							  format_procedure(((FuncExpr *) culprit)->funcid));
+			break;
+		case T_CoerceViaIO:
+			{
+				Oid			typid;
+				Oid			funcid;
+				Oid			typinput;
+				Oid			typioparam;
+
+				/* this finds the type at fault, possibly a component */
+				(void) type_input_can_be_soft(exprType(culprit), &typid,
+											  &funcid);
+				getTypeInputInfo(typid, &typinput, &typioparam);
+				if (funcid != typinput)
+					detail = psprintf(_("Canonical function %s of type %s is not declared ERROR SAFE."),
+									  format_procedure(funcid),
+									  format_type_be(typid));
+				else
+					detail = psprintf(_("Input function %s of type %s is not declared ERROR SAFE."),
+									  format_procedure(funcid),
+									  format_type_be(typid));
+				break;
+			}
+		case T_ConvertRowtypeExpr:
+			detail = _("Conversions between row types are not supported here.");
+			break;
+		default:
+			elog(ERROR, "unexpected node type in soft conversion: %d",
+				 (int) nodeTag(culprit));
+	}
+
+	safe_cast_error(pstate,
+					exprType(IsA(culprit, ConvertRowtypeExpr) ?
+							 (Node *) ((ConvertRowtypeExpr *) culprit)->arg :
+							 (Node *) *soft_coercion_input((Expr *) culprit)),
+					exprType(culprit), detail, location);
+}
+
+/*
+ * Report a conversion that exists, but not for CAST ... DEFAULT.  "detail" is
+ * translated already.
+ */
+static void
+safe_cast_error(ParseState *pstate, Oid sourceType, Oid targetType,
+				const char *detail, int location)
+{
+	ereport(ERROR,
+			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			errmsg("cannot cast type %s to %s using DEFAULT ... ON CONVERSION ERROR",
+				   format_type_be(sourceType), format_type_be(targetType)),
+			errdetail_internal("%s", detail),
+			parser_errposition(pstate, location));
 }
 
 /*
@@ -4828,6 +5206,7 @@ ValidJsonBehaviorDefaultExpr(Node *expr, void *context)
 		case T_Const:
 		case T_FuncExpr:
 		case T_OpExpr:
+		case T_SafeTypeCastExpr:
 			return true;
 
 			/* Acceptable iff arg of the following nodes is one of the above */

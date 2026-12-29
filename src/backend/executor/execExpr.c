@@ -75,11 +75,18 @@ typedef struct ExprSetupInfo
  * Such steps are pushed by ExecPushSoftStep().  If one fails, execution goes
  * on at the exit set by ExecCloseSoftErrorFrame(), so that no step ever runs
  * on the result of a failed one.  The context belongs to the caller.
+ *
+ * With keep_error, the error stays in the context for the caller of the
+ * ExprState to find.
  */
 typedef struct SoftErrorFrame
 {
 	ErrorSaveContext *escontext;	/* where the steps report errors */
 	List	   *failjumps;		/* EEOP_SOFT_ERROR_CHECK steps to patch */
+	bool		keep_error;		/* leave the error for the caller? */
+
+	/* For ExecInitCoercion(): values of the SafeCastSources */
+	NullableDatum *sources;
 } SoftErrorFrame;
 
 static void ExecReadyExpr(ExprState *state);
@@ -87,14 +94,15 @@ static void ExecInitExprRec(Expr *node, ExprState *state,
 							Datum *resv, bool *resnull);
 static void ExecInitFunc(ExprEvalStep *scratch, Expr *node, List *args,
 						 Oid funcid, Oid inputcollid,
-						 ExprState *state);
-static void ExecInitIOCoerceStep(ExprEvalStep *scratch, CoerceViaIO *iocoerce,
+						 ExprState *state, SoftErrorFrame *frame);
+static void ExecInitIOCoerceStep(ExprEvalStep *scratch,
+								 CoerceViaIO *iocoerce, int32 input_typmod,
 								 ErrorSaveContext *escontext);
 static void ExecInitArrayCoerceStep(ExprEvalStep *scratch,
 									ArrayCoerceExpr *acoerce,
-									ExprState *state);
+									ExprState *state, SoftErrorFrame *frame);
 static void ExecInitArrayExpr(ExprEvalStep *scratch, ArrayExpr *arrayexpr,
-							  ExprState *state);
+							  ExprState *state, SoftErrorFrame *frame);
 static void ExecInitSubPlanExpr(SubPlan *subplan,
 								ExprState *state,
 								Datum *resv, bool *resnull);
@@ -111,7 +119,8 @@ static void ExecInitSubscriptingRef(ExprEvalStep *scratch,
 static bool isAssignmentIndirectionExpr(Expr *expr);
 static void ExecInitCoerceToDomain(ExprEvalStep *scratch, CoerceToDomain *ctest,
 								   ExprState *state,
-								   Datum *resv, bool *resnull);
+								   Datum *resv, bool *resnull,
+								   SoftErrorFrame *frame);
 static void ExecBuildAggTransCall(ExprState *state, AggState *aggstate,
 								  ExprEvalStep *scratch,
 								  FunctionCallInfo fcinfo, AggStatePerTrans pertrans,
@@ -129,6 +138,13 @@ static void ExecPushSoftStep(ExprState *state, ExprEvalStep *step,
 							 SoftErrorFrame *frame);
 static void ExecCloseSoftErrorFrame(ExprState *state, SoftErrorFrame *frame,
 									int exitstep);
+static void ExecInitSafeTypeCast(SafeTypeCastExpr *stc, ExprState *state,
+								 Datum *resv, bool *resnull);
+static void ExecInitCastSources(List *args, ExprState *state,
+								SoftErrorFrame *frame);
+static void ExecInitCoercion(Expr *node, ExprState *state,
+							 Datum *resv, bool *resnull,
+							 SoftErrorFrame *frame);
 
 
 /*
@@ -1228,7 +1244,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 
 				ExecInitFunc(&scratch, node,
 							 func->args, func->funcid, func->inputcollid,
-							 state);
+							 state, NULL);
 				ExprEvalPushStep(state, &scratch);
 				break;
 			}
@@ -1239,7 +1255,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 
 				ExecInitFunc(&scratch, node,
 							 op->args, op->opfuncid, op->inputcollid,
-							 state);
+							 state, NULL);
 				ExprEvalPushStep(state, &scratch);
 				break;
 			}
@@ -1250,7 +1266,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 
 				ExecInitFunc(&scratch, node,
 							 op->args, op->opfuncid, op->inputcollid,
-							 state);
+							 state, NULL);
 
 				/*
 				 * Change opcode of call instruction to EEOP_DISTINCT.
@@ -1272,7 +1288,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 
 				ExecInitFunc(&scratch, node,
 							 op->args, op->opfuncid, op->inputcollid,
-							 state);
+							 state, NULL);
 
 				/*
 				 * If first argument is of varlena type, we'll need to ensure
@@ -1656,7 +1672,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 				/* evaluate argument into step's result area */
 				ExecInitExprRec(iocoerce->arg, state, resv, resnull);
 
-				ExecInitIOCoerceStep(&scratch, iocoerce, NULL);
+				ExecInitIOCoerceStep(&scratch, iocoerce, -1, NULL);
 				ExprEvalPushStep(state, &scratch);
 				break;
 			}
@@ -1668,7 +1684,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 				/* evaluate argument into step's result area */
 				ExecInitExprRec(acoerce->arg, state, resv, resnull);
 
-				ExecInitArrayCoerceStep(&scratch, acoerce, state);
+				ExecInitArrayCoerceStep(&scratch, acoerce, state, NULL);
 				ExprEvalPushStep(state, &scratch);
 				break;
 			}
@@ -1854,7 +1870,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 				ArrayExpr  *arrayexpr = (ArrayExpr *) node;
 
 				/* evaluate the elements */
-				ExecInitArrayExpr(&scratch, arrayexpr, state);
+				ExecInitArrayExpr(&scratch, arrayexpr, state, NULL);
 
 				/* and then collect all into an array */
 				ExprEvalPushStep(state, &scratch);
@@ -2075,6 +2091,11 @@ ExecInitExprRec(Expr *node, ExprState *state,
 
 				break;
 			}
+
+		case T_SafeTypeCastExpr:
+			ExecInitSafeTypeCast((SafeTypeCastExpr *) node, state,
+								 resv, resnull);
+			break;
 
 		case T_CoalesceExpr:
 			{
@@ -2480,7 +2501,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 				CoerceToDomain *ctest = (CoerceToDomain *) node;
 
 				ExecInitCoerceToDomain(&scratch, ctest, state,
-									   resv, resnull);
+									   resv, resnull, NULL);
 				break;
 			}
 
@@ -2591,10 +2612,14 @@ ExprEvalPushStep(ExprState *es, const ExprEvalStep *s)
  *
  * *scratch is not pushed here, so that callers may override the opcode,
  * which is useful for function-like cases like DISTINCT.
+ *
+ * With a frame, the call is a conversion step of ExecInitCoercion(): the
+ * function is passed the frame's context, and the first argument is what it
+ * converts, while the others are constants.
  */
 static void
 ExecInitFunc(ExprEvalStep *scratch, Expr *node, List *args, Oid funcid,
-			 Oid inputcollid, ExprState *state)
+			 Oid inputcollid, ExprState *state, SoftErrorFrame *frame)
 {
 	int			nargs = list_length(args);
 	AclResult	aclresult;
@@ -2635,7 +2660,8 @@ ExecInitFunc(ExprEvalStep *scratch, Expr *node, List *args, Oid funcid,
 
 	/* Initialize function call parameter structure too */
 	InitFunctionCallInfoData(*fcinfo, flinfo,
-							 nargs, inputcollid, NULL, NULL);
+							 nargs, inputcollid,
+							 frame ? (Node *) frame->escontext : NULL, NULL);
 
 	/* Keep extra copies of this info to save an indirection at runtime */
 	scratch->d.func.fn_addr = flinfo->fn_addr;
@@ -2666,6 +2692,13 @@ ExecInitFunc(ExprEvalStep *scratch, Expr *node, List *args, Oid funcid,
 
 			fcinfo->args[argno].value = con->constvalue;
 			fcinfo->args[argno].isnull = con->constisnull;
+		}
+		else if (frame)
+		{
+			Assert(argno == 0);
+			ExecInitCoercion(arg, state,
+							 &fcinfo->args[argno].value,
+							 &fcinfo->args[argno].isnull, frame);
 		}
 		else
 		{
@@ -2705,11 +2738,12 @@ ExecInitFunc(ExprEvalStep *scratch, Expr *node, List *args, Oid funcid,
  * Set up *scratch for a CoerceViaIO whose argument has been compiled already.
  * It is not pushed here.
  *
- * With an escontext, the input function reports its errors there.
+ * With an escontext, the input function reports its errors there, so the
+ * caller must push the step with ExecPushSoftStep().
  */
 static void
 ExecInitIOCoerceStep(ExprEvalStep *scratch, CoerceViaIO *iocoerce,
-					 ErrorSaveContext *escontext)
+					 int32 input_typmod, ErrorSaveContext *escontext)
 {
 	Oid			iofunc;
 	bool		typisvarlena;
@@ -2759,7 +2793,7 @@ ExecInitIOCoerceStep(ExprEvalStep *scratch, CoerceViaIO *iocoerce,
 	fcinfo_in = scratch->d.iocoerce.fcinfo_data_in;
 	fcinfo_in->args[1].value = ObjectIdGetDatum(typioparam);
 	fcinfo_in->args[1].isnull = false;
-	fcinfo_in->args[2].value = Int32GetDatum(-1);
+	fcinfo_in->args[2].value = Int32GetDatum(input_typmod);
 	fcinfo_in->args[2].isnull = false;
 
 	fcinfo_in->context = (Node *) escontext;
@@ -2768,13 +2802,19 @@ ExecInitIOCoerceStep(ExprEvalStep *scratch, CoerceViaIO *iocoerce,
 /*
  * Set up *scratch for an ArrayCoerceExpr whose argument has been compiled
  * already.  It is not pushed here.
+ *
+ * With a frame, the per-element expression is part of the conversion.  Being a
+ * separate ExprState, it gets a frame of its own with the same context: on
+ * failure it leaves for its DONE step and keeps the error, array_map() stops,
+ * and the check after our step takes over.
  */
 static void
 ExecInitArrayCoerceStep(ExprEvalStep *scratch, ArrayCoerceExpr *acoerce,
-						ExprState *state)
+						ExprState *state, SoftErrorFrame *frame)
 {
 	Oid			resultelemtype;
 	ExprState  *elemstate;
+	SoftErrorFrame elemframe = {0};
 
 	resultelemtype = get_element_type(acoerce->resulttype);
 	if (!OidIsValid(resultelemtype))
@@ -2796,8 +2836,17 @@ ExecInitArrayCoerceStep(ExprEvalStep *scratch, ArrayCoerceExpr *acoerce,
 	elemstate->innermost_caseval = palloc_object(Datum);
 	elemstate->innermost_casenull = palloc_object(bool);
 
-	ExecInitExprRec(acoerce->elemexpr, elemstate,
-					&elemstate->resvalue, &elemstate->resnull);
+	if (frame)
+	{
+		elemframe.escontext = frame->escontext;
+		elemframe.keep_error = true;
+		ExecInitCoercion(acoerce->elemexpr, elemstate,
+						 &elemstate->resvalue, &elemstate->resnull,
+						 &elemframe);
+	}
+	else
+		ExecInitExprRec(acoerce->elemexpr, elemstate,
+						&elemstate->resvalue, &elemstate->resnull);
 
 	if (elemstate->steps_len == 1 &&
 		elemstate->steps[0].opcode == EEOP_CASE_TESTVAL)
@@ -2809,6 +2858,22 @@ ExecInitArrayCoerceStep(ExprEvalStep *scratch, ArrayCoerceExpr *acoerce,
 	{
 		ExprEvalStep done = {0};
 
+		/*
+		 * array_map() tests the context after each element.  Steps that
+		 * follow the last check, such as those for a domain's CHECK, might
+		 * have left an error there.
+		 */
+		if (frame &&
+			elemstate->steps[elemstate->steps_len - 1].opcode != EEOP_SOFT_ERROR_CHECK)
+		{
+			done.opcode = EEOP_SOFT_ERROR_RESET;
+			done.d.softerr.escontext = frame->escontext;
+			ExprEvalPushStep(elemstate, &done);
+		}
+		if (frame)
+			ExecCloseSoftErrorFrame(elemstate, &elemframe,
+									elemstate->steps_len);
+
 		/* Not trivial, so append a DONE step */
 		done.opcode = EEOP_DONE_RETURN;
 		ExprEvalPushStep(elemstate, &done);
@@ -2819,6 +2884,7 @@ ExecInitArrayCoerceStep(ExprEvalStep *scratch, ArrayCoerceExpr *acoerce,
 	scratch->opcode = EEOP_ARRAYCOERCE;
 	scratch->d.arraycoerce.elemexprstate = elemstate;
 	scratch->d.arraycoerce.resultelemtype = resultelemtype;
+	scratch->d.arraycoerce.escontext = frame ? frame->escontext : NULL;
 
 	if (elemstate)
 	{
@@ -2835,10 +2901,12 @@ ExecInitArrayCoerceStep(ExprEvalStep *scratch, ArrayCoerceExpr *acoerce,
 /*
  * Append the steps that evaluate the elements of an ArrayExpr, and set up
  * *scratch to build the array.  It is not pushed here.
+ *
+ * With a frame, the elements are conversions.
  */
 static void
 ExecInitArrayExpr(ExprEvalStep *scratch, ArrayExpr *arrayexpr,
-				  ExprState *state)
+				  ExprState *state, SoftErrorFrame *frame)
 {
 	int			nelems = list_length(arrayexpr->elements);
 	ListCell   *lc;
@@ -2872,9 +2940,15 @@ ExecInitArrayExpr(ExprEvalStep *scratch, ArrayExpr *arrayexpr,
 	{
 		Expr	   *e = (Expr *) lfirst(lc);
 
-		ExecInitExprRec(e, state,
-						&scratch->d.arrayexpr.elemvalues[elemoff],
-						&scratch->d.arrayexpr.elemnulls[elemoff]);
+		if (frame)
+			ExecInitCoercion(e, state,
+							 &scratch->d.arrayexpr.elemvalues[elemoff],
+							 &scratch->d.arrayexpr.elemnulls[elemoff],
+							 frame);
+		else
+			ExecInitExprRec(e, state,
+							&scratch->d.arrayexpr.elemvalues[elemoff],
+							&scratch->d.arrayexpr.elemnulls[elemoff]);
 		elemoff++;
 	}
 }
@@ -3604,10 +3678,15 @@ isAssignmentIndirectionExpr(Expr *expr)
 
 /*
  * Prepare evaluation of a CoerceToDomain expression.
+ *
+ * With a frame, only the argument is a conversion that may fail softly.  The
+ * constraints apply to a value that has been converted, so violations are
+ * always thrown.
  */
 static void
 ExecInitCoerceToDomain(ExprEvalStep *scratch, CoerceToDomain *ctest,
-					   ExprState *state, Datum *resv, bool *resnull)
+					   ExprState *state, Datum *resv, bool *resnull,
+					   SoftErrorFrame *frame)
 {
 	DomainConstraintRef *constraint_ref;
 	Datum	   *domainval = NULL;
@@ -3624,7 +3703,10 @@ ExecInitCoerceToDomain(ExprEvalStep *scratch, CoerceToDomain *ctest,
 	 * if there's constraint failures there'll be errors, otherwise it's what
 	 * needs to be returned.
 	 */
-	ExecInitExprRec(ctest->arg, state, resv, resnull);
+	if (frame)
+		ExecInitCoercion(ctest->arg, state, resv, resnull, frame);
+	else
+		ExecInitExprRec(ctest->arg, state, resv, resnull);
 
 	/*
 	 * Note: if the argument is of varlena type, it could be a R/W expanded
@@ -5115,9 +5197,9 @@ ExecInitJsonCoercionStep(ExprEvalStep *scratch, JsonReturning *returning,
  * for that.  All such steps must be pushed by this function.
  *
  * The context is cleared right before the step, in case a function reported
- * an error in it and then threw another one.  The check that finds an error
- * clears it, too: this can be a nested evaluation of the same ExprState, and
- * the outer one must not find the error.
+ * an error in it and then threw another one.  Unless frame->keep_error is set,
+ * the check that finds an error clears it, too: this can be a nested evaluation
+ * of the same ExprState, and the outer one must not find the error.
  */
 static void
 ExecPushSoftStep(ExprState *state, ExprEvalStep *step, SoftErrorFrame *frame)
@@ -5133,6 +5215,7 @@ ExecPushSoftStep(ExprState *state, ExprEvalStep *step, SoftErrorFrame *frame)
 	ExprEvalPushStep(state, step);
 
 	scratch.opcode = EEOP_SOFT_ERROR_CHECK;
+	scratch.d.softerr.keep = frame->keep_error;
 	scratch.d.softerr.jumpfail = -1;	/* set by ExecCloseSoftErrorFrame */
 	frame->failjumps = lappend_int(frame->failjumps, state->steps_len);
 	ExprEvalPushStep(state, &scratch);
@@ -5154,4 +5237,193 @@ ExecCloseSoftErrorFrame(ExprState *state, SoftErrorFrame *frame, int exitstep)
 	}
 	list_free(frame->failjumps);
 	frame->failjumps = NIL;
+}
+
+/*
+ * Compile a SafeTypeCastExpr:
+ *
+ *		args			evaluated completely; errors are thrown
+ *		castexpr		soft errors lead to DEFAULT
+ *		JUMP end
+ *	DEFAULT:
+ *		defexpr			errors are thrown
+ *	end:
+ */
+static void
+ExecInitSafeTypeCast(SafeTypeCastExpr *stc, ExprState *state,
+					 Datum *resv, bool *resnull)
+{
+	SoftErrorFrame frame = {0};
+	ExprEvalStep scratch = {0};
+	int			jumpstep;
+
+	frame.escontext = makeNode(ErrorSaveContext);
+	ExecInitCastSources(stc->args, state, &frame);
+	ExecInitCoercion(stc->castexpr, state, resv, resnull, &frame);
+
+	jumpstep = state->steps_len;
+	scratch.opcode = EEOP_JUMP;
+	scratch.d.jump.jumpdone = -1;	/* set below */
+	ExprEvalPushStep(state, &scratch);
+
+	ExecCloseSoftErrorFrame(state, &frame, state->steps_len);
+	ExecInitExprRec(stc->defexpr, state, resv, resnull);
+
+	state->steps[jumpstep].d.jump.jumpdone = state->steps_len;
+}
+
+/*
+ * ExecInitSoftCoercion: prepare a conversion of constants for execution
+ *
+ * castexpr and args are fields of a SafeTypeCastExpr, and args are all Const.
+ * If the conversion fails, that is recorded in *escontext, and the result of
+ * evaluating the ExprState is meaningless.
+ */
+ExprState *
+ExecInitSoftCoercion(Expr *castexpr, List *args, ErrorSaveContext *escontext)
+{
+	ExprState  *state = makeNode(ExprState);
+	SoftErrorFrame frame = {0};
+	ExprEvalStep scratch = {0};
+
+	state->expr = castexpr;
+
+	frame.escontext = escontext;
+	frame.keep_error = true;
+	ExecInitCastSources(args, state, &frame);
+	ExecInitCoercion(castexpr, state, &state->resvalue, &state->resnull,
+					 &frame);
+	ExecCloseSoftErrorFrame(state, &frame, state->steps_len);
+
+	scratch.opcode = EEOP_DONE_RETURN;
+	ExprEvalPushStep(state, &scratch);
+
+	ExecReadyExpr(state);
+
+	return state;
+}
+
+/*
+ * Push the steps that evaluate SafeTypeCastExpr.args, in list order.  The
+ * SafeCastSource leaves of castexpr fetch the values from frame->sources.
+ */
+static void
+ExecInitCastSources(List *args, ExprState *state, SoftErrorFrame *frame)
+{
+	int			i = 0;
+
+	frame->sources = palloc0_array(NullableDatum, list_length(args));
+	foreach_ptr(Expr, arg, args)
+	{
+		ExecInitExprRec(arg, state,
+						&frame->sources[i].value, &frame->sources[i].isnull);
+		i++;
+	}
+}
+
+/*
+ * Compile SafeTypeCastExpr.castexpr, or a part of it.
+ *
+ * This is the counterpart of ExecInitExprRec() for the node types that
+ * is_soft_coercion() accepts.
+ */
+static void
+ExecInitCoercion(Expr *node, ExprState *state, Datum *resv, bool *resnull,
+				 SoftErrorFrame *frame)
+{
+	ExprEvalStep scratch = {0};
+
+	/* Guard against stack overflow due to overly complex expressions */
+	check_stack_depth();
+
+	scratch.resvalue = resv;
+	scratch.resnull = resnull;
+
+	switch (nodeTag(node))
+	{
+		case T_SafeCastSource:
+			{
+				int			argno = ((SafeCastSource *) node)->argno;
+
+				if (frame->sources == NULL)
+					elog(ERROR, "SafeCastSource found in array element coercion");
+
+				scratch.opcode = EEOP_CASE_TESTVAL;
+				scratch.d.casetest.value = &frame->sources[argno].value;
+				scratch.d.casetest.isnull = &frame->sources[argno].isnull;
+				ExprEvalPushStep(state, &scratch);
+				break;
+			}
+
+		case T_CaseTestExpr:
+			{
+				/* the array element, in ArrayCoerceExpr.elemexpr */
+				Assert(state->innermost_caseval != NULL);
+				scratch.opcode = EEOP_CASE_TESTVAL;
+				scratch.d.casetest.value = state->innermost_caseval;
+				scratch.d.casetest.isnull = state->innermost_casenull;
+				ExprEvalPushStep(state, &scratch);
+				break;
+			}
+
+		case T_RelabelType:
+			ExecInitCoercion(*soft_coercion_input(node), state,
+							 resv, resnull, frame);
+			break;
+
+		case T_FuncExpr:
+			{
+				FuncExpr   *func = (FuncExpr *) node;
+
+				ExecInitFunc(&scratch, node, func->args, func->funcid,
+							 func->inputcollid, state, frame);
+				ExecPushSoftStep(state, &scratch, frame);
+				break;
+			}
+
+		case T_CoerceViaIO:
+			{
+				CoerceViaIO *iocoerce = (CoerceViaIO *) node;
+				int32		input_typmod = -1;
+
+				ExecInitCoercion(iocoerce->arg, state, resv, resnull, frame);
+
+				/* see SafeCastSource */
+				if (IsA(iocoerce->arg, SafeCastSource) &&
+					((SafeCastSource *) iocoerce->arg)->typeId == UNKNOWNOID)
+					input_typmod = ((SafeCastSource *) iocoerce->arg)->typeMod;
+
+				ExecInitIOCoerceStep(&scratch, iocoerce, input_typmod,
+									 frame->escontext);
+				ExecPushSoftStep(state, &scratch, frame);
+				break;
+			}
+
+		case T_ArrayCoerceExpr:
+			{
+				ArrayCoerceExpr *acoerce = (ArrayCoerceExpr *) node;
+
+				ExecInitCoercion(acoerce->arg, state, resv, resnull, frame);
+				ExecInitArrayCoerceStep(&scratch, acoerce, state, frame);
+				if (scratch.d.arraycoerce.elemexprstate != NULL)
+					ExecPushSoftStep(state, &scratch, frame);
+				else
+					ExprEvalPushStep(state, &scratch);
+				break;
+			}
+
+		case T_CoerceToDomain:
+			ExecInitCoerceToDomain(&scratch, (CoerceToDomain *) node, state,
+								   resv, resnull, frame);
+			break;
+
+		case T_ArrayExpr:
+			ExecInitArrayExpr(&scratch, (ArrayExpr *) node, state, frame);
+			ExprEvalPushStep(state, &scratch);
+			break;
+
+		default:
+			elog(ERROR, "unexpected node type in soft conversion: %d",
+				 (int) nodeTag(node));
+	}
 }

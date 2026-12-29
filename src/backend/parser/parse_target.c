@@ -1808,6 +1808,16 @@ FigureColnameInternal(Node *node, char **name)
 				}
 			}
 			break;
+		case T_SafeTypeCast:
+			/* same as for TypeCast */
+			strength = FigureColnameInternal(((SafeTypeCast *) node)->arg,
+											 name);
+			if (strength <= 1)
+			{
+				*name = strVal(llast(((SafeTypeCast *) node)->typeName->names));
+				return 1;
+			}
+			break;
 		case T_CollateClause:
 			return FigureColnameInternal(((CollateClause *) node)->arg, name);
 		case T_GroupingFunc:

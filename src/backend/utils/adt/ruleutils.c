@@ -487,6 +487,8 @@ static void get_windowfunc_expr_helper(WindowFunc *wfunc, deparse_context *conte
 									   const char *funcname, const char *options,
 									   bool is_json_objectagg);
 static bool get_func_sql_syntax(FuncExpr *expr, deparse_context *context);
+static void get_safe_cast_source(Node *node, List *args,
+								 deparse_context *context, Node *parentNode);
 static void get_coercion_expr(Node *arg, deparse_context *context,
 							  Oid resulttype, int32 resulttypmod,
 							  Node *parentNode);
@@ -8941,6 +8943,7 @@ isSimpleNode(Node *node, Node *parentNode, int prettyFlags)
 		case T_FuncExpr:
 		case T_JsonConstructorExpr:
 		case T_JsonExpr:
+		case T_SafeTypeCastExpr:
 			/* function-like: name(..) or name[..] */
 			return true;
 
@@ -10651,6 +10654,21 @@ get_rule_expr(Node *node, deparse_context *context,
 			}
 			break;
 
+		case T_SafeTypeCastExpr:
+			{
+				SafeTypeCastExpr *stc = (SafeTypeCastExpr *) node;
+
+				appendStringInfoString(buf, "CAST(");
+				get_safe_cast_source((Node *) stc->castexpr, stc->args,
+									 context, NULL);
+				appendStringInfo(buf, " AS %s DEFAULT ",
+								 format_type_with_typemod(stc->resulttype,
+														  stc->resulttypmod));
+				get_rule_expr((Node *) stc->defexpr, context, showimplicit);
+				appendStringInfoString(buf, " ON CONVERSION ERROR)");
+			}
+			break;
+
 		case T_JsonExpr:
 			{
 				JsonExpr   *jexpr = (JsonExpr *) node;
@@ -11618,6 +11636,82 @@ get_coercion_expr(Node *arg, deparse_context *context,
 	 */
 	appendStringInfo(buf, "::%s",
 					 format_type_with_typemod(resulttype, resulttypmod));
+}
+
+/*
+ * get_safe_cast_source
+ *
+ * Print the source of a SafeTypeCastExpr, given its castexpr and args: that
+ * is castexpr without the coercions, and with the args at its leaves.
+ * parentNode is the CollateExpr that is printed around node, if any.
+ */
+static void
+get_safe_cast_source(Node *node, List *args, deparse_context *context,
+					 Node *parentNode)
+{
+	StringInfo	buf = context->buf;
+
+	check_stack_depth();
+
+	switch (nodeTag(node))
+	{
+		case T_SafeCastSource:
+			{
+				Node	   *arg = list_nth(args, ((SafeCastSource *) node)->argno);
+
+				if (parentNode)
+					get_rule_expr_paren(arg, context, true, parentNode);
+				else
+					get_rule_expr(arg, context, true);
+
+				/*
+				 * A bare ARRAY[] here would be read as one whose elements are
+				 * converted one by one.  (An empty one has a label already.)
+				 */
+				if (IsA(arg, ArrayExpr) && ((ArrayExpr *) arg)->elements != NIL)
+					appendStringInfo(buf, "::%s",
+									 format_type_with_typemod(exprType(arg),
+															  exprTypmod(arg)));
+			}
+			break;
+
+		case T_ArrayExpr:
+			{
+				const char *sep = "";
+
+				appendStringInfoString(buf, "ARRAY[");
+				foreach_ptr(Node, elem, ((ArrayExpr *) node)->elements)
+				{
+					appendStringInfoString(buf, sep);
+					get_safe_cast_source(elem, args, context, NULL);
+					sep = ", ";
+				}
+				appendStringInfoChar(buf, ']');
+			}
+			break;
+
+		case T_CollateExpr:
+			{
+				CollateExpr *collate = (CollateExpr *) node;
+
+				appendStringInfoChar(buf, '(');
+				get_safe_cast_source((Node *) collate->arg, args, context, node);
+				appendStringInfo(buf, " COLLATE %s)",
+								 generate_collation_name(collate->collOid));
+			}
+			break;
+
+		default:
+			{
+				Expr	  **input = soft_coercion_input((Expr *) node);
+
+				if (input == NULL)
+					elog(ERROR, "unexpected node type in soft conversion: %d",
+						 (int) nodeTag(node));
+				get_safe_cast_source((Node *) *input, args, context, parentNode);
+			}
+			break;
+	}
 }
 
 /* ----------

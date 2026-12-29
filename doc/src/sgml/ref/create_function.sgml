@@ -479,9 +479,13 @@ CREATE [ OR REPLACE ] FUNCTION
      <para>
       The declaration matters for functions that convert data types, that is,
       cast functions, the input functions of data types, and the canonical
-      functions of range types, which are called by the input function.
-      Errors that have another cause than the input value, such as a lack of
-      memory or of privileges, are always thrown.
+      functions of range types, which are called by the input function:
+      <literal>CAST(... DEFAULT ... ON CONVERSION ERROR)</literal> accepts a
+      conversion only if all functions performing it are declared
+      <literal>ERROR SAFE</literal> (see
+      <xref linkend="sql-syntax-type-casts-default"/>).  Errors that have
+      another cause than the input value, such as a lack of memory or of
+      privileges, are always thrown.
      </para>
 
      <para>
@@ -492,6 +496,15 @@ CREATE [ OR REPLACE ] FUNCTION
       <literal>internal</literal> can be declared
       <literal>ERROR SAFE</literal>.  The system does not verify that the
       function keeps the promise; if it does not, its errors are thrown.
+     </para>
+
+     <para>
+      Like the other attributes, the declaration is lost if the function is
+      replaced by <command>CREATE OR REPLACE FUNCTION</command> without the
+      clause.  Views and other stored expressions that need it keep working
+      then, but they cannot be restored from a dump taken in that state.  The
+      same is true after <command>ALTER FUNCTION</command> ...
+      <literal>ERROR UNSAFE</literal>.
      </para>
      </listitem>
     </varlistentry>

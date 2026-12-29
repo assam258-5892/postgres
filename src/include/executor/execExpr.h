@@ -419,6 +419,7 @@ typedef struct ExprEvalStep
 		struct
 		{
 			ErrorSaveContext *escontext;
+			bool		keep;	/* CHECK: leave the error in escontext? */
 			int			jumpfail;	/* CHECK: where to go after an error */
 		}			softerr;
 
@@ -503,6 +504,8 @@ typedef struct ExprEvalStep
 			ExprState  *elemexprstate;	/* null if no per-element work */
 			Oid			resultelemtype; /* element type of result array */
 			struct ArrayMapState *amstate;	/* workspace for array_map */
+			ErrorSaveContext *escontext;	/* if not NULL, elemexprstate
+											 * reports errors here */
 		}			arraycoerce;
 
 		/* for EEOP_ROW */

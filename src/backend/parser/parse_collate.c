@@ -61,7 +61,7 @@ typedef enum
 	COLLATE_EXPLICIT,			/* collation was derived explicitly */
 } CollateStrength;
 
-typedef struct
+typedef struct assign_collations_context
 {
 	ParseState *pstate;			/* parse state (for error reporting) */
 	Oid			collation;		/* OID of current collation, if any */
@@ -70,6 +70,8 @@ typedef struct
 	/* Remaining fields are only valid when strength == COLLATE_CONFLICT */
 	Oid			collation2;		/* OID of conflicting collation */
 	int			location2;		/* location of expr that set collation2 */
+	/* States of the sources, while in the castexpr of a SafeTypeCastExpr */
+	const struct assign_collations_context *castsources;
 } assign_collations_context;
 
 static bool assign_query_collations_walker(Node *node, ParseState *pstate);
@@ -145,6 +147,21 @@ assign_query_collations_walker(Node *node, ParseState *pstate)
 }
 
 /*
+ * Initialize context for a tree walk
+ */
+static void
+init_collations_context(assign_collations_context *context, ParseState *pstate)
+{
+	context->pstate = pstate;
+	context->collation = InvalidOid;
+	context->strength = COLLATE_NONE;
+	context->location = -1;
+	context->collation2 = InvalidOid;
+	context->location2 = -1;
+	context->castsources = NULL;
+}
+
+/*
  * assign_list_collations()
  *		Mark all nodes in the list of expressions with collation information.
  *
@@ -178,11 +195,7 @@ assign_expr_collations(ParseState *pstate, Node *expr)
 {
 	assign_collations_context context;
 
-	/* initialize context for tree walk */
-	context.pstate = pstate;
-	context.collation = InvalidOid;
-	context.strength = COLLATE_NONE;
-	context.location = -1;
+	init_collations_context(&context, pstate);
 
 	/* and away we go */
 	(void) assign_collations_walker(expr, &context);
@@ -209,11 +222,7 @@ select_common_collation(ParseState *pstate, List *exprs, bool none_ok)
 {
 	assign_collations_context context;
 
-	/* initialize context for tree walk */
-	context.pstate = pstate;
-	context.collation = InvalidOid;
-	context.strength = COLLATE_NONE;
-	context.location = -1;
+	init_collations_context(&context, pstate);
 
 	/* and away we go */
 	(void) assign_collations_walker((Node *) exprs, &context);
@@ -275,6 +284,7 @@ assign_collations_walker(Node *node, assign_collations_context *context)
 	/* Set these fields just to suppress uninitialized-value warnings: */
 	loccontext.collation2 = InvalidOid;
 	loccontext.location2 = -1;
+	loccontext.castsources = context->castsources;
 
 	/*
 	 * Recurse if appropriate, then determine the collation for this node.
@@ -439,6 +449,62 @@ assign_collations_walker(Node *node, assign_collations_context *context)
 					exprSetCollation(node, InvalidOid);
 				else
 					exprSetCollation(node, collation);
+			}
+			break;
+		case T_SafeCastSource:
+			{
+				/* Bubble up the state that we remembered for this source. */
+				SafeCastSource *leaf = (SafeCastSource *) node;
+				const assign_collations_context *src;
+
+				Assert(context->castsources != NULL);
+				src = &context->castsources[leaf->argno];
+
+				collation = src->collation;
+				strength = src->strength;
+				location = src->location;
+				loccontext.collation2 = src->collation2;
+				loccontext.location2 = src->location2;
+				leaf->collation =
+					(strength == COLLATE_CONFLICT) ? InvalidOid : collation;
+			}
+			break;
+		case T_SafeTypeCastExpr:
+			{
+				/*
+				 * The collation is that of COALESCE(CAST(x AS T), CAST(d AS
+				 * T)).  Determine the state of each source, let castexpr pick
+				 * them up at its leaves, and then combine with the DEFAULT.
+				 */
+				SafeTypeCastExpr *stc = (SafeTypeCastExpr *) node;
+				assign_collations_context *sources;
+				int			i = 0;
+
+				sources = palloc_array(assign_collations_context,
+									   list_length(stc->args));
+				foreach_ptr(Node, arg, stc->args)
+				{
+					init_collations_context(&sources[i], context->pstate);
+					(void) assign_collations_walker(arg, &sources[i]);
+					i++;
+				}
+
+				loccontext.castsources = sources;
+				(void) assign_collations_walker((Node *) stc->castexpr,
+												&loccontext);
+				loccontext.castsources = NULL;
+				(void) assign_collations_walker((Node *) stc->defexpr,
+												&loccontext);
+
+				/*
+				 * Both inputs are of the result type, so they are collatable
+				 * if and only if it is.
+				 */
+				collation = loccontext.collation;
+				strength = loccontext.strength;
+				location = loccontext.location;
+				exprSetCollation(node,
+								 strength == COLLATE_CONFLICT ? InvalidOid : collation);
 			}
 			break;
 		case T_TargetEntry:
@@ -994,6 +1060,7 @@ assign_hypothetical_collations(Aggref *aggref,
 		/* Set these fields just to suppress uninitialized-value warnings: */
 		paircontext.collation2 = InvalidOid;
 		paircontext.location2 = -1;
+		paircontext.castsources = NULL;
 
 		(void) assign_collations_walker(h_arg, &paircontext);
 		(void) assign_collations_walker((Node *) s_tle->expr, &paircontext);

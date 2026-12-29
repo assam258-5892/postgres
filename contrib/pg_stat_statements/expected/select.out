@@ -883,6 +883,90 @@ DETAIL:  drop cascades to table pgss_schema_2.tab_search_same
 drop cascades to table pgss_schema_2.tab_search_diff_1
 drop cascades to table pgss_schema_2.tab_search_diff_2
 DROP TABLE tab_search_same, tab_search_diff_1, tab_search_diff_2;
+-- CAST ... DEFAULT: the query ID does not depend on whether a literal can be
+-- converted, but on the shape of ARRAY[] and on the collation
+SELECT pg_stat_statements_reset() IS NOT NULL AS t;
+ t 
+---
+ t
+(1 row)
+
+SELECT CAST('1' AS int DEFAULT 0 ON CONVERSION ERROR) AS lit;
+ lit 
+-----
+   1
+(1 row)
+
+SELECT CAST('x' AS int DEFAULT 0 ON CONVERSION ERROR) AS lit;
+ lit 
+-----
+   0
+(1 row)
+
+SELECT CAST('1' AS interval year DEFAULT NULL ON CONVERSION ERROR) AS lit;
+   lit    
+----------
+ @ 1 year
+(1 row)
+
+SELECT CAST('x' AS interval year DEFAULT NULL ON CONVERSION ERROR) AS lit;
+ lit 
+-----
+ 
+(1 row)
+
+SELECT CAST(ARRAY['1', '2'] AS int[] DEFAULT NULL ON CONVERSION ERROR) AS arr;
+  arr  
+-------
+ {1,2}
+(1 row)
+
+SELECT CAST(ARRAY['1', 'x'] AS int[] DEFAULT NULL ON CONVERSION ERROR) AS arr;
+ arr 
+-----
+ 
+(1 row)
+
+SELECT CAST(ARRAY[ARRAY['1', '2']] AS int[] DEFAULT NULL ON CONVERSION ERROR) AS arr;
+   arr   
+---------
+ {{1,2}}
+(1 row)
+
+SELECT CAST(ARRAY[ARRAY['1'], ARRAY['2']] AS int[] DEFAULT NULL ON CONVERSION ERROR) AS arr;
+    arr    
+-----------
+ {{1},{2}}
+(1 row)
+
+SELECT CAST(relname AS varchar DEFAULT NULL ON CONVERSION ERROR) AS coll FROM pg_class LIMIT 0;
+ coll 
+------
+(0 rows)
+
+SELECT CAST(relname COLLATE "C" AS varchar DEFAULT NULL ON CONVERSION ERROR) AS coll FROM pg_class LIMIT 0;
+ coll 
+------
+(0 rows)
+
+SELECT CAST(relname COLLATE "POSIX" AS varchar DEFAULT NULL ON CONVERSION ERROR) AS coll FROM pg_class LIMIT 0;
+ coll 
+------
+(0 rows)
+
+SELECT calls, query FROM pg_stat_statements WHERE query LIKE 'SELECT CAST%' ORDER BY query COLLATE "C";
+ calls |                                                     query                                                     
+-------+---------------------------------------------------------------------------------------------------------------
+     2 | SELECT CAST($1 AS int DEFAULT $2 ON CONVERSION ERROR) AS lit
+     2 | SELECT CAST($1 AS interval year DEFAULT $2 ON CONVERSION ERROR) AS lit
+     2 | SELECT CAST(ARRAY[$1, $2] AS int[] DEFAULT $3 ON CONVERSION ERROR) AS arr
+     1 | SELECT CAST(ARRAY[ARRAY[$1, $2]] AS int[] DEFAULT $3 ON CONVERSION ERROR) AS arr
+     1 | SELECT CAST(ARRAY[ARRAY[$1], ARRAY[$2]] AS int[] DEFAULT $3 ON CONVERSION ERROR) AS arr
+     1 | SELECT CAST(relname AS varchar DEFAULT $1 ON CONVERSION ERROR) AS coll FROM pg_class LIMIT $2
+     1 | SELECT CAST(relname COLLATE "C" AS varchar DEFAULT $1 ON CONVERSION ERROR) AS coll FROM pg_class LIMIT $2
+     1 | SELECT CAST(relname COLLATE "POSIX" AS varchar DEFAULT $1 ON CONVERSION ERROR) AS coll FROM pg_class LIMIT $2
+(8 rows)
+
 SELECT pg_stat_statements_reset() IS NOT NULL AS t;
  t 
 ---

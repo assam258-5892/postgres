@@ -206,6 +206,12 @@ exprType(const Node *expr)
 		case T_RowCompareExpr:
 			type = BOOLOID;
 			break;
+		case T_SafeTypeCastExpr:
+			type = ((const SafeTypeCastExpr *) expr)->resulttype;
+			break;
+		case T_SafeCastSource:
+			type = ((const SafeCastSource *) expr)->typeId;
+			break;
 		case T_CoalesceExpr:
 			type = ((const CoalesceExpr *) expr)->coalescetype;
 			break;
@@ -450,6 +456,10 @@ exprTypmod(const Node *expr)
 				return typmod;
 			}
 			break;
+		case T_SafeTypeCastExpr:
+			return ((const SafeTypeCastExpr *) expr)->resulttypmod;
+		case T_SafeCastSource:
+			return ((const SafeCastSource *) expr)->typeMod;
 		case T_CoalesceExpr:
 			{
 				/*
@@ -690,6 +700,38 @@ relabel_to_typmod(Node *expr, int32 typmod)
 {
 	return applyRelabelType(expr, exprType(expr), typmod, exprCollation(expr),
 							COERCE_EXPLICIT_CAST, -1, false);
+}
+
+/*
+ * soft_coercion_input: get the expression that a coercion node applies to
+ *
+ * This knows the node types that can appear in SafeTypeCastExpr.castexpr and
+ * have a single input.  The result points to the field of the node, so that
+ * callers can replace it.  For any other node, the result is NULL.
+ */
+Expr	  **
+soft_coercion_input(Expr *node)
+{
+	switch (nodeTag(node))
+	{
+		case T_RelabelType:
+			return &((RelabelType *) node)->arg;
+		case T_CollateExpr:
+			return &((CollateExpr *) node)->arg;
+		case T_CoerceViaIO:
+			return &((CoerceViaIO *) node)->arg;
+		case T_ArrayCoerceExpr:
+			return &((ArrayCoerceExpr *) node)->arg;
+		case T_CoerceToDomain:
+			return &((CoerceToDomain *) node)->arg;
+		case T_FuncExpr:
+			/* the other arguments are constants */
+			if (((FuncExpr *) node)->args == NIL)
+				return NULL;
+			return (Expr **) &linitial(((FuncExpr *) node)->args);
+		default:
+			return NULL;
+	}
 }
 
 /*
@@ -965,6 +1007,12 @@ exprCollation(const Node *expr)
 			/* RowCompareExpr's result is boolean ... */
 			coll = InvalidOid;	/* ... so it has no collation */
 			break;
+		case T_SafeTypeCastExpr:
+			coll = ((const SafeTypeCastExpr *) expr)->resultcollid;
+			break;
+		case T_SafeCastSource:
+			coll = ((const SafeCastSource *) expr)->collation;
+			break;
 		case T_CoalesceExpr:
 			coll = ((const CoalesceExpr *) expr)->coalescecollid;
 			break;
@@ -1239,6 +1287,12 @@ exprSetCollation(Node *expr, Oid collation)
 		case T_RowCompareExpr:
 			/* RowCompareExpr's result is boolean ... */
 			Assert(!OidIsValid(collation)); /* ... so never set a collation */
+			break;
+		case T_SafeTypeCastExpr:
+			((SafeTypeCastExpr *) expr)->resultcollid = collation;
+			break;
+		case T_SafeCastSource:
+			((SafeCastSource *) expr)->collation = collation;
 			break;
 		case T_CoalesceExpr:
 			((CoalesceExpr *) expr)->coalescecollid = collation;
@@ -1565,6 +1619,9 @@ exprLocation(const Node *expr)
 			/* just use leftmost argument's location */
 			loc = exprLocation((Node *) ((const RowCompareExpr *) expr)->largs);
 			break;
+		case T_SafeTypeCastExpr:
+			loc = ((const SafeTypeCastExpr *) expr)->location;
+			break;
 		case T_CoalesceExpr:
 			/* COALESCE keyword should always be the first thing */
 			loc = ((const CoalesceExpr *) expr)->location;
@@ -1720,6 +1777,9 @@ exprLocation(const Node *expr)
 				loc = leftmostLoc(loc, tc->typeName->location);
 				loc = leftmostLoc(loc, tc->location);
 			}
+			break;
+		case T_SafeTypeCast:
+			loc = ((const SafeTypeCast *) expr)->location;
 			break;
 		case T_CollateClause:
 			/* just use argument's location */
@@ -2134,6 +2194,7 @@ expression_tree_walker_impl(Node *node,
 		case T_Var:
 		case T_Const:
 		case T_Param:
+		case T_SafeCastSource:
 		case T_CaseTestExpr:
 		case T_SQLValueFunction:
 		case T_CoerceToDomainValue:
@@ -2337,6 +2398,18 @@ expression_tree_walker_impl(Node *node,
 				if (WALK(rcexpr->largs))
 					return true;
 				if (WALK(rcexpr->rargs))
+					return true;
+			}
+			break;
+		case T_SafeTypeCastExpr:
+			{
+				SafeTypeCastExpr *stc = (SafeTypeCastExpr *) node;
+
+				if (WALK(stc->args))
+					return true;
+				if (WALK(stc->castexpr))
+					return true;
+				if (WALK(stc->defexpr))
 					return true;
 			}
 			break;
@@ -3015,6 +3088,7 @@ expression_tree_mutator_impl(Node *node,
 			}
 			break;
 		case T_Param:
+		case T_SafeCastSource:
 		case T_CaseTestExpr:
 		case T_SQLValueFunction:
 		case T_JsonFormat:
@@ -3349,6 +3423,18 @@ expression_tree_mutator_impl(Node *node,
 				FLATCOPY(newnode, rcexpr, RowCompareExpr);
 				MUTATE(newnode->largs, rcexpr->largs, List *);
 				MUTATE(newnode->rargs, rcexpr->rargs, List *);
+				return (Node *) newnode;
+			}
+			break;
+		case T_SafeTypeCastExpr:
+			{
+				SafeTypeCastExpr *stc = (SafeTypeCastExpr *) node;
+				SafeTypeCastExpr *newnode;
+
+				FLATCOPY(newnode, stc, SafeTypeCastExpr);
+				MUTATE(newnode->args, stc->args, List *);
+				MUTATE(newnode->castexpr, stc->castexpr, Expr *);
+				MUTATE(newnode->defexpr, stc->defexpr, Expr *);
 				return (Node *) newnode;
 			}
 			break;
@@ -4488,6 +4574,18 @@ raw_expression_tree_walker_impl(Node *node,
 				if (WALK(tc->arg))
 					return true;
 				if (WALK(tc->typeName))
+					return true;
+			}
+			break;
+		case T_SafeTypeCast:
+			{
+				SafeTypeCast *tc = (SafeTypeCast *) node;
+
+				if (WALK(tc->arg))
+					return true;
+				if (WALK(tc->typeName))
+					return true;
+				if (WALK(tc->defexpr))
 					return true;
 			}
 			break;

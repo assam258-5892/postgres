@@ -267,8 +267,8 @@ See windowapi.h for more information.
 information about the context of the CALL statement, particularly
 whether it is within an "atomic" execution context.
 
-* Some callers of datatype input functions (and in future perhaps
-other classes of functions) pass an instance of ErrorSaveContext.
+* Some callers of datatype input functions and of cast functions
+pass an instance of ErrorSaveContext.
 This indicates that the caller wishes to handle "soft" errors without
 a transaction-terminating exception being thrown: instead, the callee
 should store information about the error cause in the ErrorSaveContext
@@ -356,7 +356,9 @@ conversion function contains an ereport(ERROR) whose cause is not a bug, add a
 comment that says why the error cannot be soft.
 
 A function that keeps these rules should be declared ERROR SAFE, which sets
-pg_proc.proerrorsafe.
+pg_proc.proerrorsafe.  CAST(... DEFAULT ... ON CONVERSION ERROR) uses no other
+cast functions and input functions.  Other callers, such as
+pg_input_is_valid() and COPY ... ON_ERROR, do not look at the declaration.
 
 Conventions for callers that use the ErrorSaveContext mechanism
 to trap errors are discussed with the declaration of that struct,

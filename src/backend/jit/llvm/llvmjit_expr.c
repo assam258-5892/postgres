@@ -1095,9 +1095,10 @@ llvm_compile_expr(ExprState *state)
 									b_failed,
 									opblocks[opno + 1]);
 
-					/* clear the error, see ExecPushSoftStep() */
+					/* clear the error, unless the caller wants to see it */
 					LLVMPositionBuilderAtEnd(b, b_failed);
-					LLVMBuildStore(b, l_sbool_const(0), v_occurredp);
+					if (!op->d.softerr.keep)
+						LLVMBuildStore(b, l_sbool_const(0), v_occurredp);
 					LLVMBuildBr(b, opblocks[op->d.softerr.jumpfail]);
 					break;
 				}

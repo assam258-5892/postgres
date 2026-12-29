@@ -88,6 +88,16 @@ SELECT 1234::int4::casttesttype; -- Should work now
  bar1234
 (1 row)
 
+SELECT CAST(1234::int4 AS casttesttype DEFAULT NULL ON CONVERSION ERROR); -- error
+ERROR:  cannot cast type integer to casttesttype using DEFAULT ... ON CONVERSION ERROR
+LINE 1: SELECT CAST(1234::int4 AS casttesttype DEFAULT NULL ON CONVE...
+               ^
+DETAIL:  Cast function bar_int4_text(integer) is not declared ERROR SAFE.
+ALTER FUNCTION bar_int4_text(int4) ERROR SAFE; -- error
+ERROR:  cannot mark a function in language "sql" as ERROR SAFE
+LINE 1: ALTER FUNCTION bar_int4_text(int4) ERROR SAFE;
+                                           ^
+DETAIL:  Only functions in language C or internal can report soft errors.
 -- check dependencies generated for that
 SELECT pg_describe_object(classid, objid, objsubid) as obj,
        pg_describe_object(refclassid, refobjid, refobjsubid) as objref,

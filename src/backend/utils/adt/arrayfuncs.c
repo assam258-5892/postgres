@@ -3214,6 +3214,8 @@ array_set(ArrayType *array, int nSubscripts, int *indx,
  *	 be different from the input array's element type.
  * * amstate: workspace for array_map.  Must be zeroed by caller before
  *	 first call, and not touched after that.
+ * * escontext: ErrorSaveContext that the expression reports errors in, or
+ *	 NULL.  After a soft error, we stop and return a dummy value.
  *
  * It is legitimate to pass a freshly-zeroed ArrayMapState on each call,
  * but better performance can be had if the state can be preserved across
@@ -3226,7 +3228,8 @@ array_set(ArrayType *array, int nSubscripts, int *indx,
 Datum
 array_map(Datum arrayd,
 		  ExprState *exprstate, ExprContext *econtext,
-		  Oid retType, ArrayMapState *amstate)
+		  Oid retType, ArrayMapState *amstate,
+		  Node *escontext)
 {
 	AnyArrayType *v = DatumGetAnyArrayP(arrayd);
 	ArrayType  *result;
@@ -3314,6 +3317,13 @@ array_map(Datum arrayd,
 
 		/* Apply the given expression to source element */
 		values[i] = ExecEvalExpr(exprstate, econtext, &nulls[i]);
+
+		if (SOFT_ERROR_OCCURRED(escontext))
+		{
+			pfree(values);
+			pfree(nulls);
+			return (Datum) 0;
+		}
 
 		if (nulls[i])
 			hasnulls = true;

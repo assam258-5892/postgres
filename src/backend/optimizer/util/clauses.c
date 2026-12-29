@@ -149,6 +149,23 @@ static List *simplify_and_arguments(List *args,
 									eval_const_expressions_context *context,
 									bool *haveNull, bool *forceFalse);
 static Node *simplify_boolean_equality(Oid opno, List *args);
+static Node *relabel_domain_coercion(CoerceToDomain *cdomain, Node *arg,
+									 eval_const_expressions_context *context);
+static Expr *call_simplify_support(Oid funcid, Form_pg_proc func_form,
+								   Oid result_type, Oid result_collid,
+								   Oid input_collid, List *args,
+								   bool funcvariadic,
+								   eval_const_expressions_context *context);
+static Node *simplify_safe_cast(SafeTypeCastExpr *stc,
+								eval_const_expressions_context *context);
+static Node *simplify_soft_coercion_mutator(Node *node,
+											eval_const_expressions_context *context);
+static bool contain_soft_failure_walker(Node *node, void *context);
+static bool soft_coercion_unsafe_function(Oid funcid, void *context);
+static bool contain_unfoldable_soft_coercion_walker(Node *node, void *context);
+static Node *substitute_cast_sources_mutator(Node *node, List *args);
+static Const *evaluate_soft_coercion(SafeTypeCastExpr *stc, Expr *castexpr,
+									 List *args);
 static Expr *simplify_function(Oid funcid,
 							   Oid result_type, int32 result_typmod,
 							   Oid result_collid, Oid input_collid, List **args_p,
@@ -1202,6 +1219,8 @@ contain_nonstrict_functions_walker(Node *node, void *context)
 		return true;
 	else if (IsA(node, JsonConstructorExpr))
 		return true;
+	else if (IsA(node, SafeTypeCastExpr))
+		return true;
 	else
 	{
 		/* Check other function-containing nodes */
@@ -1395,6 +1414,8 @@ full_join_expr_nonstrict_walker(Node *node, bool *found_nullable)
 	else if (IsA(node, BooleanTest))
 		return true;
 	else if (IsA(node, JsonConstructorExpr))
+		return true;
+	else if (IsA(node, SafeTypeCastExpr))
 		return true;
 	else
 	{
@@ -3697,6 +3718,8 @@ eval_const_expressions_mutator(Node *node,
 
 				return (Node *) newjce;
 			}
+		case T_SafeTypeCastExpr:
+			return simplify_safe_cast((SafeTypeCastExpr *) node, context);
 		case T_SubPlan:
 		case T_AlternativeSubPlan:
 
@@ -4473,39 +4496,16 @@ eval_const_expressions_mutator(Node *node,
 			}
 		case T_CoerceToDomain:
 			{
-				/*
-				 * If the domain currently has no constraints, we replace the
-				 * CoerceToDomain node with a simple RelabelType, which is
-				 * both far faster to execute and more amenable to later
-				 * optimization.  We must then mark the plan as needing to be
-				 * rebuilt if the domain's constraints change.
-				 *
-				 * Also, in estimation mode, always replace CoerceToDomain
-				 * nodes, effectively assuming that the coercion will succeed.
-				 */
 				CoerceToDomain *cdomain = (CoerceToDomain *) node;
 				CoerceToDomain *newcdomain;
 				Node	   *arg;
+				Node	   *relabel;
 
 				arg = eval_const_expressions_mutator((Node *) cdomain->arg,
 													 context);
-				if (context->estimate ||
-					!DomainHasConstraints(cdomain->resulttype, NULL))
-				{
-					/* Record dependency, if this isn't estimation mode */
-					if (context->root && !context->estimate)
-						record_plan_type_dependency(context->root,
-													cdomain->resulttype);
-
-					/* Generate RelabelType to substitute for CoerceToDomain */
-					return applyRelabelType(arg,
-											cdomain->resulttype,
-											cdomain->resulttypmod,
-											cdomain->resultcollid,
-											cdomain->coercionformat,
-											cdomain->location,
-											true);
-				}
+				relabel = relabel_domain_coercion(cdomain, arg, context);
+				if (relabel)
+					return relabel;
 
 				newcdomain = makeNode(CoerceToDomain);
 				newcdomain->arg = (Expr *) arg;
@@ -5001,37 +5001,10 @@ simplify_function(Oid funcid, Oid result_type, int32 result_typmod,
 
 	if (!newexpr && allow_non_const && OidIsValid(func_form->prosupport))
 	{
-		/*
-		 * Build a SupportRequestSimplify node to pass to the support
-		 * function, pointing to a dummy FuncExpr node containing the
-		 * simplified arg list.  We use this approach to present a uniform
-		 * interface to the support function regardless of how the target
-		 * function is actually being invoked.
-		 */
-		SupportRequestSimplify req;
-		FuncExpr	fexpr;
-
-		fexpr.xpr.type = T_FuncExpr;
-		fexpr.funcid = funcid;
-		fexpr.funcresulttype = result_type;
-		fexpr.funcretset = func_form->proretset;
-		fexpr.funcvariadic = funcvariadic;
-		fexpr.funcformat = COERCE_EXPLICIT_CALL;
-		fexpr.funccollid = result_collid;
-		fexpr.inputcollid = input_collid;
-		fexpr.args = args;
-		fexpr.location = -1;
-
-		req.type = T_SupportRequestSimplify;
-		req.root = context->root;
-		req.fcall = &fexpr;
-
-		newexpr = (Expr *)
-			DatumGetPointer(OidFunctionCall1(func_form->prosupport,
-											 PointerGetDatum(&req)));
-
-		/* catch a possible API misunderstanding */
-		Assert(newexpr != (Expr *) &fexpr);
+		newexpr = call_simplify_support(funcid, func_form,
+										result_type, result_collid,
+										input_collid, args,
+										funcvariadic, context);
 	}
 
 	if (!newexpr && allow_non_const)
@@ -5042,6 +5015,288 @@ simplify_function(Oid funcid, Oid result_type, int32 result_typmod,
 	ReleaseSysCache(func_tuple);
 
 	return newexpr;
+}
+
+/*
+ * Ask a function's support function to simplify a call.  Returns NULL if it
+ * has nothing to offer.
+ */
+static Expr *
+call_simplify_support(Oid funcid, Form_pg_proc func_form,
+					  Oid result_type, Oid result_collid,
+					  Oid input_collid, List *args, bool funcvariadic,
+					  eval_const_expressions_context *context)
+{
+	/*
+	 * Build a SupportRequestSimplify node to pass to the support function,
+	 * pointing to a dummy FuncExpr node containing the simplified arg list.
+	 * We use this approach to present a uniform interface to the support
+	 * function regardless of how the target function is actually being
+	 * invoked.
+	 */
+	SupportRequestSimplify req;
+	FuncExpr	fexpr;
+	Expr	   *newexpr;
+
+	fexpr.xpr.type = T_FuncExpr;
+	fexpr.funcid = funcid;
+	fexpr.funcresulttype = result_type;
+	fexpr.funcretset = func_form->proretset;
+	fexpr.funcvariadic = funcvariadic;
+	fexpr.funcformat = COERCE_EXPLICIT_CALL;
+	fexpr.funccollid = result_collid;
+	fexpr.inputcollid = input_collid;
+	fexpr.args = args;
+	fexpr.location = -1;
+
+	req.type = T_SupportRequestSimplify;
+	req.root = context->root;
+	req.fcall = &fexpr;
+
+	newexpr = (Expr *)
+		DatumGetPointer(OidFunctionCall1(func_form->prosupport,
+										 PointerGetDatum(&req)));
+
+	/* catch a possible API misunderstanding */
+	Assert(newexpr != (Expr *) &fexpr);
+
+	return newexpr;
+}
+
+/*
+ * If the domain currently has no constraints, we replace the CoerceToDomain
+ * node with a simple RelabelType, which is both far faster to execute and
+ * more amenable to later optimization.  We must then mark the plan as needing
+ * to be rebuilt if the domain's constraints change.
+ *
+ * Also, in estimation mode, always replace CoerceToDomain nodes, effectively
+ * assuming that the coercion will succeed.
+ *
+ * "arg" is the simplified argument.  Returns NULL if the node must stay.
+ */
+static Node *
+relabel_domain_coercion(CoerceToDomain *cdomain, Node *arg,
+						eval_const_expressions_context *context)
+{
+	if (!context->estimate &&
+		DomainHasConstraints(cdomain->resulttype, NULL))
+		return NULL;
+
+	/* Record dependency, if this isn't estimation mode */
+	if (context->root && !context->estimate)
+		record_plan_type_dependency(context->root, cdomain->resulttype);
+
+	/* Generate RelabelType to substitute for CoerceToDomain */
+	return applyRelabelType(arg,
+							cdomain->resulttype,
+							cdomain->resulttypmod,
+							cdomain->resultcollid,
+							cdomain->coercionformat,
+							cdomain->location,
+							true);
+}
+
+/*
+ * Simplify CAST(... DEFAULT ... ON CONVERSION ERROR)
+ *
+ * The order matters: the DEFAULT must not be looked at if the conversion is
+ * known to succeed, since evaluating it could throw an error.  If we can't
+ * tell how the conversion ends, the DEFAULT is simplified like a CASE branch,
+ * so an error in a constant subexpression of it is thrown here.
+ */
+static Node *
+simplify_safe_cast(SafeTypeCastExpr *stc,
+				   eval_const_expressions_context *context)
+{
+	SafeTypeCastExpr *newstc;
+	List	   *args = NIL;
+	Node	   *castexpr;
+	Node	   *result = NULL;
+
+	castexpr = simplify_soft_coercion_mutator((Node *) stc->castexpr, context);
+
+	/* Without anything that can fail softly, it's just an ordinary cast */
+	if (!contain_soft_failure_walker(castexpr, NULL))
+	{
+		castexpr = substitute_cast_sources_mutator(castexpr, stc->args);
+		result = eval_const_expressions_mutator(castexpr, context);
+	}
+	else
+	{
+		/* The sources are ordinary expressions */
+		args = (List *) expression_tree_mutator((Node *) stc->args,
+												eval_const_expressions_mutator,
+												context);
+		if (!contain_non_const_walker((Node *) args, NULL) &&
+			!contain_unfoldable_soft_coercion_walker(castexpr, context))
+		{
+			result = (Node *) evaluate_soft_coercion(stc, (Expr *) castexpr,
+													 args);
+			if (result == NULL)
+				result = eval_const_expressions_mutator((Node *) stc->defexpr,
+														context);
+		}
+	}
+
+	/* What replaces the node must look the same from outside */
+	if (result != NULL)
+		return applyRelabelType(result,
+								stc->resulttype,
+								stc->resulttypmod,
+								stc->resultcollid,
+								COERCE_IMPLICIT_CAST,
+								stc->location,
+								true);
+
+	newstc = makeNode(SafeTypeCastExpr);
+	memcpy(newstc, stc, sizeof(SafeTypeCastExpr));
+	newstc->args = args;
+	newstc->castexpr = (Expr *) castexpr;
+	newstc->defexpr = (Expr *)
+		eval_const_expressions_mutator((Node *) stc->defexpr, context);
+	return (Node *) newstc;
+}
+
+/*
+ * Simplify SafeTypeCastExpr.castexpr
+ *
+ * The result still satisfies is_soft_coercion().  Functions are neither
+ * evaluated here, which would throw their errors, nor inlined, which would
+ * lose track of what is part of the conversion.
+ */
+static Node *
+simplify_soft_coercion_mutator(Node *node,
+							   eval_const_expressions_context *context)
+{
+	if (node == NULL)
+		return NULL;
+
+	node = expression_tree_mutator(node, simplify_soft_coercion_mutator,
+								   context);
+
+	switch (nodeTag(node))
+	{
+		case T_RelabelType:
+			{
+				RelabelType *relabel = (RelabelType *) node;
+
+				return applyRelabelType((Node *) relabel->arg,
+										relabel->resulttype,
+										relabel->resulttypmod,
+										relabel->resultcollid,
+										relabel->relabelformat,
+										relabel->location,
+										true);
+			}
+		case T_CollateExpr:
+			{
+				/* as in eval_const_expressions_mutator() */
+				CollateExpr *collate = (CollateExpr *) node;
+
+				return applyRelabelType((Node *) collate->arg,
+										exprType((Node *) collate->arg),
+										exprTypmod((Node *) collate->arg),
+										collate->collOid,
+										COERCE_IMPLICIT_CAST,
+										collate->location,
+										true);
+			}
+		case T_CoerceToDomain:
+			{
+				CoerceToDomain *cdomain = (CoerceToDomain *) node;
+				Node	   *relabel;
+
+				relabel = relabel_domain_coercion(cdomain,
+												  (Node *) cdomain->arg,
+												  context);
+				return relabel ? relabel : node;
+			}
+		case T_FuncExpr:
+			{
+				FuncExpr   *func = (FuncExpr *) node;
+				HeapTuple	func_tuple;
+				Form_pg_proc func_form;
+				Expr	   *simple = NULL;
+				Node	   *culprit;
+
+				/* A support function may tell that the call is a no-op */
+				func_tuple = SearchSysCache1(PROCOID,
+											 ObjectIdGetDatum(func->funcid));
+				if (!HeapTupleIsValid(func_tuple))
+					elog(ERROR, "cache lookup failed for function %u",
+						 func->funcid);
+				func_form = (Form_pg_proc) GETSTRUCT(func_tuple);
+				if (OidIsValid(func_form->prosupport))
+					simple = call_simplify_support(func->funcid, func_form,
+												   func->funcresulttype,
+												   func->funccollid,
+												   func->inputcollid,
+												   func->args,
+												   func->funcvariadic,
+												   context);
+				ReleaseSysCache(func_tuple);
+
+				if (simple && is_soft_coercion((Node *) simple, &culprit))
+					return (Node *) simple;
+				return node;
+			}
+		default:
+			return node;
+	}
+}
+
+/*
+ * Is there anything in castexpr that could report a soft error?
+ *
+ * Constraints of a domain don't count, as violations are always thrown.  If a
+ * node type that can fail is missing here, its DEFAULT is silently ignored.
+ */
+static bool
+contain_soft_failure_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, FuncExpr) || IsA(node, CoerceViaIO))
+		return true;
+	return expression_tree_walker(node, contain_soft_failure_walker, context);
+}
+
+static bool
+soft_coercion_unsafe_function(Oid funcid, void *context)
+{
+	return !ece_function_is_safe(funcid,
+								 (eval_const_expressions_context *) context);
+}
+
+/*
+ * Must castexpr be left to the executor, even if all sources are constant?
+ */
+static bool
+contain_unfoldable_soft_coercion_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	/* never apply a domain's constraints before run time */
+	if (IsA(node, CoerceToDomain))
+		return true;
+	if (check_functions_in_node(node, soft_coercion_unsafe_function, context))
+		return true;
+	return expression_tree_walker(node,
+								  contain_unfoldable_soft_coercion_walker,
+								  context);
+}
+
+/*
+ * Turn a castexpr into an ordinary expression, by putting the sources back.
+ */
+static Node *
+substitute_cast_sources_mutator(Node *node, List *args)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, SafeCastSource))
+		return copyObject(list_nth(args, ((SafeCastSource *) node)->argno));
+	return expression_tree_mutator(node, substitute_cast_sources_mutator, args);
 }
 
 /*
@@ -6256,6 +6511,55 @@ evaluate_expr(Expr *expr, Oid result_type, int32 result_typmod,
 							  resultTypLen,
 							  const_val, const_is_null,
 							  resultTypByVal);
+}
+
+/*
+ * evaluate_soft_coercion: like evaluate_expr, for a SafeTypeCastExpr
+ *
+ * castexpr and args are the simplified fields of stc, and args are all Const.
+ * Returns NULL if the conversion reported an error.
+ */
+static Const *
+evaluate_soft_coercion(SafeTypeCastExpr *stc, Expr *castexpr, List *args)
+{
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	EState	   *estate;
+	ExprState  *exprstate;
+	MemoryContext oldcontext;
+	Datum		value;
+	bool		isnull;
+	int16		typlen;
+	bool		typbyval;
+
+	estate = CreateExecutorState();
+	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
+
+	exprstate = ExecInitSoftCoercion(castexpr, args, &escontext);
+	value = ExecEvalExprSwitchContext(exprstate,
+									  GetPerTupleExprContext(estate),
+									  &isnull);
+
+	MemoryContextSwitchTo(oldcontext);
+
+	if (escontext.error_occurred)
+	{
+		FreeExecutorState(estate);
+		return NULL;
+	}
+
+	/* Copy the result out, detoasting it as evaluate_expr() does */
+	get_typlenbyval(stc->resulttype, &typlen, &typbyval);
+	if (!isnull)
+	{
+		if (typlen == -1)
+			value = PointerGetDatum(PG_DETOAST_DATUM_COPY(value));
+		else
+			value = datumCopy(value, typbyval, typlen);
+	}
+	FreeExecutorState(estate);
+
+	return makeConst(stc->resulttype, stc->resulttypmod, stc->resultcollid,
+					 typlen, value, isnull, typbyval);
 }
 
 

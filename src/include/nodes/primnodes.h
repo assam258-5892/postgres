@@ -765,6 +765,55 @@ typedef enum CoercionForm
 } CoercionForm;
 
 /*
+ * SafeTypeCastExpr -
+ *		CAST(expr AS type DEFAULT defexpr ON CONVERSION ERROR)
+ *
+ * "args" are the source expressions: one, or for CAST(ARRAY[...] AS arraytype
+ * ...) the elements.  They are ordinary expressions, and all are evaluated, in
+ * list order, before castexpr.
+ *
+ * "castexpr" is the tree that CAST(source AS type) would build, with each
+ * source replaced by a SafeCastSource.  If one of its nodes reports a soft
+ * error, the result is "defexpr", which is CAST(defexpr AS type).
+ *
+ * The node types allowed in castexpr are defined by is_soft_coercion().  To
+ * add one, also look at soft_coercion_input(), ExecInitCoercion(), and
+ * contain_soft_failure_walker(), which must know whether it can fail.
+ */
+typedef struct SafeTypeCastExpr
+{
+	Expr		xpr;
+	/* source expressions */
+	List	   *args pg_node_attr(custom_query_jumble);
+	/* conversion, with SafeCastSource leaves */
+	Expr	   *castexpr pg_node_attr(custom_query_jumble);
+	Expr	   *defexpr;		/* result if the conversion fails */
+	Oid			resulttype;		/* target type */
+	/* target typmod */
+	int32		resulttypmod pg_node_attr(query_jumble_ignore);
+	/* OID of collation, or InvalidOid if none */
+	Oid			resultcollid pg_node_attr(query_jumble_ignore);
+	ParseLoc	location;		/* token location, or -1 if unknown */
+} SafeTypeCastExpr;
+
+/*
+ * SafeCastSource - leaf of SafeTypeCastExpr.castexpr, the value of
+ *		args[argno] of the closest enclosing SafeTypeCastExpr
+ *
+ * typeId is UNKNOWNOID for a literal that the target type's input function
+ * rejected during parse analysis.  Its conversion is repeated at run time, and
+ * typeMod is then the typmod to pass to the input function.
+ */
+typedef struct SafeCastSource
+{
+	Expr		xpr;
+	int			argno;			/* index into args, from 0 */
+	Oid			typeId;			/* type of the source */
+	int32		typeMod pg_node_attr(query_jumble_ignore);
+	Oid			collation pg_node_attr(query_jumble_ignore);
+} SafeCastSource;
+
+/*
  * FuncExpr - expression node for a function call
  */
 typedef struct FuncExpr

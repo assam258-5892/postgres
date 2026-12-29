@@ -20,6 +20,7 @@
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "parser/parse_coerce.h"
@@ -52,6 +53,7 @@ static Node *coerce_record_to_complex(ParseState *pstate, Node *node,
 									  int location);
 static bool is_complex_array(Oid typid);
 static bool typeIsOfTypedTable(Oid reltypeId, Oid reloftypeId);
+static bool coercion_function_can_be_soft(Oid funcid);
 
 
 /*
@@ -254,13 +256,8 @@ coerce_type(ParseState *pstate, Node *node,
 		 * tree, because C-string values are not Datums. (XXX This *is*
 		 * possible as of 7.3, do we want to do it?)
 		 */
-		Const	   *con = (Const *) node;
-		Const	   *newcon = makeNode(Const);
 		Oid			baseTypeId;
 		int32		baseTypeMod;
-		int32		inputTypeMod;
-		Type		baseType;
-		ParseCallbackState pcbstate;
 
 		/*
 		 * If the target type is a domain, we want to call its base type's
@@ -273,95 +270,10 @@ coerce_type(ParseState *pstate, Node *node,
 		baseTypeMod = targetTypeMod;
 		baseTypeId = getBaseTypeAndTypmod(targetTypeId, &baseTypeMod);
 
-		/*
-		 * For most types we pass typmod -1 to the input routine, because
-		 * existing input routines follow implicit-coercion semantics for
-		 * length checks, which is not always what we want here.  Any length
-		 * constraint will be applied later by our caller.  An exception
-		 * however is the INTERVAL type, for which we *must* pass the typmod
-		 * or it won't be able to obey the bizarre SQL-spec input rules. (Ugly
-		 * as sin, but so is this part of the spec...)
-		 */
-		if (baseTypeId == INTERVALOID)
-			inputTypeMod = baseTypeMod;
-		else
-			inputTypeMod = -1;
-
-		baseType = typeidType(baseTypeId);
-
-		newcon->consttype = baseTypeId;
-		newcon->consttypmod = inputTypeMod;
-		newcon->constcollid = typeTypeCollation(baseType);
-		newcon->constlen = typeLen(baseType);
-		newcon->constbyval = typeByVal(baseType);
-		newcon->constisnull = con->constisnull;
-
-		/*
-		 * We use the original literal's location regardless of the position
-		 * of the coercion.  This is a change from pre-9.2 behavior, meant to
-		 * simplify life for pg_stat_statements.
-		 */
-		newcon->location = con->location;
-
-		/*
-		 * Set up to point at the constant's text if the input routine throws
-		 * an error.
-		 */
-		setup_parser_errposition_callback(&pcbstate, pstate, con->location);
-
-		/*
-		 * We assume here that UNKNOWN's internal representation is the same
-		 * as CSTRING.
-		 */
-		if (!con->constisnull)
-			newcon->constvalue = stringTypeDatum(baseType,
-												 DatumGetCString(con->constvalue),
-												 inputTypeMod);
-		else
-			newcon->constvalue = stringTypeDatum(baseType,
-												 NULL,
-												 inputTypeMod);
-
-		/*
-		 * If it's a varlena value, force it to be in non-expanded
-		 * (non-toasted) format; this avoids any possible dependency on
-		 * external values and improves consistency of representation.
-		 */
-		if (!con->constisnull && newcon->constlen == -1)
-			newcon->constvalue =
-				PointerGetDatum(PG_DETOAST_DATUM(newcon->constvalue));
-
-#ifdef RANDOMIZE_ALLOCATED_MEMORY
-
-		/*
-		 * For pass-by-reference data types, repeat the conversion to see if
-		 * the input function leaves any uninitialized bytes in the result. We
-		 * can only detect that reliably if RANDOMIZE_ALLOCATED_MEMORY is
-		 * enabled, so we don't bother testing otherwise.  The reason we don't
-		 * want any instability in the input function is that comparison of
-		 * Const nodes relies on bytewise comparison of the datums, so if the
-		 * input function leaves garbage then subexpressions that should be
-		 * identical may not get recognized as such.  See pgsql-hackers
-		 * discussion of 2008-04-04.
-		 */
-		if (!con->constisnull && !newcon->constbyval)
-		{
-			Datum		val2;
-
-			val2 = stringTypeDatum(baseType,
-								   DatumGetCString(con->constvalue),
-								   inputTypeMod);
-			if (newcon->constlen == -1)
-				val2 = PointerGetDatum(PG_DETOAST_DATUM(val2));
-			if (!datumIsEqual(newcon->constvalue, val2, false, newcon->constlen))
-				elog(WARNING, "type %s has unstable input conversion for \"%s\"",
-					 typeTypeName(baseType), DatumGetCString(con->constvalue));
-		}
-#endif
-
-		cancel_parser_errposition_callback(&pcbstate);
-
-		result = (Node *) newcon;
+		result = (Node *) coerce_literal_to_base_type(pstate, (Const *) node,
+													  baseTypeId,
+													  literal_input_typmod(baseTypeId, baseTypeMod),
+													  NULL);
 
 		/* If target is a domain, apply constraints. */
 		if (baseTypeId != targetTypeId)
@@ -370,8 +282,6 @@ coerce_type(ParseState *pstate, Node *node,
 									  targetTypeId,
 									  ccontext, cformat, location,
 									  false);
-
-		ReleaseSysCache(baseType);
 
 		return result;
 	}
@@ -549,6 +459,288 @@ coerce_type(ParseState *pstate, Node *node,
 	elog(ERROR, "failed to find conversion function from %s to %s",
 		 format_type_be(inputTypeId), format_type_be(targetTypeId));
 	return NULL;				/* keep compiler quiet */
+}
+
+
+/*
+ * literal_input_typmod()
+ *		Typmod to pass to the input function for an unknown-type literal.
+ *
+ * For most types we pass typmod -1 to the input routine, because existing
+ * input routines follow implicit-coercion semantics for length checks, which
+ * is not always what we want here.  Any length constraint will be applied
+ * later by our caller.  An exception however is the INTERVAL type, for which
+ * we *must* pass the typmod or it won't be able to obey the bizarre SQL-spec
+ * input rules. (Ugly as sin, but so is this part of the spec...)
+ */
+int32
+literal_input_typmod(Oid baseTypeId, int32 baseTypeMod)
+{
+	return (baseTypeId == INTERVALOID) ? baseTypeMod : -1;
+}
+
+/*
+ * coerce_literal_to_base_type()
+ *		Convert an unknown-type literal to a Const of a non-domain type.
+ *
+ * inputTypeMod is the result of literal_input_typmod().
+ *
+ * If escontext is an ErrorSaveContext and the type's input function reports
+ * an error in it, the result is NULL.
+ */
+Const *
+coerce_literal_to_base_type(ParseState *pstate, Const *con,
+							Oid baseTypeId, int32 inputTypeMod,
+							Node *escontext)
+{
+	Const	   *newcon = makeNode(Const);
+	Type		baseType;
+	ParseCallbackState pcbstate;
+
+	baseType = typeidType(baseTypeId);
+
+	newcon->consttype = baseTypeId;
+	newcon->consttypmod = inputTypeMod;
+	newcon->constcollid = typeTypeCollation(baseType);
+	newcon->constlen = typeLen(baseType);
+	newcon->constbyval = typeByVal(baseType);
+	newcon->constisnull = con->constisnull;
+
+	/*
+	 * We use the original literal's location regardless of the position of
+	 * the coercion.  This is a change from pre-9.2 behavior, meant to
+	 * simplify life for pg_stat_statements.
+	 */
+	newcon->location = con->location;
+
+	/*
+	 * Set up to point at the constant's text if the input routine throws an
+	 * error.
+	 */
+	setup_parser_errposition_callback(&pcbstate, pstate, con->location);
+
+	/*
+	 * We assume here that UNKNOWN's internal representation is the same as
+	 * CSTRING.
+	 */
+	if (!stringTypeDatumSafe(baseType,
+							 con->constisnull ? NULL : DatumGetCString(con->constvalue),
+							 inputTypeMod, escontext,
+							 &newcon->constvalue))
+	{
+		cancel_parser_errposition_callback(&pcbstate);
+		ReleaseSysCache(baseType);
+		return NULL;
+	}
+
+	/*
+	 * If it's a varlena value, force it to be in non-expanded (non-toasted)
+	 * format; this avoids any possible dependency on external values and
+	 * improves consistency of representation.
+	 */
+	if (!con->constisnull && newcon->constlen == -1)
+		newcon->constvalue =
+			PointerGetDatum(PG_DETOAST_DATUM(newcon->constvalue));
+
+#ifdef RANDOMIZE_ALLOCATED_MEMORY
+
+	/*
+	 * For pass-by-reference data types, repeat the conversion to see if the
+	 * input function leaves any uninitialized bytes in the result. We can
+	 * only detect that reliably if RANDOMIZE_ALLOCATED_MEMORY is enabled, so
+	 * we don't bother testing otherwise.  The reason we don't want any
+	 * instability in the input function is that comparison of Const nodes
+	 * relies on bytewise comparison of the datums, so if the input function
+	 * leaves garbage then subexpressions that should be identical may not get
+	 * recognized as such.  See pgsql-hackers discussion of 2008-04-04.
+	 */
+	if (!con->constisnull && !newcon->constbyval)
+	{
+		Datum		val2;
+
+		val2 = stringTypeDatum(baseType,
+							   DatumGetCString(con->constvalue),
+							   inputTypeMod);
+		if (newcon->constlen == -1)
+			val2 = PointerGetDatum(PG_DETOAST_DATUM(val2));
+		if (!datumIsEqual(newcon->constvalue, val2, false, newcon->constlen))
+			elog(WARNING, "type %s has unstable input conversion for \"%s\"",
+				 typeTypeName(baseType), DatumGetCString(con->constvalue));
+	}
+#endif
+
+	cancel_parser_errposition_callback(&pcbstate);
+	ReleaseSysCache(baseType);
+
+	return newcon;
+}
+
+/*
+ * is_soft_coercion()
+ *		Can this tree be the castexpr of a SafeTypeCastExpr?
+ *
+ * This defines the node types that may appear there, and that everything that
+ * can fail because of the converted value must be declared error safe.  If the
+ * answer is no, *culprit is set to the offending node.
+ */
+bool
+is_soft_coercion(Node *node, Node **culprit)
+{
+	/* this could recurse as deeply as ARRAY[] can be nested */
+	check_stack_depth();
+
+	*culprit = node;
+
+	switch (nodeTag(node))
+	{
+		case T_SafeCastSource:
+		case T_CaseTestExpr:	/* in ArrayCoerceExpr.elemexpr */
+			return true;
+
+		case T_ArrayExpr:
+			foreach_ptr(Node, elem, ((ArrayExpr *) node)->elements)
+			{
+				if (!is_soft_coercion(elem, culprit))
+					return false;
+			}
+			return true;
+
+		case T_RelabelType:
+		case T_CollateExpr:
+		case T_CoerceToDomain:
+			break;
+
+		case T_CoerceViaIO:
+			{
+				Oid			typid;
+				Oid			funcid;
+
+				if (!type_input_can_be_soft(((CoerceViaIO *) node)->resulttype,
+											&typid, &funcid))
+					return false;
+				break;
+			}
+
+		case T_ArrayCoerceExpr:
+			if (!is_soft_coercion((Node *) ((ArrayCoerceExpr *) node)->elemexpr,
+								  culprit))
+				return false;
+			break;
+
+		case T_FuncExpr:
+			{
+				FuncExpr   *func = (FuncExpr *) node;
+
+				if (func->args == NIL ||
+					!coercion_function_can_be_soft(func->funcid))
+					return false;
+				for (int i = 1; i < list_length(func->args); i++)
+				{
+					if (!IsA(list_nth(func->args, i), Const))
+						return false;
+				}
+				break;
+			}
+
+		default:
+			return false;
+	}
+
+	/* a node type accepted here must be known there, too */
+	Assert(soft_coercion_input((Expr *) node) != NULL);
+
+	return is_soft_coercion((Node *) *soft_coercion_input((Expr *) node),
+							culprit);
+}
+
+/*
+ * coercion_function_can_be_soft()
+ *		May this function be relied on to report soft errors?
+ *
+ * This is the only place that decides it.
+ */
+static bool
+coercion_function_can_be_soft(Oid funcid)
+{
+	HeapTuple	tp;
+	bool		result;
+
+	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
+	if (!HeapTupleIsValid(tp))
+		elog(ERROR, "cache lookup failed for function %u", funcid);
+	result = ((Form_pg_proc) GETSTRUCT(tp))->proerrorsafe;
+	ReleaseSysCache(tp);
+
+	return result;
+}
+
+/*
+ * type_input_can_be_soft()
+ *		Same for the input function of a type
+ *
+ * The input function of a container type hands its ErrorSaveContext on to the
+ * input functions of the contained types, and that of a range type to the
+ * canonical function, so these must be error safe as well.  If the answer is
+ * no, *badtype and *badfunc are set to the type and its function at fault.
+ */
+bool
+type_input_can_be_soft(Oid typid, Oid *badtype, Oid *badfunc)
+{
+	Oid			typinput;
+	Oid			typioparam;
+	Oid			subtype;
+
+	check_stack_depth();
+
+	getTypeInputInfo(typid, &typinput, &typioparam);
+	*badtype = typid;
+	*badfunc = typinput;
+	if (!coercion_function_can_be_soft(typinput))
+		return false;
+
+	switch (get_typtype(typid))
+	{
+		case TYPTYPE_DOMAIN:
+			subtype = getBaseType(typid);
+			break;
+		case TYPTYPE_RANGE:
+			{
+				TypeCacheEntry *typcache;
+
+				typcache = lookup_type_cache(typid, TYPECACHE_RANGE_INFO);
+				*badfunc = typcache->rng_canonical_finfo.fn_oid;
+				if (OidIsValid(*badfunc) &&
+					!coercion_function_can_be_soft(*badfunc))
+					return false;
+				subtype = typcache->rngelemtype->type_id;
+				break;
+			}
+		case TYPTYPE_MULTIRANGE:
+			subtype = get_multirange_range(typid);
+			break;
+		case TYPTYPE_COMPOSITE:
+			{
+				TupleDesc	tupdesc = lookup_rowtype_tupdesc(typid, -1);
+				bool		result = true;
+
+				for (int i = 0; i < tupdesc->natts && result; i++)
+				{
+					Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+					if (!att->attisdropped)
+						result = type_input_can_be_soft(att->atttypid,
+														badtype, badfunc);
+				}
+				ReleaseTupleDesc(tupdesc);
+				return result;
+			}
+		default:
+			subtype = get_element_type(typid);
+			break;
+	}
+
+	return !OidIsValid(subtype) ||
+		type_input_can_be_soft(subtype, badtype, badfunc);
 }
 
 

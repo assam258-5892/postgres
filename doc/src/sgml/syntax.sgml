@@ -2139,6 +2139,88 @@ CAST ( <replaceable>expression</replaceable> AS <replaceable>type</replaceable> 
      <xref linkend="sql-createcast"/>.
     </para>
    </note>
+
+   <sect3 id="sql-syntax-type-casts-default">
+    <title>Handling Conversion Errors</title>
+
+    <indexterm>
+     <primary>ON CONVERSION ERROR</primary>
+    </indexterm>
+
+    <para>
+     A type cast raises an error if the value cannot be converted to the
+     destination type.  With the <literal>ON CONVERSION ERROR</literal> clause
+     a different result can be specified for that case:
+<synopsis>
+CAST ( <replaceable>expression</replaceable> AS <replaceable>type</replaceable> DEFAULT <replaceable>default_expression</replaceable> ON CONVERSION ERROR )
+CAST ( <replaceable>expression</replaceable> AS <replaceable>type</replaceable> ERROR ON CONVERSION ERROR )
+</synopsis>
+     If the conversion fails in the first form, the result is
+     <replaceable>default_expression</replaceable>, cast to the destination
+     type.  The second form is the same as omitting the clause.  For example:
+<programlisting>
+SELECT CAST('12x' AS integer DEFAULT 0 ON CONVERSION ERROR);
+<lineannotation>Result: </lineannotation><computeroutput>0</computeroutput>
+</programlisting>
+    </para>
+
+    <para>
+     Only errors of the conversion itself are handled:
+
+     <itemizedlist>
+      <listitem>
+       <para>
+        Errors in <replaceable>expression</replaceable> are raised.  It is
+        evaluated completely before the conversion starts, including all
+        elements of an <literal>ARRAY[]</literal> constructor.
+       </para>
+      </listitem>
+
+      <listitem>
+       <para>
+        A value that violates a constraint of a domain has been converted, so
+        that raises an error; use <function>pg_input_is_valid()</function> to
+        test for it beforehand.  If an array has an element that violates a
+        constraint and another one that cannot be converted, the first of them
+        determines the outcome.
+       </para>
+      </listitem>
+     </itemizedlist>
+    </para>
+
+    <para>
+     If the conversion of any element of an array fails, the default is the
+     result as a whole.  A null value is converted to a null value, so it is
+     not replaced by the default.
+    </para>
+
+    <para>
+     <replaceable>default_expression</replaceable> is used only if the
+     conversion fails, but like the branches of a <literal>CASE</literal>
+     expression it can have constant subexpressions that are evaluated earlier,
+     see <xref linkend="syntax-express-eval"/>.
+    </para>
+
+    <para>
+     There must be a cast to the destination type, just as without the
+     <literal>DEFAULT</literal> clause, and all functions that perform the
+     conversion must be declared <literal>ERROR SAFE</literal> (see
+     <xref linkend="sql-createfunction"/>).  That is checked when the
+     expression is parsed, whatever the value is.  The built-in casts and data
+     types are declared so, except for conversions from strings to
+     <type>regtype</type>, <type>regprocedure</type> and
+     <type>regoperator</type>.  Data types and casts of an extension might need
+     <link linkend="sql-alterextension"><command>ALTER EXTENSION ... UPDATE</command></link>
+     first.  Conversions from one row type to another are not supported.
+    </para>
+
+    <para>
+     A parameter symbol such as <literal>$1</literal> of unspecified type is
+     taken to be of type <type>text</type> if used as
+     <replaceable>expression</replaceable>, rather than of the destination
+     type.
+    </para>
+   </sect3>
   </sect2>
 
   <sect2 id="sql-syntax-collate-exprs">

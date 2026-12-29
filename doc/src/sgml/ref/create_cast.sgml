@@ -278,6 +278,11 @@ SELECT CAST ( 2 AS numeric ) + 4.0;
    A cast function written in C should report a value that it cannot convert
    as a soft error, using <function>ereturn()</function>, and be declared
    <literal>ERROR SAFE</literal>; see <xref linkend="sql-createfunction"/>.
+   Only then can the cast be used in
+   <literal>CAST(... DEFAULT ... ON CONVERSION ERROR)</literal>
+   (see <xref linkend="sql-syntax-type-casts-default"/>).  A cast whose
+   function is written in another language is refused there, as such a
+   function cannot be declared <literal>ERROR SAFE</literal>.
   </para>
 
   <para>

@@ -79,6 +79,12 @@ static void _jumbleVariableSetStmt(JumbleState *jstate, Node *node);
 static void _jumbleRangeTblEntry_eref(JumbleState *jstate,
 									  RangeTblEntry *rte,
 									  Alias *expr);
+static void _jumbleSafeTypeCastExpr_args(JumbleState *jstate,
+										 SafeTypeCastExpr *stc,
+										 List *expr);
+static void _jumbleSafeTypeCastExpr_castexpr(JumbleState *jstate,
+											 SafeTypeCastExpr *stc,
+											 Expr *expr);
 
 /*
  * Given a possibly multi-statement source string, confine our attention to the
@@ -772,6 +778,107 @@ _jumbleRangeTblEntry_eref(JumbleState *jstate,
 	 * This includes only the table name, the list of column names is ignored.
 	 */
 	JUMBLE_STRING(aliasname);
+}
+
+/*
+ * Custom query jumble functions for SafeTypeCastExpr.
+ *
+ * An untyped literal is a constant of the target's base type if its
+ * conversion succeeded during parse analysis.  Else it stays as it is, and
+ * castexpr has a CoerceViaIO to convert it at run time.  The query ID must not
+ * depend on the value of the literal, so in the latter case jumble both fields
+ * as if the conversion had succeeded.
+ */
+
+/* Does this node convert an untyped literal? */
+static bool
+is_literal_conversion(Node *node)
+{
+	return IsA(node, CoerceViaIO) &&
+		IsA(((CoerceViaIO *) node)->arg, SafeCastSource) &&
+		((SafeCastSource *) ((CoerceViaIO *) node)->arg)->typeId == UNKNOWNOID;
+}
+
+/* Collect the types that untyped literals are converted to, by argno */
+static bool
+literal_type_walker(Node *node, Oid *typids)
+{
+	if (node == NULL)
+		return false;
+	if (is_literal_conversion(node))
+	{
+		CoerceViaIO *iocoerce = (CoerceViaIO *) node;
+
+		typids[((SafeCastSource *) iocoerce->arg)->argno] = iocoerce->resulttype;
+		return false;
+	}
+	return expression_tree_walker(node, literal_type_walker, typids);
+}
+
+static Node *
+converted_literal_mutator(Node *node, void *context)
+{
+	if (node == NULL)
+		return NULL;
+
+	/* skip the label that shows the typmod applied by the input function */
+	if (IsA(node, RelabelType) &&
+		is_literal_conversion((Node *) ((RelabelType *) node)->arg) &&
+		exprType(node) == exprType((Node *) ((RelabelType *) node)->arg))
+		node = (Node *) ((RelabelType *) node)->arg;
+
+	if (is_literal_conversion(node))
+	{
+		SafeCastSource *leaf;
+
+		leaf = copyObject((SafeCastSource *) ((CoerceViaIO *) node)->arg);
+		leaf->typeId = ((CoerceViaIO *) node)->resulttype;
+		return (Node *) leaf;
+	}
+	return expression_tree_mutator(node, converted_literal_mutator, context);
+}
+
+static void
+_jumbleSafeTypeCastExpr_args(JumbleState *jstate,
+							 SafeTypeCastExpr *stc,
+							 List *expr)
+{
+	Oid		   *typids = NULL;
+
+	foreach_ptr(Node, arg, expr)
+	{
+		if (IsA(arg, Const) && ((Const *) arg)->consttype == UNKNOWNOID)
+		{
+			Const		con = *(Const *) arg;
+
+			/* walk castexpr only once, there can be many literals */
+			if (typids == NULL)
+			{
+				typids = palloc0_array(Oid, list_length(expr));
+				(void) literal_type_walker((Node *) stc->castexpr, typids);
+			}
+			con.consttype = typids[foreach_current_index(arg)];
+			_jumbleNode(jstate, (Node *) &con);
+		}
+		else
+			_jumbleNode(jstate, arg);
+	}
+}
+
+static void
+_jumbleSafeTypeCastExpr_castexpr(JumbleState *jstate,
+								 SafeTypeCastExpr *stc,
+								 Expr *expr)
+{
+	foreach_ptr(Node, arg, stc->args)
+	{
+		if (IsA(arg, Const) && ((Const *) arg)->consttype == UNKNOWNOID)
+		{
+			expr = (Expr *) converted_literal_mutator((Node *) expr, NULL);
+			break;
+		}
+	}
+	_jumbleNode(jstate, (Node *) expr);
 }
 
 /*

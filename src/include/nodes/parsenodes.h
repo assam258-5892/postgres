@@ -402,6 +402,21 @@ typedef struct TypeCast
 } TypeCast;
 
 /*
+ * SafeTypeCast - CAST(arg AS typeName DEFAULT defexpr ON CONVERSION ERROR)
+ *
+ * This is not a variant of TypeCast, so that code that looks for a TypeCast
+ * cannot miss the DEFAULT.
+ */
+typedef struct SafeTypeCast
+{
+	NodeTag		type;
+	Node	   *arg;			/* the expression being casted */
+	TypeName   *typeName;		/* the target type */
+	Node	   *defexpr;		/* the DEFAULT expression */
+	ParseLoc	location;		/* location of CAST */
+} SafeTypeCast;
+
+/*
  * CollateClause - a COLLATE expression
  */
 typedef struct CollateClause

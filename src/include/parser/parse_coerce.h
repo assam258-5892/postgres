@@ -48,6 +48,12 @@ extern bool can_coerce_type(int nargs, const Oid *input_typeids, const Oid *targ
 extern Node *coerce_type(ParseState *pstate, Node *node,
 						 Oid inputTypeId, Oid targetTypeId, int32 targetTypeMod,
 						 CoercionContext ccontext, CoercionForm cformat, int location);
+extern int32 literal_input_typmod(Oid baseTypeId, int32 baseTypeMod);
+extern Const *coerce_literal_to_base_type(ParseState *pstate, Const *con,
+										  Oid baseTypeId, int32 inputTypeMod,
+										  Node *escontext);
+extern bool is_soft_coercion(Node *node, Node **culprit);
+extern bool type_input_can_be_soft(Oid typid, Oid *badtype, Oid *badfunc);
 extern Node *coerce_to_domain(Node *arg, Oid baseTypeId, int32 baseTypeMod,
 							  Oid typeId,
 							  CoercionContext ccontext, CoercionForm cformat, int location,
