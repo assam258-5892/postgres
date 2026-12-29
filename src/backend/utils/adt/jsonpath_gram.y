@@ -20,6 +20,7 @@
 #include "fmgr.h"
 #include "jsonpath_internal.h"
 #include "miscadmin.h"
+#include "nodes/miscnodes.h"
 #include "nodes/pg_list.h"
 #include "regex/regex.h"
 #include "utils/builtins.h"
@@ -28,7 +29,8 @@ static JsonPathParseItem *makeItemType(JsonPathItemType type);
 static JsonPathParseItem *makeItemString(JsonPathString *s);
 static JsonPathParseItem *makeItemVariable(JsonPathString *s);
 static JsonPathParseItem *makeItemKey(JsonPathString *s);
-static JsonPathParseItem *makeItemNumeric(JsonPathString *s);
+static bool makeItemNumeric(JsonPathString *s, JsonPathParseItem **result,
+							struct Node *escontext);
 static JsonPathParseItem *makeItemBool(bool val);
 static JsonPathParseItem *makeItemBinary(JsonPathItemType type,
 										 JsonPathParseItem *la,
@@ -146,8 +148,12 @@ scalar_value:
 	| NULL_P						{ $$ = makeItemString(NULL); }
 	| TRUE_P						{ $$ = makeItemBool(true); }
 	| FALSE_P						{ $$ = makeItemBool(false); }
-	| NUMERIC_P						{ $$ = makeItemNumeric(&$1); }
-	| INT_P							{ $$ = makeItemNumeric(&$1); }
+	| NUMERIC_P
+		{
+			if (!makeItemNumeric(&$1, &$$, escontext))
+				YYABORT;
+		}
+	| uint_elem						{ $$ = $1; }
 	| VARIABLE_P					{ $$ = makeItemVariable(&$1); }
 	;
 
@@ -238,7 +244,12 @@ array_accessor:
 	;
 
 any_level:
-	INT_P							{ $$ = pg_strtoint32($1.val); }
+	INT_P
+		{
+			$$ = pg_strtoint32_safe($1.val, escontext);
+			if (SOFT_ERROR_OCCURRED(escontext))
+				YYABORT;
+		}
 	| LAST_P						{ $$ = -1; }
 	;
 
@@ -293,12 +304,9 @@ accessor_op:
 	;
 
 int_elem:
-	INT_P
-		{ $$ = makeItemNumeric(&$1); }
-	| '+' INT_P %prec UMINUS
-		{ $$ = makeItemUnary(jpiPlus, makeItemNumeric(&$2)); }
-	| '-' INT_P %prec UMINUS
-		{ $$ = makeItemUnary(jpiMinus, makeItemNumeric(&$2)); }
+	uint_elem						{ $$ = $1; }
+	| '+' uint_elem %prec UMINUS	{ $$ = makeItemUnary(jpiPlus, $2); }
+	| '-' uint_elem %prec UMINUS	{ $$ = makeItemUnary(jpiMinus, $2); }
 	;
 
 int_list:
@@ -312,7 +320,11 @@ opt_int_list:
 	;
 
 uint_elem:
-	INT_P							{ $$ = makeItemNumeric(&$1); }
+	INT_P
+		{
+			if (!makeItemNumeric(&$1, &$$, escontext))
+				YYABORT;
+		}
 	;
 
 opt_uint_arg:
@@ -467,19 +479,22 @@ makeItemKey(JsonPathString *s)
 	return v;
 }
 
-static JsonPathParseItem *
-makeItemNumeric(JsonPathString *s)
+static bool
+makeItemNumeric(JsonPathString *s, JsonPathParseItem **result,
+				struct Node *escontext)
 {
 	JsonPathParseItem *v;
+	Datum		num;
+
+	if (!DirectInputFunctionCallSafe(numeric_in, s->val, InvalidOid, -1,
+									 escontext, &num))
+		return false;
 
 	v = makeItemType(jpiNumeric);
-	v->value.numeric =
-		DatumGetNumeric(DirectFunctionCall3(numeric_in,
-											CStringGetDatum(s->val),
-											ObjectIdGetDatum(InvalidOid),
-											Int32GetDatum(-1)));
+	v->value.numeric = DatumGetNumeric(num);
 
-	return v;
+	*result = v;
+	return true;
 }
 
 static JsonPathParseItem *
@@ -599,6 +614,10 @@ makeItemLikeRegex(JsonPathParseItem *expr, JsonPathString *pattern,
 	JsonPathParseItem *v = makeItemType(jpiLikeRegex);
 	int			i;
 	int			cflags;
+
+	/* a reduction can follow an error in the lookahead token; that one wins */
+	if (SOFT_ERROR_OCCURRED(escontext))
+		return false;
 
 	v->value.like_regex.expr = expr;
 	v->value.like_regex.pattern = pattern->val;

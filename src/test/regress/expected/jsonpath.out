@@ -1480,3 +1480,10 @@ FROM unnest(ARRAY['$ ? (@ like_regex "pattern" flag "smixq")'::text,
  1a                                        | f  | 42601          | trailing junk after numeric literal at or near "1a" of jsonpath input |                                                          | 
 (5 rows)
 
+-- an unterminated string is reported rather than the regular expression
+SELECT * FROM pg_input_error_info('$ ? (@ like_regex "(" "abc)', 'jsonpath');
+                       message                       | detail | hint | sql_error_code 
+-----------------------------------------------------+--------+------+----------------
+ unterminated quoted string at end of jsonpath input |        |      | 42601
+(1 row)
+

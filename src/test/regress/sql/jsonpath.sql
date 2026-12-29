@@ -306,3 +306,6 @@ FROM unnest(ARRAY['$ ? (@ like_regex "pattern" flag "smixq")'::text,
                   '00',
                   '1a']) str,
      LATERAL pg_input_error_info(str, 'jsonpath') as errinfo;
+
+-- an unterminated string is reported rather than the regular expression
+SELECT * FROM pg_input_error_info('$ ? (@ like_regex "(" "abc)', 'jsonpath');

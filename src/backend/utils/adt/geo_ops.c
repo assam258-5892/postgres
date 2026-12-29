@@ -84,10 +84,14 @@ static inline void point_div_point(Point *result, Point *pt1, Point *pt2);
 static inline bool point_eq_point(Point *pt1, Point *pt2);
 static inline float8 point_dt(Point *pt1, Point *pt2, Node *escontext);
 static inline float8 point_sl(Point *pt1, Point *pt2);
+pg_nodiscard static bool point_sl_safe(Point *pt1, Point *pt2, float8 *result,
+									   Node *escontext);
 static int	point_inside(Point *p, int npts, Point *plist);
 
 /* Routines for lines */
 static inline void line_construct(LINE *result, Point *pt, float8 m);
+pg_nodiscard static bool line_construct_safe(LINE *result, Point *pt, float8 m,
+											 Node *escontext);
 static inline float8 line_sl(LINE *line);
 static inline float8 line_invsl(LINE *line);
 static bool line_interpt_line(Point *result, LINE *l1, LINE *l2);
@@ -1028,6 +1032,7 @@ line_in(PG_FUNCTION_ARGS)
 	Node	   *escontext = fcinfo->context;
 	LINE	   *line = palloc_object(LINE);
 	LSEG		lseg;
+	float8		slope;
 	bool		isopen;
 	char	   *s;
 
@@ -1053,12 +1058,9 @@ line_in(PG_FUNCTION_ARGS)
 					(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
 					 errmsg("invalid line specification: must be two distinct points")));
 
-		/*
-		 * XXX lseg_sl() and line_construct() can throw overflow/underflow
-		 * errors.  Eventually we should allow those to be soft, but the
-		 * notational pain seems to outweigh the value for now.
-		 */
-		line_construct(line, &lseg.p[0], lseg_sl(&lseg));
+		if (!point_sl_safe(&lseg.p[0], &lseg.p[1], &slope, escontext) ||
+			!line_construct_safe(line, &lseg.p[0], slope, escontext))
+			PG_RETURN_SOFT_ERROR();
 	}
 
 	PG_RETURN_LINE_P(line);
@@ -1128,6 +1130,16 @@ line_send(PG_FUNCTION_ARGS)
 static inline void
 line_construct(LINE *result, Point *pt, float8 m)
 {
+	if (!line_construct_safe(result, pt, m, NULL))
+		elog(ERROR, "unexpected soft error");
+}
+
+/*
+ * As above, but return false after a soft error (overflow or underflow)
+ */
+static bool
+line_construct_safe(LINE *result, Point *pt, float8 m, Node *escontext)
+{
 	if (isinf(m))
 	{
 		/* vertical - use "x = C" */
@@ -1145,13 +1157,24 @@ line_construct(LINE *result, Point *pt, float8 m)
 	else
 	{
 		/* use "mx - y + yinter = 0" */
+		float8		c;
+
+		c = float8_mul_safe(m, pt->x, escontext);
+		if (SOFT_ERROR_OCCURRED(escontext))
+			return false;
+		c = float8_mi_safe(pt->y, c, escontext);
+		if (SOFT_ERROR_OCCURRED(escontext))
+			return false;
+
 		result->A = m;
 		result->B = -1.0;
-		result->C = float8_mi(pt->y, float8_mul(m, pt->x));
+		result->C = c;
 		/* on some platforms, the preceding expression tends to produce -0 */
 		if (result->C == 0.0)
 			result->C = 0.0;
 	}
+
+	return true;
 }
 
 /*
@@ -2084,11 +2107,42 @@ point_slope(PG_FUNCTION_ARGS)
 static inline float8
 point_sl(Point *pt1, Point *pt2)
 {
+	float8		result;
+
+	if (!point_sl_safe(pt1, pt2, &result, NULL))
+		elog(ERROR, "unexpected soft error");
+	return result;
+}
+
+/*
+ * As above, but return false after a soft error (overflow or underflow)
+ */
+static bool
+point_sl_safe(Point *pt1, Point *pt2, float8 *result, Node *escontext)
+{
 	if (FPeq(pt1->x, pt2->x))
-		return get_float8_infinity();
-	if (FPeq(pt1->y, pt2->y))
-		return 0.0;
-	return float8_div(float8_mi(pt1->y, pt2->y), float8_mi(pt1->x, pt2->x));
+		*result = get_float8_infinity();
+	else if (FPeq(pt1->y, pt2->y))
+		*result = 0.0;
+	else
+	{
+		float8		dx;
+		float8		dy;
+		float8		slope;
+
+		dy = float8_mi_safe(pt1->y, pt2->y, escontext);
+		if (SOFT_ERROR_OCCURRED(escontext))
+			return false;
+		dx = float8_mi_safe(pt1->x, pt2->x, escontext);
+		if (SOFT_ERROR_OCCURRED(escontext))
+			return false;
+		slope = float8_div_safe(dy, dx, escontext);
+		if (SOFT_ERROR_OCCURRED(escontext))
+			return false;
+		*result = slope;
+	}
+
+	return true;
 }
 
 
