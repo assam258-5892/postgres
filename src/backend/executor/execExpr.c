@@ -74,6 +74,13 @@ static void ExecInitExprRec(Expr *node, ExprState *state,
 static void ExecInitFunc(ExprEvalStep *scratch, Expr *node, List *args,
 						 Oid funcid, Oid inputcollid,
 						 ExprState *state);
+static void ExecInitIOCoerceStep(ExprEvalStep *scratch, CoerceViaIO *iocoerce,
+								 ErrorSaveContext *escontext);
+static void ExecInitArrayCoerceStep(ExprEvalStep *scratch,
+									ArrayCoerceExpr *acoerce,
+									ExprState *state);
+static void ExecInitArrayExpr(ExprEvalStep *scratch, ArrayExpr *arrayexpr,
+							  ExprState *state);
 static void ExecInitSubPlanExpr(SubPlan *subplan,
 								ExprState *state,
 								Datum *resv, bool *resnull);
@@ -1619,63 +1626,11 @@ ExecInitExprRec(Expr *node, ExprState *state,
 		case T_CoerceViaIO:
 			{
 				CoerceViaIO *iocoerce = (CoerceViaIO *) node;
-				Oid			iofunc;
-				bool		typisvarlena;
-				Oid			typioparam;
-				FunctionCallInfo fcinfo_in;
 
 				/* evaluate argument into step's result area */
 				ExecInitExprRec(iocoerce->arg, state, resv, resnull);
 
-				/*
-				 * Prepare both output and input function calls, to be
-				 * evaluated inside a single evaluation step for speed - this
-				 * can be a very common operation.
-				 *
-				 * We don't check permissions here as a type's input/output
-				 * function are assumed to be executable by everyone.
-				 */
-				if (state->escontext == NULL)
-					scratch.opcode = EEOP_IOCOERCE;
-				else
-					scratch.opcode = EEOP_IOCOERCE_SAFE;
-
-				/* lookup the source type's output function */
-				scratch.d.iocoerce.finfo_out = palloc0_object(FmgrInfo);
-				scratch.d.iocoerce.fcinfo_data_out = palloc0(SizeForFunctionCallInfo(1));
-
-				getTypeOutputInfo(exprType((Node *) iocoerce->arg),
-								  &iofunc, &typisvarlena);
-				fmgr_info(iofunc, scratch.d.iocoerce.finfo_out);
-				fmgr_info_set_expr((Node *) node, scratch.d.iocoerce.finfo_out);
-				InitFunctionCallInfoData(*scratch.d.iocoerce.fcinfo_data_out,
-										 scratch.d.iocoerce.finfo_out,
-										 1, InvalidOid, NULL, NULL);
-
-				/* lookup the result type's input function */
-				scratch.d.iocoerce.finfo_in = palloc0_object(FmgrInfo);
-				scratch.d.iocoerce.fcinfo_data_in = palloc0(SizeForFunctionCallInfo(3));
-
-				getTypeInputInfo(iocoerce->resulttype,
-								 &iofunc, &typioparam);
-				fmgr_info(iofunc, scratch.d.iocoerce.finfo_in);
-				fmgr_info_set_expr((Node *) node, scratch.d.iocoerce.finfo_in);
-				InitFunctionCallInfoData(*scratch.d.iocoerce.fcinfo_data_in,
-										 scratch.d.iocoerce.finfo_in,
-										 3, InvalidOid, NULL, NULL);
-
-				/*
-				 * We can preload the second and third arguments for the input
-				 * function, since they're constants.
-				 */
-				fcinfo_in = scratch.d.iocoerce.fcinfo_data_in;
-				fcinfo_in->args[1].value = ObjectIdGetDatum(typioparam);
-				fcinfo_in->args[1].isnull = false;
-				fcinfo_in->args[2].value = Int32GetDatum(-1);
-				fcinfo_in->args[2].isnull = false;
-
-				fcinfo_in->context = (Node *) state->escontext;
-
+				ExecInitIOCoerceStep(&scratch, iocoerce, state->escontext);
 				ExprEvalPushStep(state, &scratch);
 				break;
 			}
@@ -1683,65 +1638,11 @@ ExecInitExprRec(Expr *node, ExprState *state,
 		case T_ArrayCoerceExpr:
 			{
 				ArrayCoerceExpr *acoerce = (ArrayCoerceExpr *) node;
-				Oid			resultelemtype;
-				ExprState  *elemstate;
 
 				/* evaluate argument into step's result area */
 				ExecInitExprRec(acoerce->arg, state, resv, resnull);
 
-				resultelemtype = get_element_type(acoerce->resulttype);
-				if (!OidIsValid(resultelemtype))
-					ereport(ERROR,
-							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-							 errmsg("target type is not an array")));
-
-				/*
-				 * Construct a sub-expression for the per-element expression;
-				 * but don't ready it until after we check it for triviality.
-				 * We assume it hasn't any Var references, but does have a
-				 * CaseTestExpr representing the source array element values.
-				 */
-				elemstate = makeNode(ExprState);
-				elemstate->expr = acoerce->elemexpr;
-				elemstate->parent = state->parent;
-				elemstate->ext_params = state->ext_params;
-
-				elemstate->innermost_caseval = palloc_object(Datum);
-				elemstate->innermost_casenull = palloc_object(bool);
-
-				ExecInitExprRec(acoerce->elemexpr, elemstate,
-								&elemstate->resvalue, &elemstate->resnull);
-
-				if (elemstate->steps_len == 1 &&
-					elemstate->steps[0].opcode == EEOP_CASE_TESTVAL)
-				{
-					/* Trivial, so we need no per-element work at runtime */
-					elemstate = NULL;
-				}
-				else
-				{
-					/* Not trivial, so append a DONE step */
-					scratch.opcode = EEOP_DONE_RETURN;
-					ExprEvalPushStep(elemstate, &scratch);
-					/* and ready the subexpression */
-					ExecReadyExpr(elemstate);
-				}
-
-				scratch.opcode = EEOP_ARRAYCOERCE;
-				scratch.d.arraycoerce.elemexprstate = elemstate;
-				scratch.d.arraycoerce.resultelemtype = resultelemtype;
-
-				if (elemstate)
-				{
-					/* Set up workspace for array_map */
-					scratch.d.arraycoerce.amstate = palloc0_object(ArrayMapState);
-				}
-				else
-				{
-					/* Don't need workspace if there's no subexpression */
-					scratch.d.arraycoerce.amstate = NULL;
-				}
-
+				ExecInitArrayCoerceStep(&scratch, acoerce, state);
 				ExprEvalPushStep(state, &scratch);
 				break;
 			}
@@ -1925,43 +1826,9 @@ ExecInitExprRec(Expr *node, ExprState *state,
 		case T_ArrayExpr:
 			{
 				ArrayExpr  *arrayexpr = (ArrayExpr *) node;
-				int			nelems = list_length(arrayexpr->elements);
-				ListCell   *lc;
-				int			elemoff;
 
-				/*
-				 * Evaluate by computing each element, and then forming the
-				 * array.  Elements are computed into scratch arrays
-				 * associated with the ARRAYEXPR step.
-				 */
-				scratch.opcode = EEOP_ARRAYEXPR;
-				scratch.d.arrayexpr.elemvalues =
-					palloc_array(Datum, nelems);
-				scratch.d.arrayexpr.elemnulls =
-					palloc_array(bool, nelems);
-				scratch.d.arrayexpr.nelems = nelems;
-
-				/* fill remaining fields of step */
-				scratch.d.arrayexpr.multidims = arrayexpr->multidims;
-				scratch.d.arrayexpr.elemtype = arrayexpr->element_typeid;
-
-				/* do one-time catalog lookup for type info */
-				get_typlenbyvalalign(arrayexpr->element_typeid,
-									 &scratch.d.arrayexpr.elemlength,
-									 &scratch.d.arrayexpr.elembyval,
-									 &scratch.d.arrayexpr.elemalign);
-
-				/* prepare to evaluate all arguments */
-				elemoff = 0;
-				foreach(lc, arrayexpr->elements)
-				{
-					Expr	   *e = (Expr *) lfirst(lc);
-
-					ExecInitExprRec(e, state,
-									&scratch.d.arrayexpr.elemvalues[elemoff],
-									&scratch.d.arrayexpr.elemnulls[elemoff]);
-					elemoff++;
-				}
+				/* evaluate the elements */
+				ExecInitArrayExpr(&scratch, arrayexpr, state);
 
 				/* and then collect all into an array */
 				ExprEvalPushStep(state, &scratch);
@@ -2805,6 +2672,184 @@ ExecInitFunc(ExprEvalStep *scratch, Expr *node, List *args, Oid funcid,
 			scratch->opcode = EEOP_FUNCEXPR_STRICT_FUSAGE;
 		else
 			scratch->opcode = EEOP_FUNCEXPR_FUSAGE;
+	}
+}
+
+/*
+ * Set up *scratch for a CoerceViaIO whose argument has been compiled already.
+ * It is not pushed here.
+ *
+ * With an escontext, the input function reports its errors there.
+ */
+static void
+ExecInitIOCoerceStep(ExprEvalStep *scratch, CoerceViaIO *iocoerce,
+					 ErrorSaveContext *escontext)
+{
+	Oid			iofunc;
+	bool		typisvarlena;
+	Oid			typioparam;
+	FunctionCallInfo fcinfo_in;
+
+	/*
+	 * Prepare both output and input function calls, to be evaluated inside a
+	 * single evaluation step for speed - this can be a very common operation.
+	 *
+	 * We don't check permissions here as a type's input/output function are
+	 * assumed to be executable by everyone.
+	 */
+	if (escontext == NULL)
+		scratch->opcode = EEOP_IOCOERCE;
+	else
+		scratch->opcode = EEOP_IOCOERCE_SAFE;
+
+	/* lookup the source type's output function */
+	scratch->d.iocoerce.finfo_out = palloc0_object(FmgrInfo);
+	scratch->d.iocoerce.fcinfo_data_out = palloc0(SizeForFunctionCallInfo(1));
+
+	getTypeOutputInfo(exprType((Node *) iocoerce->arg),
+					  &iofunc, &typisvarlena);
+	fmgr_info(iofunc, scratch->d.iocoerce.finfo_out);
+	fmgr_info_set_expr((Node *) iocoerce, scratch->d.iocoerce.finfo_out);
+	InitFunctionCallInfoData(*scratch->d.iocoerce.fcinfo_data_out,
+							 scratch->d.iocoerce.finfo_out,
+							 1, InvalidOid, NULL, NULL);
+
+	/* lookup the result type's input function */
+	scratch->d.iocoerce.finfo_in = palloc0_object(FmgrInfo);
+	scratch->d.iocoerce.fcinfo_data_in = palloc0(SizeForFunctionCallInfo(3));
+
+	getTypeInputInfo(iocoerce->resulttype,
+					 &iofunc, &typioparam);
+	fmgr_info(iofunc, scratch->d.iocoerce.finfo_in);
+	fmgr_info_set_expr((Node *) iocoerce, scratch->d.iocoerce.finfo_in);
+	InitFunctionCallInfoData(*scratch->d.iocoerce.fcinfo_data_in,
+							 scratch->d.iocoerce.finfo_in,
+							 3, InvalidOid, NULL, NULL);
+
+	/*
+	 * We can preload the second and third arguments for the input function,
+	 * since they're constants.
+	 */
+	fcinfo_in = scratch->d.iocoerce.fcinfo_data_in;
+	fcinfo_in->args[1].value = ObjectIdGetDatum(typioparam);
+	fcinfo_in->args[1].isnull = false;
+	fcinfo_in->args[2].value = Int32GetDatum(-1);
+	fcinfo_in->args[2].isnull = false;
+
+	fcinfo_in->context = (Node *) escontext;
+}
+
+/*
+ * Set up *scratch for an ArrayCoerceExpr whose argument has been compiled
+ * already.  It is not pushed here.
+ */
+static void
+ExecInitArrayCoerceStep(ExprEvalStep *scratch, ArrayCoerceExpr *acoerce,
+						ExprState *state)
+{
+	Oid			resultelemtype;
+	ExprState  *elemstate;
+
+	resultelemtype = get_element_type(acoerce->resulttype);
+	if (!OidIsValid(resultelemtype))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("target type is not an array")));
+
+	/*
+	 * Construct a sub-expression for the per-element expression; but don't
+	 * ready it until after we check it for triviality. We assume it hasn't
+	 * any Var references, but does have a CaseTestExpr representing the
+	 * source array element values.
+	 */
+	elemstate = makeNode(ExprState);
+	elemstate->expr = acoerce->elemexpr;
+	elemstate->parent = state->parent;
+	elemstate->ext_params = state->ext_params;
+
+	elemstate->innermost_caseval = palloc_object(Datum);
+	elemstate->innermost_casenull = palloc_object(bool);
+
+	ExecInitExprRec(acoerce->elemexpr, elemstate,
+					&elemstate->resvalue, &elemstate->resnull);
+
+	if (elemstate->steps_len == 1 &&
+		elemstate->steps[0].opcode == EEOP_CASE_TESTVAL)
+	{
+		/* Trivial, so we need no per-element work at runtime */
+		elemstate = NULL;
+	}
+	else
+	{
+		ExprEvalStep done = {0};
+
+		/* Not trivial, so append a DONE step */
+		done.opcode = EEOP_DONE_RETURN;
+		ExprEvalPushStep(elemstate, &done);
+		/* and ready the subexpression */
+		ExecReadyExpr(elemstate);
+	}
+
+	scratch->opcode = EEOP_ARRAYCOERCE;
+	scratch->d.arraycoerce.elemexprstate = elemstate;
+	scratch->d.arraycoerce.resultelemtype = resultelemtype;
+
+	if (elemstate)
+	{
+		/* Set up workspace for array_map */
+		scratch->d.arraycoerce.amstate = palloc0_object(ArrayMapState);
+	}
+	else
+	{
+		/* Don't need workspace if there's no subexpression */
+		scratch->d.arraycoerce.amstate = NULL;
+	}
+}
+
+/*
+ * Append the steps that evaluate the elements of an ArrayExpr, and set up
+ * *scratch to build the array.  It is not pushed here.
+ */
+static void
+ExecInitArrayExpr(ExprEvalStep *scratch, ArrayExpr *arrayexpr,
+				  ExprState *state)
+{
+	int			nelems = list_length(arrayexpr->elements);
+	ListCell   *lc;
+	int			elemoff;
+
+	/*
+	 * Evaluate by computing each element, and then forming the array.
+	 * Elements are computed into scratch arrays associated with the ARRAYEXPR
+	 * step.
+	 */
+	scratch->opcode = EEOP_ARRAYEXPR;
+	scratch->d.arrayexpr.elemvalues =
+		palloc_array(Datum, nelems);
+	scratch->d.arrayexpr.elemnulls =
+		palloc_array(bool, nelems);
+	scratch->d.arrayexpr.nelems = nelems;
+
+	/* fill remaining fields of step */
+	scratch->d.arrayexpr.multidims = arrayexpr->multidims;
+	scratch->d.arrayexpr.elemtype = arrayexpr->element_typeid;
+
+	/* do one-time catalog lookup for type info */
+	get_typlenbyvalalign(arrayexpr->element_typeid,
+						 &scratch->d.arrayexpr.elemlength,
+						 &scratch->d.arrayexpr.elembyval,
+						 &scratch->d.arrayexpr.elemalign);
+
+	/* prepare to evaluate all arguments */
+	elemoff = 0;
+	foreach(lc, arrayexpr->elements)
+	{
+		Expr	   *e = (Expr *) lfirst(lc);
+
+		ExecInitExprRec(e, state,
+						&scratch->d.arrayexpr.elemvalues[elemoff],
+						&scratch->d.arrayexpr.elemnulls[elemoff]);
+		elemoff++;
 	}
 }
 
