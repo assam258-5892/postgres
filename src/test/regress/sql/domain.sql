@@ -98,6 +98,48 @@ select * from pg_input_error_info('0.01', 'weirdfloat');
 -- We currently can't trap errors raised in the CHECK expression itself
 select * from pg_input_error_info('0', 'weirdfloat');
 
+-- Constraint violations are found in nested types, too
+create domain smallposint positiveint check(value < 100);
+create domain nnint int4 not null;
+create type posrange as range (subtype = positiveint,
+                               multirange_type_name = posmultirange);
+create type poscomp as (a text, b smallposint, c nnint);
+create domain dposcomp as poscomp check((value).a <> 'bad');
+select v, t, pg_input_is_valid(v, t), i.message, i.sql_error_code
+from (values
+  ('100', 'smallposint'),
+  ('-1', 'smallposint'),
+  ('{1,-1}', 'positiveint[]'),
+  ('{1,junk}', 'positiveint[]'),
+  ('{1,null}', 'nnint[]'),
+  ('[-1,5)', 'posrange'),
+  ('{[1,2),[-1,5)}', 'posmultirange'),
+  ('(x,100,1)', 'poscomp'),
+  ('(x,1,)', 'poscomp'),
+  ('(x,1,1)', 'poscomp'),
+  ('(bad,1,1)', 'dposcomp'),
+  ('(x,100,1)', 'dposcomp'),
+  ('{"(x,1,1)","(x,-1,1)"}', 'dposcomp[]')) as x(v, t),
+  lateral pg_input_error_info(v, t) i;
+select v, jsonb_populate_record_valid(null::dposcomp, v)
+from (values
+  (jsonb '{"a": "x", "b": 1, "c": 1}'),
+  ('{"a": "bad", "b": 1, "c": 1}'),
+  ('{"a": "x", "b": 100, "c": 1}'),
+  ('{"a": "x", "b": 1, "c": null}'),
+  ('{"a": "x", "b": "junk", "c": 1}')) as x(v);
+
+-- JSON_QUERY() handles conversion errors, but throws constraint violations
+select json_query(jsonb '{"a": "x", "b": "junk", "c": 1}', '$'
+                  returning poscomp);
+select json_query(jsonb '{"a": "x", "b": 100, "c": 1}', '$'
+                  returning poscomp);
+select json_query(jsonb '[1, -1]', '$' returning positiveint[]
+                  empty array on error);
+
+drop domain dposcomp;
+drop type poscomp, posrange;
+drop domain nnint, smallposint;
 drop domain positiveint;
 drop domain weirdfloat;
 

@@ -2704,6 +2704,11 @@ acl      | {postgres=arwdDxtm/postgres,foo=r/postgres}
         input for the specified data type, returning true or false.
        </para>
        <para>
+        A value that violates a constraint of a domain is not valid input for
+        that domain.  However, an error raised while evaluating
+        a <literal>CHECK</literal> expression aborts the transaction.
+       </para>
+       <para>
         This function will only work as desired if the data type's input
         function has been updated to report invalid input as
         a <quote>soft</quote> error.  Otherwise, invalid input will abort

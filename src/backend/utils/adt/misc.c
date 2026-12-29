@@ -670,6 +670,9 @@ pg_input_is_valid(PG_FUNCTION_ARGS)
 	text	   *typname = PG_GETARG_TEXT_PP(1);
 	ErrorSaveContext escontext = {T_ErrorSaveContext};
 
+	/* A value that violates a domain constraint is not valid, either */
+	escontext.constraints_wanted = true;
+
 	PG_RETURN_BOOL(pg_input_is_valid_common(fcinfo, txt, typname,
 											&escontext));
 }
@@ -696,8 +699,9 @@ pg_input_error_info(PG_FUNCTION_ARGS)
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "return type must be a row type");
 
-	/* Enable details_wanted */
+	/* We want the details, and domain constraint violations too */
 	escontext.details_wanted = true;
+	escontext.constraints_wanted = true;
 
 	if (pg_input_is_valid_common(fcinfo, txt, typname,
 								 &escontext))

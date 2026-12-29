@@ -34,6 +34,7 @@
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
 #include "lib/stringinfo.h"
+#include "nodes/miscnodes.h"
 #include "utils/builtins.h"
 #include "utils/expandeddatum.h"
 #include "utils/lsyscache.h"
@@ -130,9 +131,10 @@ domain_state_setup(Oid domainType, bool binary, MemoryContext mcxt)
  * execExpr*.c, but we execute each constraint separately, rather than
  * compiling them in-line within a larger expression.
  *
- * If escontext points to an ErrorSaveContext, any failures are reported
- * there, otherwise they are ereport'ed.  Note that we do not attempt to do
- * soft reporting of errors raised during execution of CHECK constraints.
+ * If escontext points to an ErrorSaveContext with constraints_wanted set, any
+ * failures are reported there, otherwise they are ereport'ed.  Note that we do
+ * not attempt to do soft reporting of errors raised during execution of CHECK
+ * constraints.
  */
 static void
 domain_check_input(Datum value, bool isnull, DomainIOData *my_extra,
@@ -140,6 +142,11 @@ domain_check_input(Datum value, bool isnull, DomainIOData *my_extra,
 {
 	ExprContext *econtext = my_extra->econtext;
 	ListCell   *l;
+
+	/* Violations are soft only for callers that asked for them */
+	if (escontext && IsA(escontext, ErrorSaveContext) &&
+		!((ErrorSaveContext *) escontext)->constraints_wanted)
+		escontext = NULL;
 
 	/* Make sure we have up-to-date constraints */
 	UpdateDomainConstraintRef(&my_extra->constraint_ref);
@@ -350,7 +357,12 @@ domain_check(Datum value, bool isnull, Oid domainType,
 								 NULL);
 }
 
-/* Error-safe variant of domain_check(). */
+/*
+ * Error-safe variant of domain_check().
+ *
+ * This differs from domain_check() only if escontext points to an
+ * ErrorSaveContext with constraints_wanted set.
+ */
 bool
 domain_check_safe(Datum value, bool isnull, Oid domainType,
 				  void **extra, MemoryContext mcxt,
@@ -364,8 +376,8 @@ domain_check_safe(Datum value, bool isnull, Oid domainType,
  * domain_check_internal
  * 		Workhorse for domain_check() and domain_check_safe()
  *
- * Returns false if an error occurred in domain_check_input() and 'escontext'
- * points to an ErrorSaveContext, true otherwise.
+ * Returns false if domain_check_input() reported a violation in 'escontext',
+ * true otherwise.
  */
 static bool
 domain_check_internal(Datum value, bool isnull, Oid domainType,

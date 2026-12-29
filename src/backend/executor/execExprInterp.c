@@ -5217,18 +5217,12 @@ ExecEvalJsonCoercion(ExprState *state, ExprEvalStep *op,
 		if (op->d.jsonexpr_coercion.exists_cast_to_int)
 		{
 			/* Check domain constraints if any. */
-			if (op->d.jsonexpr_coercion.exists_check_domain &&
-				!domain_check_safe(*op->resvalue, *op->resnull,
-								   op->d.jsonexpr_coercion.targettype,
-								   &op->d.jsonexpr_coercion.json_coercion_cache,
-								   econtext->ecxt_per_query_memory,
-								   (Node *) escontext))
-			{
-				*op->resnull = true;
-				*op->resvalue = (Datum) 0;
-			}
-			else
-				*op->resvalue = DirectFunctionCall1(bool_int4, *op->resvalue);
+			if (op->d.jsonexpr_coercion.exists_check_domain)
+				domain_check(*op->resvalue, *op->resnull,
+							 op->d.jsonexpr_coercion.targettype,
+							 &op->d.jsonexpr_coercion.json_coercion_cache,
+							 econtext->ecxt_per_query_memory);
+			*op->resvalue = DirectFunctionCall1(bool_int4, *op->resvalue);
 			return;
 		}
 

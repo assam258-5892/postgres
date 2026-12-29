@@ -1072,9 +1072,11 @@ array_in_safe(FmgrInfo *array_in, const char *s, Oid typid, int32 typmod,
 	Datum		result;
 	int			ndim;
 
+	/* old statistics can contain values that a domain no longer allows */
 	ErrorSaveContext escontext = {
 		.type = T_ErrorSaveContext,
-		.details_wanted = true
+		.details_wanted = true,
+		.constraints_wanted = true
 	};
 
 	*ok = false;

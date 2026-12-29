@@ -1314,7 +1314,8 @@ array w/o UK? | t
         Function for testing <function>jsonb_populate_record</function>.  Returns
         <literal>true</literal> if the input <function>jsonb_populate_record</function>
         would finish without an error for the given input JSON object; that is, it's
-        valid input, <literal>false</literal> otherwise.
+        valid input, <literal>false</literal> otherwise.  A value that violates a
+        constraint of a domain is not valid input.
        </para>
        <para>
         <literal>CREATE TYPE jsb_char2 AS (a char(2));</literal>
@@ -3589,6 +3590,14 @@ DETAIL:  Missing "]" after array dimensions.
   </note>
   <note>
    <para>
+    If the <literal>RETURNING</literal> type is a domain or contains one, a
+    value that violates a constraint of the domain always raises an error; that
+    is not handled according to the <literal>ON ERROR</literal> clause, either.
+    This includes a null value returned for a domain that does not allow it.
+   </para>
+  </note>
+  <note>
+   <para>
     <function>JSON_VALUE()</function> returns an SQL NULL if
     <replaceable>path_expression</replaceable> returns a JSON
     <literal>null</literal>, whereas <function>JSON_QUERY()</function> returns
@@ -3785,6 +3794,7 @@ where <replaceable class="parameter">json_table_column</replaceable> is:
      empty and when an error occurs during JSON path evaluation or when
      coercing the SQL/JSON value to the specified type, respectively.  The
      default for both is to return a <literal>NULL</literal> value.
+     A value that violates a constraint of a domain always raises an error.
     </para>
     <note>
      <para>

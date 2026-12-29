@@ -56,7 +56,7 @@ FROM json_table_test vals
 			"char(4)" char(4) PATH '$',
 			"bool" bool PATH '$',
 			"numeric" numeric PATH '$',
-			"domain" jsonb_test_domain PATH '$',
+			"domain" jsonb_test_domain PATH '$ ? ((@ == "foo") is unknown || @ != "foo")',
 			js json PATH '$',
 			jb jsonb PATH '$'
 		)
@@ -126,6 +126,7 @@ SELECT * FROM JSON_TABLE(jsonb '{"d1": "H"}', '$'
 SELECT * FROM JSON_TABLE(jsonb '{"d1": "H"}', '$'
     COLUMNS (js1 jsonb_test_domain PATH '$.a2' DEFAULT 'foo1'::jsonb_test_domain ON EMPTY));
 
+-- domain constraint violations are not handled by ON ERROR
 SELECT * FROM JSON_TABLE(jsonb '{"d1": "foo"}', '$'
     COLUMNS (js1 jsonb_test_domain PATH '$.d1' DEFAULT 'foo2'::jsonb_test_domain ON ERROR));
 

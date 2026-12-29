@@ -2268,6 +2268,9 @@ statext_mcv_import(int elevel, int numattrs,
 				char	   *s = TextDatumGetCString(mcv_elems[index]);
 				ErrorSaveContext escontext = {T_ErrorSaveContext};
 
+				/* the domain may no longer allow a value in old statistics */
+				escontext.constraints_wanted = true;
+
 				if (!InputFunctionCallSafe(&finfo, s, ioparam, atttypmods[j],
 										   (Node *) &escontext, &item->values[j]))
 				{

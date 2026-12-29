@@ -33,6 +33,15 @@
  * via the FunctionCallInfo.context field; or below the level of SQL calls,
  * it could be passed to a subroutine directly.
  *
+ * A value that violates a domain constraint is not a conversion failure, so
+ * by default such violations are thrown even if this struct is supplied, just
+ * as violations of table constraints are.  Set constraints_wanted = true only
+ * to answer the question whether a value is valid for a type, or to read
+ * stored values that may have become invalid since, as statistics import
+ * does; then they are reported here too.  Code that passes the caller's
+ * struct down needs to do nothing about this, but code that substitutes its
+ * own must copy the flag.
+ *
  * After calling code that might report an error this way, check
  * error_occurred to see if an error happened.  If so, and if details_wanted
  * is true, error_data has been filled with error details (stored in the
@@ -46,6 +55,7 @@ typedef struct ErrorSaveContext
 	NodeTag		type;
 	bool		error_occurred; /* set to true if we detect a soft error */
 	bool		details_wanted; /* does caller want more info than that? */
+	bool		constraints_wanted; /* report domain constraint violations? */
 	ErrorData  *error_data;		/* details of error, if so */
 } ErrorSaveContext;
 

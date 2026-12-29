@@ -327,6 +327,15 @@ low-level functions are typically reasonable to consider internal.
 report all invalid-input conditions softly, but internal problems are
 hard errors.)
 
+A value that is converted successfully but violates a constraint of a
+domain is a different matter: that is thrown as a hard error, just as the
+violation of a table constraint is.  Only a caller that sets
+constraints_wanted in the ErrorSaveContext node gets a soft error for it.
+That is meant for asking whether a value is valid, as pg_input_is_valid()
+does, and for reading stored values that may have become invalid since, as
+the import of statistics does.  The domain code takes care of that; other
+functions need only pass "context" down unchanged.
+
 Because no transaction cleanup will occur, a function that is exiting
 after errsave() returns will bear responsibility for resource cleanup.
 It is not necessary to be concerned about small leakages of palloc'd

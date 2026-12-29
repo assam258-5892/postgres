@@ -329,20 +329,20 @@ ERROR:  domain sqljsonb_int_not_null does not allow null values
 CREATE TYPE rainbow AS ENUM ('red', 'orange', 'yellow', 'green', 'blue', 'purple');
 CREATE DOMAIN rgb AS rainbow CHECK (VALUE IN ('red', 'green', 'blue'));
 SELECT JSON_VALUE('"purple"'::jsonb, 'lax $[*]' RETURNING rgb);
- json_value 
-------------
- 
-(1 row)
-
+ERROR:  value for domain rgb violates check constraint "rgb_check"
 SELECT JSON_VALUE('"purple"'::jsonb, 'lax $[*]' RETURNING rgb ERROR ON ERROR);
 ERROR:  value for domain rgb violates check constraint "rgb_check"
 SELECT x IS NULL AS is_null,
        json_value(x, 'strict $.a' RETURNING sqljsonb_int_not_null DEFAULT 1 ON ERROR) AS jv
 FROM (VALUES ('1'::jsonb), (NULL), ('1'::jsonb)) v(x);
+ERROR:  domain sqljsonb_int_not_null does not allow null values
+SELECT x IS NULL AS is_null,
+       json_value(x, 'strict $.a' RETURNING int DEFAULT 1 ON ERROR) AS jv
+FROM (VALUES ('1'::jsonb), (NULL), ('1'::jsonb)) v(x);
  is_null | jv 
 ---------+----
  f       |  1
- t       |  1
+ t       |   
  f       |  1
 (3 rows)
 

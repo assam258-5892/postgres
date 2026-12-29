@@ -639,16 +639,63 @@ SELECT * FROM t_on_error_null ORDER BY a;
 
 \pset null ''
 
+-- a CHECK that rejects null
+CREATE DOMAIN d_int_check_null AS integer CHECK (value IS NOT NULL);
+CREATE TABLE t_on_error_null2 (a d_int_check_null);
+COPY t_on_error_null2 FROM STDIN WITH (on_error set_null); -- fail
+ss
+\.
+DROP TABLE t_on_error_null2;
+DROP DOMAIN d_int_check_null;
+
+-- violations are not conversion errors, be it a domain or a table constraint
+CREATE TABLE check_ign_domain (a d_int_positive_maybe_null);
+CREATE TABLE check_ign_table (a int CHECK (a > 0));
+COPY check_ign_domain FROM STDIN WITH (on_error ignore); -- fail
+5
+abc
+-5
+\.
+COPY check_ign_table FROM STDIN WITH (on_error ignore); -- fail
+5
+abc
+-5
+\.
+COPY check_ign_domain FROM STDIN WITH (on_error set_null); -- fail
+-5
+\.
+COPY check_ign_domain FROM STDIN WITH (on_error ignore); -- ok
+5
+abc
+\.
+SELECT * FROM check_ign_domain;
+DROP TABLE check_ign_domain, check_ign_table;
+
+-- a domain is checked when its column is converted, so the order matters
+CREATE TABLE check_ign_order (a d_int_positive_maybe_null, b int,
+							  c d_int_positive_maybe_null);
+COPY check_ign_order FROM STDIN WITH (on_error ignore, delimiter ','); -- fail
+-1,abc,3
+\.
+COPY check_ign_order FROM STDIN WITH (on_error ignore, delimiter ','); -- ok
+1,abc,-3
+\.
+DROP TABLE check_ign_order;
+
 -- tests for on_error option with log_verbosity and null constraint via domain
 CREATE DOMAIN dcheck_ign_err2 varchar(15) NOT NULL;
 CREATE TABLE check_ign_err2 (n int, m int[], k int, l dcheck_ign_err2);
 COPY check_ign_err2 FROM STDIN WITH (on_error ignore, log_verbosity verbose);
 1	{1}	1	'foo'
-2	{2}	2	\N
+2	a	2	'foo'
 \.
 COPY check_ign_err2 FROM STDIN WITH (on_error ignore, log_verbosity silent);
 3	{3}	3	'bar'
-4	{4}	4	\N
+4	a	4	'bar'
+\.
+COPY check_ign_err2 FROM STDIN WITH (on_error ignore, log_verbosity verbose); -- fail
+5	{5}	5	'baz'
+6	{6}	6	\N
 \.
 
 -- reset context choice

@@ -613,6 +613,9 @@ statatt_build_stavalues(const char *staname, FmgrInfo *array_in, Datum d, Oid ty
 
 	escontext.details_wanted = true;
 
+	/* old statistics can contain values that a domain no longer allows */
+	escontext.constraints_wanted = true;
+
 	s = TextDatumGetCString(d);
 
 	if (!InputFunctionCallSafe(array_in, s, typid, typmod,

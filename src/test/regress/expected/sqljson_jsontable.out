@@ -89,7 +89,7 @@ FROM json_table_test vals
 			"char(4)" char(4) PATH '$',
 			"bool" bool PATH '$',
 			"numeric" numeric PATH '$',
-			"domain" jsonb_test_domain PATH '$',
+			"domain" jsonb_test_domain PATH '$ ? ((@ == "foo") is unknown || @ != "foo")',
 			js json PATH '$',
 			jb jsonb PATH '$'
 		)
@@ -235,13 +235,10 @@ SELECT * FROM JSON_TABLE(jsonb '{"d1": "H"}', '$'
  foo1
 (1 row)
 
+-- domain constraint violations are not handled by ON ERROR
 SELECT * FROM JSON_TABLE(jsonb '{"d1": "foo"}', '$'
     COLUMNS (js1 jsonb_test_domain PATH '$.d1' DEFAULT 'foo2'::jsonb_test_domain ON ERROR));
- js1  
-------
- foo2
-(1 row)
-
+ERROR:  value for domain jsonb_test_domain violates check constraint "jsonb_test_domain_check"
 SELECT * FROM JSON_TABLE(jsonb '{"d1": "foo"}', '$'
     COLUMNS (js1 oid[] PATH '$.d2' DEFAULT '{1}'::int[]::oid[] ON EMPTY));
  js1 
@@ -660,11 +657,7 @@ ERROR:  value for domain dint4_0 violates check constraint "dint4_0_check"
 SELECT a, a::bool FROM JSON_TABLE(jsonb '{"a":1}', '$' COLUMNS (a dint4_0 EXISTS PATH '$.b' FALSE ON ERROR));
 ERROR:  value for domain dint4_0 violates check constraint "dint4_0_check"
 SELECT a, a::bool FROM JSON_TABLE(jsonb '{"a":1}', '$' COLUMNS (a dint4_0 EXISTS PATH '$.b' TRUE ON ERROR));
- a | a 
----+---
- 1 | t
-(1 row)
-
+ERROR:  value for domain dint4_0 violates check constraint "dint4_0_check"
 -- errors in the ON EMPTY expression are thrown as they are
 SELECT * FROM JSON_TABLE('{}', '$' COLUMNS (a int PATH '$.a' DEFAULT (0::dint4_0 + 0) ON EMPTY));
 ERROR:  value for domain dint4_0 violates check constraint "dint4_0_check"

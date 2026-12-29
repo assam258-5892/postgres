@@ -151,6 +151,7 @@ static int	CopyReadAttributesCSV(CopyFromState cstate);
 static Datum CopyReadBinaryAttribute(CopyFromState cstate, FmgrInfo *flinfo,
 									 Oid typioparam, int32 typmod,
 									 bool *isnull);
+static void CopySetNullErrorCallback(void *arg);
 static pg_always_inline bool CopyFromTextLikeOneRow(CopyFromState cstate,
 													ExprContext *econtext,
 													Datum *values,
@@ -989,6 +990,15 @@ CopyFromCSVOneRow(CopyFromState cstate, ExprContext *econtext, Datum *values,
 }
 
 /*
+ * error context callback for a domain rejecting the null of ON_ERROR SET_NULL
+ */
+static void
+CopySetNullErrorCallback(void *arg)
+{
+	errcontext("setting to null because of ON_ERROR SET_NULL");
+}
+
+/*
  * Workhorse for CopyFromTextOneRow() and CopyFromCSVOneRow().
  *
  * We use pg_always_inline to reduce function call overhead
@@ -1101,40 +1111,36 @@ CopyFromTextLikeOneRow(CopyFromState cstate, ExprContext *econtext,
 				cstate->num_errors++;
 			else if (cstate->opts.on_error == COPY_ON_ERROR_SET_NULL)
 			{
-				/*
-				 * Reset error state so the subsequent InputFunctionCallSafe
-				 * call (for domain constraint check) can properly report
-				 * whether it succeeded or failed.
-				 */
+				/* Reset error state for the next column */
 				cstate->escontext->error_occurred = false;
 
 				Assert(cstate->domain_with_constraint != NULL);
 
 				/*
 				 * For constrained domains, we need an additional
-				 * InputFunctionCallSafe() to ensure that an error is thrown
-				 * if the domain constraint rejects null values.
+				 * InputFunctionCall() to ensure that an error is thrown if
+				 * the domain constraint rejects null values.  Mention where
+				 * the null comes from, as it's not what the input contains.
 				 */
-				if (!cstate->domain_with_constraint[m] ||
-					InputFunctionCallSafe(&in_functions[m],
-										  NULL,
-										  typioparams[m],
-										  att->atttypmod,
-										  (Node *) cstate->escontext,
-										  &values[m]))
+				if (cstate->domain_with_constraint[m])
 				{
-					nulls[m] = true;
-					values[m] = (Datum) 0;
+					ErrorContextCallback errcallback;
+
+					errcallback.callback = CopySetNullErrorCallback;
+					errcallback.arg = NULL;
+					errcallback.previous = error_context_stack;
+					error_context_stack = &errcallback;
+
+					(void) InputFunctionCall(&in_functions[m],
+											 NULL,
+											 typioparams[m],
+											 att->atttypmod);
+
+					error_context_stack = errcallback.previous;
 				}
-				else
-					ereport(ERROR,
-							errcode(ERRCODE_NOT_NULL_VIOLATION),
-							errmsg("domain %s does not allow null values",
-								   format_type_be(typioparams[m])),
-							errdetail("ON_ERROR SET_NULL cannot be applied because column \"%s\" (domain %s) does not accept null values.",
-									  cstate->cur_attname,
-									  format_type_be(typioparams[m])),
-							errdatatype(typioparams[m]));
+
+				nulls[m] = true;
+				values[m] = (Datum) 0;
 
 				/*
 				 * We count only the number of rows (not fields) where

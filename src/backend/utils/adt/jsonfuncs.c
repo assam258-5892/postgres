@@ -2475,6 +2475,9 @@ jsonb_populate_record_valid(PG_FUNCTION_ARGS)
 {
 	ErrorSaveContext escontext = {T_ErrorSaveContext};
 
+	/* A value that violates a domain constraint is not valid, either */
+	escontext.constraints_wanted = true;
+
 	(void) populate_record_worker(fcinfo, "jsonb_populate_record",
 								  false, true, (Node *) &escontext);
 
@@ -4044,11 +4047,10 @@ populate_recordset_record(PopulateRecordsetState *state, JsObject *obj)
 
 	/* if it's domain over composite, check domain constraints */
 	if (cache->c.typcat == TYPECAT_COMPOSITE_DOMAIN)
-		(void) domain_check_safe(HeapTupleHeaderGetDatum(tuphead), false,
-								 cache->argtype,
-								 &cache->c.io.composite.domain_info,
-								 cache->fn_mcxt,
-								 NULL);
+		domain_check(HeapTupleHeaderGetDatum(tuphead), false,
+					 cache->argtype,
+					 &cache->c.io.composite.domain_info,
+					 cache->fn_mcxt);
 
 	/* ok, save into tuplestore */
 	tuple.t_len = HeapTupleHeaderGetDatumLength(tuphead);

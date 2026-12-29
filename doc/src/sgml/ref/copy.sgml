@@ -454,6 +454,26 @@ COPY (SELECT j FROM (VALUES ('null'::json), (NULL::json)) v(j))
       The default is <literal>stop</literal>.
      </para>
      <para>
+      A value that violates a constraint is not a conversion error.  The
+      command fails in that case regardless of this option, whether the
+      constraint belongs to the table or to a domain that is the column's
+      data type.  In particular, with <literal>set_null</literal> the command
+      fails if a null value is to be stored but the domain does not allow it.
+     </para>
+     <para>
+      The two kinds of constraint are checked at different times, though.  A
+      domain's constraints are checked when the value is converted, column by
+      column from left to right, while the table's constraints are checked
+      once the whole row has been converted.  So a row that contains both a
+      value violating a domain constraint and a value that cannot be
+      converted makes the command fail if the violating value comes first,
+      and is skipped by <literal>ignore</literal> if it comes second; the
+      same applies to the elements of an array and the fields of a composite
+      value.  Likewise, a value violating a domain constraint makes the
+      command fail even if the <literal>WHERE</literal> clause would have
+      discarded the row.
+     </para>
+     <para>
       The <literal>ignore</literal> and <literal>set_null</literal>
       options are applicable only for <command>COPY FROM</command>
       when the <literal>FORMAT</literal> is <literal>text</literal> or <literal>csv</literal>.

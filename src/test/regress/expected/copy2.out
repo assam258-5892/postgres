@@ -808,19 +808,16 @@ CREATE TABLE t_on_error_null (a d_int_not_null, b d_int_positive_maybe_null, c i
 \pset null NULL
 COPY t_on_error_null FROM STDIN WITH (on_error set_null); -- fail
 ERROR:  domain d_int_not_null does not allow null values
-DETAIL:  ON_ERROR SET_NULL cannot be applied because column "a" (domain d_int_not_null) does not accept null values.
 CONTEXT:  COPY t_on_error_null, line 1, column a: null input
 COPY t_on_error_null(c, a) FROM STDIN WITH (on_error set_null); -- fail
 ERROR:  domain d_int_not_null does not allow null values
-DETAIL:  ON_ERROR SET_NULL cannot be applied because column "a" (domain d_int_not_null) does not accept null values.
 CONTEXT:  COPY t_on_error_null, line 1, column a: null input
 COPY t_on_error_null FROM STDIN WITH (on_error set_null); -- fail
 ERROR:  domain d_int_not_null does not allow null values
-DETAIL:  ON_ERROR SET_NULL cannot be applied because column "a" (domain d_int_not_null) does not accept null values.
-CONTEXT:  COPY t_on_error_null, line 1, column a: "ss"
+CONTEXT:  setting to null because of ON_ERROR SET_NULL
+COPY t_on_error_null, line 1, column a: "ss"
 COPY t_on_error_null FROM STDIN WITH (on_error set_null); -- fail
-ERROR:  domain d_int_not_null does not allow null values
-DETAIL:  ON_ERROR SET_NULL cannot be applied because column "a" (domain d_int_not_null) does not accept null values.
+ERROR:  value for domain d_int_not_null violates check constraint "d_int_not_null_check"
 CONTEXT:  COPY t_on_error_null, line 1, column a: "-1"
 -- fail, less data.
 COPY t_on_error_null FROM STDIN WITH (delimiter ',', on_error set_null);
@@ -849,14 +846,57 @@ SELECT * FROM t_on_error_null ORDER BY a;
 (3 rows)
 
 \pset null ''
+-- a CHECK that rejects null
+CREATE DOMAIN d_int_check_null AS integer CHECK (value IS NOT NULL);
+CREATE TABLE t_on_error_null2 (a d_int_check_null);
+COPY t_on_error_null2 FROM STDIN WITH (on_error set_null); -- fail
+ERROR:  value for domain d_int_check_null violates check constraint "d_int_check_null_check"
+CONTEXT:  setting to null because of ON_ERROR SET_NULL
+COPY t_on_error_null2, line 1, column a: "ss"
+DROP TABLE t_on_error_null2;
+DROP DOMAIN d_int_check_null;
+-- violations are not conversion errors, be it a domain or a table constraint
+CREATE TABLE check_ign_domain (a d_int_positive_maybe_null);
+CREATE TABLE check_ign_table (a int CHECK (a > 0));
+COPY check_ign_domain FROM STDIN WITH (on_error ignore); -- fail
+ERROR:  value for domain d_int_positive_maybe_null violates check constraint "d_int_positive_maybe_null_check"
+CONTEXT:  COPY check_ign_domain, line 3, column a: "-5"
+COPY check_ign_table FROM STDIN WITH (on_error ignore); -- fail
+ERROR:  new row for relation "check_ign_table" violates check constraint "check_ign_table_a_check"
+DETAIL:  Failing row contains (-5).
+CONTEXT:  COPY check_ign_table, line 3: "-5"
+COPY check_ign_domain FROM STDIN WITH (on_error set_null); -- fail
+ERROR:  value for domain d_int_positive_maybe_null violates check constraint "d_int_positive_maybe_null_check"
+CONTEXT:  COPY check_ign_domain, line 1, column a: "-5"
+COPY check_ign_domain FROM STDIN WITH (on_error ignore); -- ok
+NOTICE:  1 row was skipped due to data type incompatibility
+SELECT * FROM check_ign_domain;
+ a 
+---
+ 5
+(1 row)
+
+DROP TABLE check_ign_domain, check_ign_table;
+-- a domain is checked when its column is converted, so the order matters
+CREATE TABLE check_ign_order (a d_int_positive_maybe_null, b int,
+							  c d_int_positive_maybe_null);
+COPY check_ign_order FROM STDIN WITH (on_error ignore, delimiter ','); -- fail
+ERROR:  value for domain d_int_positive_maybe_null violates check constraint "d_int_positive_maybe_null_check"
+CONTEXT:  COPY check_ign_order, line 1, column a: "-1"
+COPY check_ign_order FROM STDIN WITH (on_error ignore, delimiter ','); -- ok
+NOTICE:  1 row was skipped due to data type incompatibility
+DROP TABLE check_ign_order;
 -- tests for on_error option with log_verbosity and null constraint via domain
 CREATE DOMAIN dcheck_ign_err2 varchar(15) NOT NULL;
 CREATE TABLE check_ign_err2 (n int, m int[], k int, l dcheck_ign_err2);
 COPY check_ign_err2 FROM STDIN WITH (on_error ignore, log_verbosity verbose);
-NOTICE:  skipping row due to data type incompatibility at line 2 for column "l": null input
+NOTICE:  skipping row due to data type incompatibility at line 2 for column "m": "a"
 CONTEXT:  COPY check_ign_err2
 NOTICE:  1 row was skipped due to data type incompatibility
 COPY check_ign_err2 FROM STDIN WITH (on_error ignore, log_verbosity silent);
+COPY check_ign_err2 FROM STDIN WITH (on_error ignore, log_verbosity verbose); -- fail
+ERROR:  domain dcheck_ign_err2 does not allow null values
+CONTEXT:  COPY check_ign_err2, line 2, column l: null input
 -- reset context choice
 \set SHOW_CONTEXT errors
 SELECT * FROM check_ign_err;

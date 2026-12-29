@@ -3164,4 +3164,41 @@ SELECT pg_catalog.pg_restore_attribute_stats(
     'most_common_elems', '{{one},{two}}'::text,
     'most_common_elem_freqs', '{0.1,0.1,0.1,0.1,0}'::real[]);
 
+-- Old statistics can hold values that the domain has stopped accepting.
+CREATE DOMAIN stats_import.dom_pos AS int4;
+CREATE TABLE stats_import.test_dom_pos(a stats_import.dom_pos, b int4);
+CREATE STATISTICS stats_import.test_dom_pos_mcv (mcv)
+  ON a, b FROM stats_import.test_dom_pos;
+CREATE STATISTICS stats_import.test_dom_pos_expr
+  ON (b::stats_import.dom_pos) FROM stats_import.test_dom_pos;
+ALTER DOMAIN stats_import.dom_pos ADD CHECK (VALUE > 0);
+-- warn: most_common_vals violates the domain constraint
+SELECT pg_catalog.pg_restore_attribute_stats(
+    'schemaname', 'stats_import',
+    'relname', 'test_dom_pos',
+    'attname', 'a',
+    'inherited', false::boolean,
+    'most_common_vals', '{-5}'::text,
+    'most_common_freqs', '{0.5}'::real[]);
+-- warn: MCV item violates the domain constraint
+SELECT pg_catalog.pg_restore_extended_stats(
+    'schemaname', 'stats_import',
+    'relname', 'test_dom_pos',
+    'statistics_schemaname', 'stats_import',
+    'statistics_name', 'test_dom_pos_mcv',
+    'inherited', false,
+    'most_common_vals', '{{-5,1}}'::text[],
+    'most_common_freqs', '{0.5}'::double precision[],
+    'most_common_base_freqs', '{0.5}'::double precision[]);
+-- warn: expression statistics violate the domain constraint
+SELECT pg_catalog.pg_restore_extended_stats(
+    'schemaname', 'stats_import',
+    'relname', 'test_dom_pos',
+    'statistics_schemaname', 'stats_import',
+    'statistics_name', 'test_dom_pos_expr',
+    'inherited', false,
+    'exprs', '[{"null_frac": "0", "avg_width": "4", "n_distinct": "1",
+                "most_common_vals": "{-5}",
+                "most_common_freqs": "{1}"}]'::jsonb);
+
 DROP SCHEMA stats_import CASCADE;
