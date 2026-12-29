@@ -1087,19 +1087,6 @@ typedef struct JsonExprState
 	List	   *args;
 
 	/*
-	 * Output variables that drive the EEOP_JUMP_IF_NOT_TRUE steps that are
-	 * added for ON ERROR and ON EMPTY expressions, if any.
-	 *
-	 * Reset for each evaluation of EEOP_JSONEXPR_PATH.
-	 */
-
-	/* Set to true if jsonpath evaluation cause an error.  */
-	NullableDatum error;
-
-	/* Set to true if the jsonpath evaluation returned 0 items. */
-	NullableDatum empty;
-
-	/*
 	 * Addresses of steps that implement the non-ERROR variant of ON EMPTY and
 	 * ON ERROR behaviors, respectively.
 	 */
@@ -1129,9 +1116,8 @@ typedef struct JsonExprState
 
 	/*
 	 * For error-safe coercion of the jsonpath result to the RETURNING type,
-	 * when the ON ERROR behavior is not ERROR.
-	 *
-	 * Reset for each evaluation of EEOP_JSONEXPR_PATH.
+	 * when the ON ERROR behavior is not ERROR.  Cleared right before each
+	 * use.
 	 */
 	ErrorSaveContext escontext;
 } JsonExprState;

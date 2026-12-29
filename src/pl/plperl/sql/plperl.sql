@@ -559,23 +559,33 @@ SELECT self_modify(42);
 -- The state for checking the constraints of a result domain can be in use
 -- already when a function is called.  The soft error of a nested evaluation
 -- must not affect the outer one: 7 is converted fine, although "x" is not
--- meanwhile.  The domain gets its constraint later, so that it is converted by
--- its input function.  (The domains must not be named like the functions, or
--- the calls would be casts.)
+-- meanwhile.  The domain that gets its constraint later is converted by its
+-- input function, the other one by a coercion step.  (The domains must not be
+-- named like the functions, or the calls would be casts.)
 CREATE FUNCTION perl_json_nest(int) RETURNS int AS $$
 begin
-  if $1 = 7 then perform perl_json_outer('{"a":"x"}'); end if;
+  if $1 = 7 then
+    perform perl_json_outer('{"a":"x"}');
+    perform perl_json_outer2('{"a":"x"}');
+  end if;
   return $1;
 end
 $$ LANGUAGE plpgsql;
 CREATE FUNCTION perl_json_show(int) RETURNS int AS $$
 begin raise notice 'got %', $1; return $1; end
 $$ LANGUAGE plpgsql;
-CREATE DOMAIN perl_json_inner AS int;
+CREATE DOMAIN perl_json_inner AS int CHECK (perl_json_nest(VALUE) IS NOT NULL);
+CREATE DOMAIN perl_json_inner2 AS int;
 CREATE DOMAIN perl_json_outer_d AS text
   CHECK (perl_json_show(JSON_VALUE(VALUE::jsonb, '$.a' RETURNING perl_json_inner DEFAULT 99 ON ERROR)) > 0);
-ALTER DOMAIN perl_json_inner ADD CHECK (perl_json_nest(VALUE) IS NOT NULL);
+CREATE DOMAIN perl_json_outer2_d AS text
+  CHECK (perl_json_show(JSON_VALUE(VALUE::jsonb, '$.a' RETURNING perl_json_inner2 DEFAULT 99 ON ERROR)) > 0);
+ALTER DOMAIN perl_json_inner2 ADD CHECK (perl_json_nest(VALUE) IS NOT NULL);
 CREATE FUNCTION perl_json_outer(text) RETURNS perl_json_outer_d AS $$
   return $_[0];
 $$ LANGUAGE plperl;
+CREATE FUNCTION perl_json_outer2(text) RETURNS perl_json_outer2_d AS $$
+  return $_[0];
+$$ LANGUAGE plperl;
 SELECT perl_json_outer('{"a":7}');
+SELECT perl_json_outer2('{"a":7}');

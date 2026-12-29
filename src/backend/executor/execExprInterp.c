@@ -526,6 +526,8 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 		&&CASE_EEOP_JUMP_IF_NULL,
 		&&CASE_EEOP_JUMP_IF_NOT_NULL,
 		&&CASE_EEOP_JUMP_IF_NOT_TRUE,
+		&&CASE_EEOP_SOFT_ERROR_RESET,
+		&&CASE_EEOP_SOFT_ERROR_CHECK,
 		&&CASE_EEOP_NULLTEST_ISNULL,
 		&&CASE_EEOP_NULLTEST_ISNOTNULL,
 		&&CASE_EEOP_NULLTEST_ROWISNULL,
@@ -580,7 +582,6 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 		&&CASE_EEOP_IS_JSON,
 		&&CASE_EEOP_JSONEXPR_PATH,
 		&&CASE_EEOP_JSONEXPR_COERCION,
-		&&CASE_EEOP_JSONEXPR_COERCION_FINISH,
 		&&CASE_EEOP_AGGREF,
 		&&CASE_EEOP_GROUPING_FUNC,
 		&&CASE_EEOP_WINDOW_FUNC,
@@ -1230,6 +1231,25 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 			/* Transfer control if current result is null or false */
 			if (*op->resnull || !DatumGetBool(*op->resvalue))
 				EEO_JUMP(op->d.jump.jumpdone);
+
+			EEO_NEXT();
+		}
+
+		EEO_CASE(EEOP_SOFT_ERROR_RESET)
+		{
+			op->d.softerr.escontext->error_occurred = false;
+
+			EEO_NEXT();
+		}
+
+		EEO_CASE(EEOP_SOFT_ERROR_CHECK)
+		{
+			/* Leave if the previous step has failed; see ExecPushSoftStep() */
+			if (unlikely(op->d.softerr.escontext->error_occurred))
+			{
+				op->d.softerr.escontext->error_occurred = false;
+				EEO_JUMP(op->d.softerr.jumpfail);
+			}
 
 			EEO_NEXT();
 		}
@@ -1946,14 +1966,6 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 		{
 			/* too complex for an inline implementation */
 			ExecEvalJsonCoercion(state, op, econtext);
-
-			EEO_NEXT();
-		}
-
-		EEO_CASE(EEOP_JSONEXPR_COERCION_FINISH)
-		{
-			/* too complex for an inline implementation */
-			ExecEvalJsonCoercionFinish(state, op);
 
 			EEO_NEXT();
 		}
@@ -4894,23 +4906,19 @@ ExecEvalJsonIsPredicate(ExprState *state, ExprEvalStep *op)
  * Evaluate a jsonpath against a document, whose values (if not NULL) have been
  * saved in op->d.jsonexpr.jsestate.
  *
- * This step is reached even if the document or the jsonpath is NULL, so that
- * JsonExprState.error and JsonExprState.empty are reset for every row before
- * the ON ERROR / ON EMPTY steps look at them.  In that case, the result is
- * NULL and jsonpath evaluation is skipped, as are the ON ERROR / ON EMPTY
- * steps; the NULL is still passed through the coercion steps, if any, so that
- * the constraints of a RETURNING domain type are checked.
- *
- * If an error occurs during JsonPath* evaluation or when coercing its result
- * to the RETURNING type, JsonExprState.error is set to true, provided the
- * ON ERROR behavior is not ERROR.  Similarly, if JsonPath{Query|Value}() found
- * no matching items, JsonExprState.empty is set to true, provided the ON EMPTY
- * behavior is not ERROR.  That is to signal to the subsequent steps that check
- * those flags to return the ON ERROR / ON EMPTY expression.
+ * This step is reached even if the document or the jsonpath is NULL.  In that
+ * case, the result is NULL and jsonpath evaluation is skipped, as are the ON
+ * ERROR / ON EMPTY steps; the NULL is still passed through the coercion steps,
+ * if any, so that the constraints of a RETURNING domain type are checked.
  *
  * Return value is the step address to be performed next.  It will be one of
  * jump_error, jump_empty, jump_eval_coercion, or jump_end, all given in
- * op->d.jsonexpr.jsestate.
+ * op->d.jsonexpr.jsestate.  jump_error is returned if an error occurs during
+ * JsonPath* evaluation or when coercing its result to the RETURNING type by
+ * calling the input function, provided the ON ERROR behavior is not ERROR;
+ * jump_empty if JsonPath{Query|Value}() found no matching items, provided the
+ * ON EMPTY behavior is not ERROR.  Those are the steps that compute the ON
+ * ERROR / ON EMPTY expression, or jump_end if a plain NULL is to be returned.
  */
 int
 ExecEvalJsonExprPath(ExprState *state, ExprEvalStep *op,
@@ -4925,13 +4933,6 @@ ExecEvalJsonExprPath(ExprState *state, ExprEvalStep *op,
 				empty = false;
 	int			jump_eval_coercion = jsestate->jump_eval_coercion;
 	char	   *val_string = NULL;
-
-	/* Set error/empty to false. */
-	memset(&jsestate->error, 0, sizeof(NullableDatum));
-	memset(&jsestate->empty, 0, sizeof(NullableDatum));
-
-	/* Also reset the ErrorSaveContext for the next row. */
-	jsestate->escontext.error_occurred = false;
 
 	/*
 	 * Return NULL if formatted_expr or pathspec is NULL, skipping the ON
@@ -5050,17 +5051,13 @@ ExecEvalJsonExprPath(ExprState *state, ExprEvalStep *op,
 		 * ExecInitJsonExpr().
 		 */
 
+		/* Clear escontext before and after, as ExecPushSoftStep() does */
+		jsestate->escontext.error_occurred = false;
 		fcinfo->isnull = false;
 		*op->resvalue = FunctionCallInvoke(fcinfo);
 		if (SOFT_ERROR_OCCURRED(&jsestate->escontext))
 		{
 			error = true;
-
-			/*
-			 * Don't leave the error behind: we might have been called from
-			 * within the input function call of an outer evaluation of this
-			 * same ExprState.
-			 */
 			jsestate->escontext.error_occurred = false;
 		}
 	}
@@ -5074,14 +5071,12 @@ ExecEvalJsonExprPath(ExprState *state, ExprEvalStep *op,
 		{
 			if (jsexpr->on_empty->btype != JSON_BEHAVIOR_ERROR)
 			{
-				jsestate->empty.value = BoolGetDatum(true);
 				/* Jump to end if the ON EMPTY behavior is to return NULL */
 				return jsestate->jump_empty >= 0 ? jsestate->jump_empty : jsestate->jump_end;
 			}
 		}
 		else if (jsexpr->on_error->btype != JSON_BEHAVIOR_ERROR)
 		{
-			jsestate->error.value = BoolGetDatum(true);
 			Assert(!throw_error);
 			/* Jump to end if the ON ERROR behavior is to return NULL */
 			return jsestate->jump_error >= 0 ? jsestate->jump_error : jsestate->jump_end;
@@ -5107,7 +5102,6 @@ ExecEvalJsonExprPath(ExprState *state, ExprEvalStep *op,
 		Assert(!throw_error);
 		*op->resvalue = (Datum) 0;
 		*op->resnull = true;
-		jsestate->error.value = BoolGetDatum(true);
 		/* Jump to end if the ON ERROR behavior is to return NULL */
 		return jsestate->jump_error >= 0 ? jsestate->jump_error : jsestate->jump_end;
 	}
@@ -5192,9 +5186,9 @@ ExecGetJsonValueItemString(JsonbValue *item, bool *resnull)
  * Coerce a jsonb value produced by ExecEvalJsonExprPath() or an ON ERROR /
  * ON EMPTY behavior expression to the target type.
  *
- * With an escontext, which is only given for the jsonpath result, soft errors
- * that occur here will be checked by the EEOP_JSONEXPR_COERCION_FINISH step
- * that runs after this.
+ * With an escontext, which is only given for the jsonpath result, the result
+ * is undefined after a soft error; the EEOP_SOFT_ERROR_CHECK step that follows
+ * then jumps to the ON ERROR steps.
  */
 void
 ExecEvalJsonCoercion(ExprState *state, ExprEvalStep *op,
@@ -5240,26 +5234,6 @@ ExecEvalJsonCoercion(ExprState *state, ExprEvalStep *op,
 									   op->resnull,
 									   op->d.jsonexpr_coercion.omit_quotes,
 									   (Node *) escontext);
-}
-
-/*
- * Checks if a soft error occurred in ExecEvalJsonCoercion() when coercing the
- * jsonpath result.  If so, this sets JsonExprState.error to trigger the ON
- * ERROR handling steps.
- */
-void
-ExecEvalJsonCoercionFinish(ExprState *state, ExprEvalStep *op)
-{
-	JsonExprState *jsestate = op->d.jsonexpr.jsestate;
-
-	if (SOFT_ERROR_OCCURRED(&jsestate->escontext))
-	{
-		*op->resvalue = (Datum) 0;
-		*op->resnull = true;
-
-		jsestate->error.value = BoolGetDatum(true);
-		jsestate->escontext.error_occurred = false;
-	}
 }
 
 /*

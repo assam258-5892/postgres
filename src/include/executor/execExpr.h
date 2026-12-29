@@ -155,6 +155,10 @@ typedef enum ExprEvalOp
 	EEOP_JUMP_IF_NOT_NULL,
 	EEOP_JUMP_IF_NOT_TRUE,
 
+	/* clear an ErrorSaveContext; jump if it holds an error */
+	EEOP_SOFT_ERROR_RESET,
+	EEOP_SOFT_ERROR_CHECK,
+
 	/* perform NULL tests for scalar values */
 	EEOP_NULLTEST_ISNULL,
 	EEOP_NULLTEST_ISNOTNULL,
@@ -267,7 +271,6 @@ typedef enum ExprEvalOp
 	EEOP_IS_JSON,
 	EEOP_JSONEXPR_PATH,
 	EEOP_JSONEXPR_COERCION,
-	EEOP_JSONEXPR_COERCION_FINISH,
 	EEOP_AGGREF,
 	EEOP_GROUPING_FUNC,
 	EEOP_WINDOW_FUNC,
@@ -411,6 +414,13 @@ typedef struct ExprEvalStep
 		{
 			int			jumpdone;	/* target instruction's index */
 		}			jump;
+
+		/* for EEOP_SOFT_ERROR_RESET / EEOP_SOFT_ERROR_CHECK */
+		struct
+		{
+			ErrorSaveContext *escontext;
+			int			jumpfail;	/* CHECK: where to go after an error */
+		}			softerr;
 
 		/* for EEOP_NULLTEST_ROWIS[NOT]NULL */
 		struct
@@ -892,7 +902,6 @@ extern int	ExecEvalJsonExprPath(ExprState *state, ExprEvalStep *op,
 								 ExprContext *econtext);
 extern void ExecEvalJsonCoercion(ExprState *state, ExprEvalStep *op,
 								 ExprContext *econtext);
-extern void ExecEvalJsonCoercionFinish(ExprState *state, ExprEvalStep *op);
 extern void ExecEvalGroupingFunc(ExprState *state, ExprEvalStep *op);
 extern void ExecEvalMergeSupportFunc(ExprState *state, ExprEvalStep *op,
 									 ExprContext *econtext);

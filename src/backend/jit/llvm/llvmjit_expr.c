@@ -1069,6 +1069,39 @@ llvm_compile_expr(ExprState *state)
 					break;
 				}
 
+			case EEOP_SOFT_ERROR_RESET:
+				LLVMBuildStore(b, l_sbool_const(0),
+							   l_ptr_const(&op->d.softerr.escontext->error_occurred,
+										   l_ptr(TypeStorageBool)));
+				LLVMBuildBr(b, opblocks[opno + 1]);
+				break;
+
+			case EEOP_SOFT_ERROR_CHECK:
+				{
+					LLVMValueRef v_occurredp;
+					LLVMValueRef v_occurred;
+					LLVMBasicBlockRef b_failed;
+
+					b_failed = l_bb_before_v(opblocks[opno + 1],
+											 "op.%d.softerror", opno);
+
+					v_occurredp =
+						l_ptr_const(&op->d.softerr.escontext->error_occurred,
+									l_ptr(TypeStorageBool));
+					v_occurred = l_load(b, TypeStorageBool, v_occurredp, "");
+					LLVMBuildCondBr(b,
+									LLVMBuildICmp(b, LLVMIntNE, v_occurred,
+												  l_sbool_const(0), ""),
+									b_failed,
+									opblocks[opno + 1]);
+
+					/* clear the error, see ExecPushSoftStep() */
+					LLVMPositionBuilderAtEnd(b, b_failed);
+					LLVMBuildStore(b, l_sbool_const(0), v_occurredp);
+					LLVMBuildBr(b, opblocks[op->d.softerr.jumpfail]);
+					break;
+				}
+
 			case EEOP_NULLTEST_ISNULL:
 				{
 					LLVMValueRef v_resnull = l_load(b, TypeStorageBool, v_resnullp, "");
@@ -2363,13 +2396,6 @@ llvm_compile_expr(ExprState *state)
 			case EEOP_JSONEXPR_COERCION:
 				build_EvalXFunc(b, mod, "ExecEvalJsonCoercion",
 								v_state, op, v_econtext);
-
-				LLVMBuildBr(b, opblocks[opno + 1]);
-				break;
-
-			case EEOP_JSONEXPR_COERCION_FINISH:
-				build_EvalXFunc(b, mod, "ExecEvalJsonCoercionFinish",
-								v_state, op);
 
 				LLVMBuildBr(b, opblocks[opno + 1]);
 				break;

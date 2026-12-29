@@ -68,6 +68,20 @@ typedef struct ExprSetupInfo
 	List	   *multiexpr_subplans;
 } ExprSetupInfo;
 
+/*
+ * State for compiling steps that report errors to an ErrorSaveContext instead
+ * of throwing them.
+ *
+ * Such steps are pushed by ExecPushSoftStep().  If one fails, execution goes
+ * on at the exit set by ExecCloseSoftErrorFrame(), so that no step ever runs
+ * on the result of a failed one.  The context belongs to the caller.
+ */
+typedef struct SoftErrorFrame
+{
+	ErrorSaveContext *escontext;	/* where the steps report errors */
+	List	   *failjumps;		/* EEOP_SOFT_ERROR_CHECK steps to patch */
+} SoftErrorFrame;
+
 static void ExecReadyExpr(ExprState *state);
 static void ExecInitExprRec(Expr *node, ExprState *state,
 							Datum *resv, bool *resnull);
@@ -106,10 +120,15 @@ static void ExecBuildAggTransCall(ExprState *state, AggState *aggstate,
 static void ExecInitJsonExpr(JsonExpr *jsexpr, ExprState *state,
 							 Datum *resv, bool *resnull,
 							 ExprEvalStep *scratch);
-static void ExecInitJsonCoercion(ExprState *state, JsonReturning *returning,
-								 ErrorSaveContext *escontext, bool omit_quotes,
-								 bool exists_coerce,
-								 Datum *resv, bool *resnull);
+static void ExecInitJsonCoercionStep(ExprEvalStep *scratch,
+									 JsonReturning *returning,
+									 ErrorSaveContext *escontext,
+									 bool omit_quotes, bool exists_coerce,
+									 Datum *resv, bool *resnull);
+static void ExecPushSoftStep(ExprState *state, ExprEvalStep *step,
+							 SoftErrorFrame *frame);
+static void ExecCloseSoftErrorFrame(ExprState *state, SoftErrorFrame *frame,
+									int exitstep);
 
 
 /*
@@ -908,6 +927,13 @@ ExecCheck(ExprState *state, ExprContext *econtext)
 static void
 ExecReadyExpr(ExprState *state)
 {
+#ifdef USE_ASSERT_CHECKING
+	/* Every soft error frame must have been closed */
+	for (int i = 0; i < state->steps_len; i++)
+		Assert(state->steps[i].opcode != EEOP_SOFT_ERROR_CHECK ||
+			   state->steps[i].d.softerr.jumpfail >= 0);
+#endif
+
 	if (jit_compile_expr(state))
 		return;
 
@@ -4817,8 +4843,11 @@ ExecInitJsonExpr(JsonExpr *jsexpr, ExprState *state,
 	List	   *jumps_to_end = NIL;
 	ListCell   *lc;
 	ErrorSaveContext *escontext;
+	SoftErrorFrame frame = {0};
 	bool		returning_domain =
 		get_typtype(jsexpr->returning->typid) == TYPTYPE_DOMAIN;
+	bool		error_steps;
+	bool		empty_steps;
 
 	Assert(jsexpr->on_error != NULL);
 
@@ -4876,9 +4905,7 @@ ExecInitJsonExpr(JsonExpr *jsexpr, ExprState *state,
 	/*
 	 * Adjust jump target addresses of JUMPs that we added above to point to
 	 * the EEOP_JSONEXPR_PATH step.  That step itself handles the case where
-	 * either formatted_expr or pathspec is NULL by returning NULL, which
-	 * ensures that JsonExprState's empty/error flags are reset for every row
-	 * before the ON EMPTY / ON ERROR steps below look at them.
+	 * either formatted_expr or pathspec is NULL by returning NULL.
 	 */
 	foreach(lc, jumps_return_null)
 	{
@@ -4905,6 +4932,7 @@ ExecInitJsonExpr(JsonExpr *jsexpr, ExprState *state,
 	 * call in ExecEvalJsonExprPath().
 	 */
 	jsestate->escontext.type = T_ErrorSaveContext;
+	frame.escontext = escontext;
 
 	/*
 	 * Steps to coerce the result value computed by EEOP_JSONEXPR_PATH or the
@@ -4913,12 +4941,20 @@ ExecInitJsonExpr(JsonExpr *jsexpr, ExprState *state,
 	jsestate->jump_eval_coercion = -1;
 	if (jsexpr->use_json_coercion)
 	{
+		ExprEvalStep coercion = {0};
+
 		jsestate->jump_eval_coercion = state->steps_len;
 
-		ExecInitJsonCoercion(state, jsexpr->returning, escontext,
-							 jsexpr->omit_quotes,
-							 jsexpr->op == JSON_EXISTS_OP,
-							 resv, resnull);
+		ExecInitJsonCoercionStep(&coercion, jsexpr->returning, escontext,
+								 jsexpr->omit_quotes,
+								 jsexpr->op == JSON_EXISTS_OP,
+								 resv, resnull);
+
+		/* If done softly, a failure leaves for the ON ERROR steps below. */
+		if (escontext != NULL)
+			ExecPushSoftStep(state, &coercion, &frame);
+		else
+			ExprEvalPushStep(state, &coercion);
 	}
 	else if (jsexpr->use_io_coercion)
 	{
@@ -4953,99 +4989,86 @@ ExecInitJsonExpr(JsonExpr *jsexpr, ExprState *state,
 	}
 
 	/*
-	 * Add a special step, if needed, to check if the coercion evaluation ran
-	 * into an error but was not thrown because the ON ERROR behavior is not
-	 * ERROR.  It will set jsestate->error if an error did occur.
+	 * Decide which of the steps for ON ERROR and ON EMPTY are needed.  A
+	 * NULL-valued expression, the default, needs none, as
+	 * ExecEvalJsonExprPath() has set the result to NULL already, unless the
+	 * RETURNING type is a domain, whose constraints must be checked.  The ON
+	 * ERROR steps are also needed if a coercion step can fail softly, as that
+	 * leaves no usable result.
 	 */
-	if (jsestate->jump_eval_coercion >= 0 && escontext != NULL)
+	error_steps =
+		jsexpr->on_error->btype != JSON_BEHAVIOR_ERROR &&
+		(!(IsA(jsexpr->on_error->expr, Const) &&
+		   ((Const *) jsexpr->on_error->expr)->constisnull) ||
+		 returning_domain ||
+		 frame.failjumps != NIL);
+	empty_steps =
+		jsexpr->on_empty != NULL &&
+		jsexpr->on_empty->btype != JSON_BEHAVIOR_ERROR &&
+		(!(IsA(jsexpr->on_empty->expr, Const) &&
+		   ((Const *) jsexpr->on_empty->expr)->constisnull) ||
+		 returning_domain);
+
+	/* JUMP to end after a successful coercion, to skip the steps below. */
+	if (jsestate->jump_eval_coercion >= 0 && (error_steps || empty_steps))
 	{
-		scratch->opcode = EEOP_JSONEXPR_COERCION_FINISH;
-		scratch->d.jsonexpr.jsestate = jsestate;
+		jumps_to_end = lappend_int(jumps_to_end, state->steps_len);
+		scratch->opcode = EEOP_JUMP;
+		scratch->d.jump.jumpdone = -1;	/* set below */
 		ExprEvalPushStep(state, scratch);
 	}
 
 	jsestate->jump_empty = jsestate->jump_error = -1;
 
 	/*
-	 * Step to check jsestate->error and return the ON ERROR expression if
-	 * there is one.  This handles both the errors that occur during jsonpath
-	 * evaluation in EEOP_JSONEXPR_PATH and subsequent coercion evaluation.
-	 *
-	 * The ON ERROR and ON EMPTY expressions, and their coercion to the
-	 * RETURNING type, are evaluated like any other expression: an error in
-	 * them is thrown as is.
-	 *
-	 * Speed up common cases by avoiding extra steps for a NULL-valued ON
-	 * ERROR expression unless RETURNING a domain type, where constraints must
-	 * be checked. ExecEvalJsonExprPath() already returns NULL on error,
-	 * making additional steps unnecessary in typical scenarios. Note that the
-	 * default ON ERROR behavior for JSON_VALUE() and JSON_QUERY() is to
-	 * return NULL.
+	 * Steps to return the ON ERROR expression.  ExecEvalJsonExprPath() jumps
+	 * here after an error during jsonpath evaluation or in the input function
+	 * it calls, and so does a failed coercion step.
 	 */
-	if (jsexpr->on_error->btype != JSON_BEHAVIOR_ERROR &&
-		(!(IsA(jsexpr->on_error->expr, Const) &&
-		   ((Const *) jsexpr->on_error->expr)->constisnull) ||
-		 returning_domain))
+	if (error_steps)
 	{
 		jsestate->jump_error = state->steps_len;
+		ExecCloseSoftErrorFrame(state, &frame, state->steps_len);
 
-		/* JUMP to end if false, that is, skip the ON ERROR expression. */
-		jumps_to_end = lappend_int(jumps_to_end, state->steps_len);
-		scratch->opcode = EEOP_JUMP_IF_NOT_TRUE;
-		scratch->resvalue = &jsestate->error.value;
-		scratch->resnull = &jsestate->error.isnull;
-		scratch->d.jump.jumpdone = -1;	/* set below */
-		ExprEvalPushStep(state, scratch);
-
-		/* Steps to evaluate the ON ERROR expression */
 		ExecInitExprRec((Expr *) jsexpr->on_error->expr,
 						state, resv, resnull);
 
 		/* Step to coerce the ON ERROR expression if needed */
 		if (jsexpr->on_error->coerce)
-			ExecInitJsonCoercion(state, jsexpr->returning, NULL,
-								 jsexpr->omit_quotes, false,
-								 resv, resnull);
+		{
+			ExecInitJsonCoercionStep(scratch, jsexpr->returning, NULL,
+									 jsexpr->omit_quotes, false,
+									 resv, resnull);
+			ExprEvalPushStep(state, scratch);
+		}
 
 		/* JUMP to end to skip the ON EMPTY steps added below. */
-		jumps_to_end = lappend_int(jumps_to_end, state->steps_len);
-		scratch->opcode = EEOP_JUMP;
-		scratch->d.jump.jumpdone = -1;
-		ExprEvalPushStep(state, scratch);
+		if (empty_steps)
+		{
+			jumps_to_end = lappend_int(jumps_to_end, state->steps_len);
+			scratch->opcode = EEOP_JUMP;
+			scratch->d.jump.jumpdone = -1;	/* set below */
+			ExprEvalPushStep(state, scratch);
+		}
 	}
+	Assert(frame.failjumps == NIL);
 
-	/*
-	 * Step to check jsestate->empty and return the ON EMPTY expression if
-	 * there is one.
-	 *
-	 * See the comment above for details on the optimization for NULL-valued
-	 * expressions.
-	 */
-	if (jsexpr->on_empty != NULL &&
-		jsexpr->on_empty->btype != JSON_BEHAVIOR_ERROR &&
-		(!(IsA(jsexpr->on_empty->expr, Const) &&
-		   ((Const *) jsexpr->on_empty->expr)->constisnull) ||
-		 returning_domain))
+	/* Steps to return the ON EMPTY expression. */
+	if (empty_steps)
 	{
 		jsestate->jump_empty = state->steps_len;
 
-		/* JUMP to end if false, that is, skip the ON EMPTY expression. */
-		jumps_to_end = lappend_int(jumps_to_end, state->steps_len);
-		scratch->opcode = EEOP_JUMP_IF_NOT_TRUE;
-		scratch->resvalue = &jsestate->empty.value;
-		scratch->resnull = &jsestate->empty.isnull;
-		scratch->d.jump.jumpdone = -1;	/* set below */
-		ExprEvalPushStep(state, scratch);
-
-		/* Steps to evaluate the ON EMPTY expression */
 		ExecInitExprRec((Expr *) jsexpr->on_empty->expr,
 						state, resv, resnull);
 
 		/* Step to coerce the ON EMPTY expression if needed */
 		if (jsexpr->on_empty->coerce)
-			ExecInitJsonCoercion(state, jsexpr->returning, NULL,
-								 jsexpr->omit_quotes, false,
-								 resv, resnull);
+		{
+			ExecInitJsonCoercionStep(scratch, jsexpr->returning, NULL,
+									 jsexpr->omit_quotes, false,
+									 resv, resnull);
+			ExprEvalPushStep(state, scratch);
+		}
 	}
 
 	foreach(lc, jumps_to_end)
@@ -5059,30 +5082,76 @@ ExecInitJsonExpr(JsonExpr *jsexpr, ExprState *state,
 }
 
 /*
- * Initialize a EEOP_JSONEXPR_COERCION step to coerce the value given in resv
- * to the given RETURNING type.
+ * Set up *scratch as a EEOP_JSONEXPR_COERCION step to coerce the value given
+ * in resv to the given RETURNING type.  It is not pushed here.
+ *
+ * With an escontext, the step reports errors there, so the caller must push
+ * it with ExecPushSoftStep().
  */
 static void
-ExecInitJsonCoercion(ExprState *state, JsonReturning *returning,
-					 ErrorSaveContext *escontext, bool omit_quotes,
-					 bool exists_coerce,
-					 Datum *resv, bool *resnull)
+ExecInitJsonCoercionStep(ExprEvalStep *scratch, JsonReturning *returning,
+						 ErrorSaveContext *escontext, bool omit_quotes,
+						 bool exists_coerce,
+						 Datum *resv, bool *resnull)
+{
+	/* For json_populate_type() */
+	scratch->opcode = EEOP_JSONEXPR_COERCION;
+	scratch->resvalue = resv;
+	scratch->resnull = resnull;
+	scratch->d.jsonexpr_coercion.targettype = returning->typid;
+	scratch->d.jsonexpr_coercion.targettypmod = returning->typmod;
+	scratch->d.jsonexpr_coercion.json_coercion_cache = NULL;
+	scratch->d.jsonexpr_coercion.escontext = escontext;
+	scratch->d.jsonexpr_coercion.omit_quotes = omit_quotes;
+	scratch->d.jsonexpr_coercion.exists_coerce = exists_coerce;
+	scratch->d.jsonexpr_coercion.exists_cast_to_int = exists_coerce &&
+		getBaseType(returning->typid) == INT4OID;
+	scratch->d.jsonexpr_coercion.exists_check_domain = exists_coerce &&
+		DomainHasConstraints(returning->typid, NULL);
+}
+
+/*
+ * Push a step that reports errors to frame->escontext, along with the check
+ * for that.  All such steps must be pushed by this function.
+ *
+ * The context is cleared right before the step, in case a function reported
+ * an error in it and then threw another one.  The check that finds an error
+ * clears it, too: this can be a nested evaluation of the same ExprState, and
+ * the outer one must not find the error.
+ */
+static void
+ExecPushSoftStep(ExprState *state, ExprEvalStep *step, SoftErrorFrame *frame)
 {
 	ExprEvalStep scratch = {0};
 
-	/* For json_populate_type() */
-	scratch.opcode = EEOP_JSONEXPR_COERCION;
-	scratch.resvalue = resv;
-	scratch.resnull = resnull;
-	scratch.d.jsonexpr_coercion.targettype = returning->typid;
-	scratch.d.jsonexpr_coercion.targettypmod = returning->typmod;
-	scratch.d.jsonexpr_coercion.json_coercion_cache = NULL;
-	scratch.d.jsonexpr_coercion.escontext = escontext;
-	scratch.d.jsonexpr_coercion.omit_quotes = omit_quotes;
-	scratch.d.jsonexpr_coercion.exists_coerce = exists_coerce;
-	scratch.d.jsonexpr_coercion.exists_cast_to_int = exists_coerce &&
-		getBaseType(returning->typid) == INT4OID;
-	scratch.d.jsonexpr_coercion.exists_check_domain = exists_coerce &&
-		DomainHasConstraints(returning->typid, NULL);
+	Assert(frame->escontext != NULL);
+	scratch.d.softerr.escontext = frame->escontext;
+
+	scratch.opcode = EEOP_SOFT_ERROR_RESET;
 	ExprEvalPushStep(state, &scratch);
+
+	ExprEvalPushStep(state, step);
+
+	scratch.opcode = EEOP_SOFT_ERROR_CHECK;
+	scratch.d.softerr.jumpfail = -1;	/* set by ExecCloseSoftErrorFrame */
+	frame->failjumps = lappend_int(frame->failjumps, state->steps_len);
+	ExprEvalPushStep(state, &scratch);
+}
+
+/*
+ * All soft steps of the frame have been pushed.  Make their failures continue
+ * at exitstep, which need not have been pushed yet.
+ */
+static void
+ExecCloseSoftErrorFrame(ExprState *state, SoftErrorFrame *frame, int exitstep)
+{
+	foreach_int(stepno, frame->failjumps)
+	{
+		Assert(state->steps[stepno].opcode == EEOP_SOFT_ERROR_CHECK);
+		Assert(state->steps[stepno].d.softerr.jumpfail == -1);
+		Assert(exitstep > stepno);
+		state->steps[stepno].d.softerr.jumpfail = exitstep;
+	}
+	list_free(frame->failjumps);
+	frame->failjumps = NIL;
 }

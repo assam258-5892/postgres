@@ -2944,6 +2944,7 @@ Snapshot
 SnapshotData
 SnapshotType
 SockAddr
+SoftErrorFrame
 Sort
 SortBy
 SortByDir
