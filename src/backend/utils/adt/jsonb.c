@@ -1844,7 +1844,7 @@ JsonbExtractScalar(JsonbContainer *jbc, JsonbValue *res)
 /*
  * Emit correct, translatable cast error message
  */
-static Datum
+static void
 cannotCastJsonbValue(enum jbvType type, const char *sqltype, Node *escontext)
 {
 	static const struct
@@ -1865,13 +1865,15 @@ cannotCastJsonbValue(enum jbvType type, const char *sqltype, Node *escontext)
 
 	for (size_t i = 0; i < lengthof(messages); i++)
 		if (messages[i].type == type)
-			ereturn(escontext, (Datum) 0,
+		{
+			errsave(escontext,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg(messages[i].msg, sqltype)));
+			return;
+		}
 
 	/* should be unreachable */
 	elog(ERROR, "unknown jsonb type: %d", (int) type);
-	return (Datum) 0;
 }
 
 Datum
@@ -1880,47 +1882,65 @@ jsonb_bool(PG_FUNCTION_ARGS)
 	Jsonb	   *in = PG_GETARG_JSONB_P(0);
 	JsonbValue	v;
 
-	if (!JsonbExtractScalar(&in->root, &v))
-		return cannotCastJsonbValue(v.type, "boolean", fcinfo->context);
+	if (!JsonbExtractScalar(&in->root, &v) ||
+		(v.type != jbvNull && v.type != jbvBool))
+	{
+		cannotCastJsonbValue(v.type, "boolean", fcinfo->context);
+		PG_RETURN_SOFT_ERROR();
+	}
 
 	if (v.type == jbvNull)
 	{
 		PG_FREE_IF_COPY(in, 0);
 		PG_RETURN_NULL();
 	}
-
-	if (v.type != jbvBool)
-		return cannotCastJsonbValue(v.type, "boolean", fcinfo->context);
 
 	PG_FREE_IF_COPY(in, 0);
 
 	PG_RETURN_BOOL(v.val.boolean);
 }
 
+/*
+ * Get the number that a jsonb value consists of, for a cast to "sqltype".
+ *
+ * JSON null yields *result = NULL.  Otherwise it points into the jsonb value.
+ * Returns false after a soft error.
+ */
+pg_nodiscard static bool
+jsonb_get_number_safe(Jsonb *in, const char *sqltype, Numeric *result,
+					  Node *escontext)
+{
+	JsonbValue	v;
+
+	if (!JsonbExtractScalar(&in->root, &v) ||
+		(v.type != jbvNull && v.type != jbvNumeric))
+	{
+		cannotCastJsonbValue(v.type, sqltype, escontext);
+		return false;
+	}
+
+	*result = (v.type == jbvNumeric) ? v.val.numeric : NULL;
+	return true;
+}
+
 Datum
 jsonb_numeric(PG_FUNCTION_ARGS)
 {
 	Jsonb	   *in = PG_GETARG_JSONB_P(0);
-	JsonbValue	v;
+	Numeric		num;
 	Numeric		retValue;
 
-	if (!JsonbExtractScalar(&in->root, &v))
-		return cannotCastJsonbValue(v.type, "numeric", fcinfo->context);
+	if (!jsonb_get_number_safe(in, "numeric", &num, fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
 
-	if (v.type == jbvNull)
+	if (num == NULL)
 	{
 		PG_FREE_IF_COPY(in, 0);
 		PG_RETURN_NULL();
 	}
 
-	if (v.type != jbvNumeric)
-		return cannotCastJsonbValue(v.type, "numeric", fcinfo->context);
-
-	/*
-	 * v.val.numeric points into jsonb body, so we need to make a copy to
-	 * return
-	 */
-	retValue = DatumGetNumericCopy(NumericGetDatum(v.val.numeric));
+	/* num points into the jsonb body, so we need to make a copy to return */
+	retValue = DatumGetNumericCopy(NumericGetDatum(num));
 
 	PG_FREE_IF_COPY(in, 0);
 
@@ -1931,135 +1951,122 @@ Datum
 jsonb_int2(PG_FUNCTION_ARGS)
 {
 	Jsonb	   *in = PG_GETARG_JSONB_P(0);
-	JsonbValue	v;
-	Datum		retValue;
+	Numeric		num;
+	int16		retValue;
 
-	if (!JsonbExtractScalar(&in->root, &v))
-		return cannotCastJsonbValue(v.type, "smallint", fcinfo->context);
+	if (!jsonb_get_number_safe(in, "smallint", &num, fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
 
-	if (v.type == jbvNull)
+	if (num == NULL)
 	{
 		PG_FREE_IF_COPY(in, 0);
 		PG_RETURN_NULL();
 	}
 
-	if (v.type != jbvNumeric)
-		return cannotCastJsonbValue(v.type, "smallint", fcinfo->context);
-
-	retValue = DirectFunctionCall1(numeric_int2,
-								   NumericGetDatum(v.val.numeric));
+	if (!numeric_int2_safe(num, &retValue, fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
 
 	PG_FREE_IF_COPY(in, 0);
 
-	PG_RETURN_DATUM(retValue);
+	PG_RETURN_INT16(retValue);
 }
 
 Datum
 jsonb_int4(PG_FUNCTION_ARGS)
 {
 	Jsonb	   *in = PG_GETARG_JSONB_P(0);
-	JsonbValue	v;
-	Datum		retValue;
+	Numeric		num;
+	int32		retValue;
 
-	if (!JsonbExtractScalar(&in->root, &v))
-		return cannotCastJsonbValue(v.type, "integer", fcinfo->context);
+	if (!jsonb_get_number_safe(in, "integer", &num, fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
 
-	if (v.type == jbvNull)
+	if (num == NULL)
 	{
 		PG_FREE_IF_COPY(in, 0);
 		PG_RETURN_NULL();
 	}
 
-	if (v.type != jbvNumeric)
-		return cannotCastJsonbValue(v.type, "integer", fcinfo->context);
-
-	retValue = DirectFunctionCall1(numeric_int4,
-								   NumericGetDatum(v.val.numeric));
+	retValue = numeric_int4_safe(num, fcinfo->context);
+	if (SOFT_ERROR_OCCURRED(fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
 
 	PG_FREE_IF_COPY(in, 0);
 
-	PG_RETURN_DATUM(retValue);
+	PG_RETURN_INT32(retValue);
 }
 
 Datum
 jsonb_int8(PG_FUNCTION_ARGS)
 {
 	Jsonb	   *in = PG_GETARG_JSONB_P(0);
-	JsonbValue	v;
-	Datum		retValue;
+	Numeric		num;
+	int64		retValue;
 
-	if (!JsonbExtractScalar(&in->root, &v))
-		return cannotCastJsonbValue(v.type, "bigint", fcinfo->context);
+	if (!jsonb_get_number_safe(in, "bigint", &num, fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
 
-	if (v.type == jbvNull)
+	if (num == NULL)
 	{
 		PG_FREE_IF_COPY(in, 0);
 		PG_RETURN_NULL();
 	}
 
-	if (v.type != jbvNumeric)
-		return cannotCastJsonbValue(v.type, "bigint", fcinfo->context);
-
-	retValue = DirectFunctionCall1(numeric_int8,
-								   NumericGetDatum(v.val.numeric));
+	retValue = numeric_int8_safe(num, fcinfo->context);
+	if (SOFT_ERROR_OCCURRED(fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
 
 	PG_FREE_IF_COPY(in, 0);
 
-	PG_RETURN_DATUM(retValue);
+	PG_RETURN_INT64(retValue);
 }
 
 Datum
 jsonb_float4(PG_FUNCTION_ARGS)
 {
 	Jsonb	   *in = PG_GETARG_JSONB_P(0);
-	JsonbValue	v;
-	Datum		retValue;
+	Numeric		num;
+	float4		retValue;
 
-	if (!JsonbExtractScalar(&in->root, &v))
-		return cannotCastJsonbValue(v.type, "real", fcinfo->context);
+	if (!jsonb_get_number_safe(in, "real", &num, fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
 
-	if (v.type == jbvNull)
+	if (num == NULL)
 	{
 		PG_FREE_IF_COPY(in, 0);
 		PG_RETURN_NULL();
 	}
 
-	if (v.type != jbvNumeric)
-		return cannotCastJsonbValue(v.type, "real", fcinfo->context);
-
-	retValue = DirectFunctionCall1(numeric_float4,
-								   NumericGetDatum(v.val.numeric));
+	if (!numeric_float4_safe(num, &retValue, fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
 
 	PG_FREE_IF_COPY(in, 0);
 
-	PG_RETURN_DATUM(retValue);
+	PG_RETURN_FLOAT4(retValue);
 }
 
 Datum
 jsonb_float8(PG_FUNCTION_ARGS)
 {
 	Jsonb	   *in = PG_GETARG_JSONB_P(0);
-	JsonbValue	v;
-	Datum		retValue;
+	Numeric		num;
+	float8		retValue;
 
-	if (!JsonbExtractScalar(&in->root, &v))
-		return cannotCastJsonbValue(v.type, "double precision", fcinfo->context);
+	if (!jsonb_get_number_safe(in, "double precision", &num, fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
 
-	if (v.type == jbvNull)
+	if (num == NULL)
 	{
 		PG_FREE_IF_COPY(in, 0);
 		PG_RETURN_NULL();
 	}
 
-	if (v.type != jbvNumeric)
-		return cannotCastJsonbValue(v.type, "double precision", fcinfo->context);
-
-	retValue = DirectFunctionCall1(numeric_float8,
-								   NumericGetDatum(v.val.numeric));
+	if (!numeric_float8_safe(num, &retValue, fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
 
 	PG_FREE_IF_COPY(in, 0);
 
-	PG_RETURN_DATUM(retValue);
+	PG_RETURN_FLOAT8(retValue);
 }
 
 /*

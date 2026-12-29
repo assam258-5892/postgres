@@ -344,6 +344,17 @@ memory context.  However, resources such as locks, open files, or buffer
 pins must be closed out cleanly, as they would be in the non-error code
 path.
 
+A conversion that is needed by more than one SQL-callable function, for
+example by an input function and a cast function, should have a single C-level
+body of this form, which all of them call:
+	pg_nodiscard bool foo_safe(..., T *result, Node *escontext)
+It returns false after reporting an error with errsave(), and leaves *result
+alone then.  The callers need not look into the ErrorSaveContext, and the
+compiler warns if they ignore a failure.  A SQL-callable function passes
+fcinfo->context, and does PG_RETURN_SOFT_ERROR() if it gets false.  If a
+conversion function contains an ereport(ERROR) whose cause is not a bug, add a
+comment that says why the error cannot be soft.
+
 Conventions for callers that use the ErrorSaveContext mechanism
 to trap errors are discussed with the declaration of that struct,
 in nodes/miscnodes.h.

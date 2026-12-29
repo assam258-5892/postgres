@@ -4529,22 +4529,23 @@ int2_numeric(PG_FUNCTION_ARGS)
 }
 
 
-Datum
-numeric_int2(PG_FUNCTION_ARGS)
+/*
+ * Convert numeric to int2.  Returns false after a soft error.
+ */
+bool
+numeric_int2_safe(Numeric num, int16 *result, Node *escontext)
 {
-	Numeric		num = PG_GETARG_NUMERIC(0);
 	NumericVar	x;
 	int64		val;
-	int16		result;
 
 	if (NUMERIC_IS_SPECIAL(num))
 	{
 		if (NUMERIC_IS_NAN(num))
-			ereturn(fcinfo->context, (Datum) 0,
+			ereturn(escontext, false,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("cannot convert NaN to %s", "smallint")));
 		else
-			ereturn(fcinfo->context, (Datum) 0,
+			ereturn(escontext, false,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("cannot convert infinity to %s", "smallint")));
 	}
@@ -4552,18 +4553,24 @@ numeric_int2(PG_FUNCTION_ARGS)
 	/* Convert to variable format and thence to int8 */
 	init_var_from_num(num, &x);
 
-	if (!numericvar_to_int64(&x, &val))
-		ereturn(fcinfo->context, (Datum) 0,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("smallint out of range")));
-
-	if (unlikely(val < PG_INT16_MIN) || unlikely(val > PG_INT16_MAX))
-		ereturn(fcinfo->context, (Datum) 0,
+	if (!numericvar_to_int64(&x, &val) ||
+		unlikely(val < PG_INT16_MIN) || unlikely(val > PG_INT16_MAX))
+		ereturn(escontext, false,
 				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 				 errmsg("smallint out of range")));
 
 	/* Down-convert to int2 */
-	result = (int16) val;
+	*result = (int16) val;
+	return true;
+}
+
+Datum
+numeric_int2(PG_FUNCTION_ARGS)
+{
+	int16		result;
+
+	if (!numeric_int2_safe(PG_GETARG_NUMERIC(0), &result, fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
 
 	PG_RETURN_INT16(result);
 }
@@ -4605,35 +4612,47 @@ float8_numeric(PG_FUNCTION_ARGS)
 }
 
 
-Datum
-numeric_float8(PG_FUNCTION_ARGS)
+/*
+ * Convert numeric to float8.  Returns false after a soft error.
+ */
+bool
+numeric_float8_safe(Numeric num, float8 *result, Node *escontext)
 {
-	Numeric		num = PG_GETARG_NUMERIC(0);
 	char	   *tmp;
-	Datum		result;
+	Datum		val;
+	bool		ok;
 
 	if (NUMERIC_IS_SPECIAL(num))
 	{
 		if (NUMERIC_IS_PINF(num))
-			PG_RETURN_FLOAT8(get_float8_infinity());
+			*result = get_float8_infinity();
 		else if (NUMERIC_IS_NINF(num))
-			PG_RETURN_FLOAT8(-get_float8_infinity());
+			*result = -get_float8_infinity();
 		else
-			PG_RETURN_FLOAT8(get_float8_nan());
+			*result = get_float8_nan();
+		return true;
 	}
 
 	tmp = DatumGetCString(DirectFunctionCall1(numeric_out,
 											  NumericGetDatum(num)));
-	if (!DirectInputFunctionCallSafe(float8in, tmp,
-									 InvalidOid, -1,
-									 (Node *) fcinfo->context,
-									 &result))
-	{
-		pfree(tmp);
-		PG_RETURN_NULL();
-	}
+	ok = DirectInputFunctionCallSafe(float8in, tmp, InvalidOid, -1,
+									 escontext, &val);
+	pfree(tmp);
 
-	PG_RETURN_DATUM(result);
+	if (ok)
+		*result = DatumGetFloat8(val);
+	return ok;
+}
+
+Datum
+numeric_float8(PG_FUNCTION_ARGS)
+{
+	float8		result;
+
+	if (!numeric_float8_safe(PG_GETARG_NUMERIC(0), &result, fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
+
+	PG_RETURN_FLOAT8(result);
 }
 
 
@@ -4704,38 +4723,47 @@ float4_numeric(PG_FUNCTION_ARGS)
 }
 
 
-Datum
-numeric_float4(PG_FUNCTION_ARGS)
+/*
+ * Convert numeric to float4.  Returns false after a soft error.
+ */
+bool
+numeric_float4_safe(Numeric num, float4 *result, Node *escontext)
 {
-	Numeric		num = PG_GETARG_NUMERIC(0);
 	char	   *tmp;
-	Datum		result;
+	Datum		val;
+	bool		ok;
 
 	if (NUMERIC_IS_SPECIAL(num))
 	{
 		if (NUMERIC_IS_PINF(num))
-			PG_RETURN_FLOAT4(get_float4_infinity());
+			*result = get_float4_infinity();
 		else if (NUMERIC_IS_NINF(num))
-			PG_RETURN_FLOAT4(-get_float4_infinity());
+			*result = -get_float4_infinity();
 		else
-			PG_RETURN_FLOAT4(get_float4_nan());
+			*result = get_float4_nan();
+		return true;
 	}
 
 	tmp = DatumGetCString(DirectFunctionCall1(numeric_out,
 											  NumericGetDatum(num)));
-
-	if (!DirectInputFunctionCallSafe(float4in, tmp,
-									 InvalidOid, -1,
-									 (Node *) fcinfo->context,
-									 &result))
-	{
-		pfree(tmp);
-		PG_RETURN_NULL();
-	}
-
+	ok = DirectInputFunctionCallSafe(float4in, tmp, InvalidOid, -1,
+									 escontext, &val);
 	pfree(tmp);
 
-	PG_RETURN_DATUM(result);
+	if (ok)
+		*result = DatumGetFloat4(val);
+	return ok;
+}
+
+Datum
+numeric_float4(PG_FUNCTION_ARGS)
+{
+	float4		result;
+
+	if (!numeric_float4_safe(PG_GETARG_NUMERIC(0), &result, fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
+
+	PG_RETURN_FLOAT4(result);
 }
 
 

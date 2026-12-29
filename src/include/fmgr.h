@@ -354,6 +354,17 @@ extern struct HeapTupleHeaderData *DatumGetHeapTupleHeaderCopy(Datum t);
 #define PG_RETURN_NULL()  \
 	do { fcinfo->isnull = true; return (Datum) 0; } while (0)
 
+/*
+ * To return after an error was reported in fcinfo->context do this (you need
+ * nodes/miscnodes.h, too):
+ */
+#define PG_RETURN_SOFT_ERROR() \
+	do { \
+		Assert(SOFT_ERROR_OCCURRED(fcinfo->context)); \
+		fcinfo->isnull = true; \
+		return (Datum) 0; \
+	} while (0)
+
 /* A few internal functions return void (which is not the same as NULL!) */
 #define PG_RETURN_VOID()	 return (Datum) 0
 
