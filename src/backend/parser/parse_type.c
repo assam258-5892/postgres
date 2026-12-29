@@ -786,10 +786,17 @@ parseTypeString(const char *str, Oid *typeid_p, int32 *typmod_p,
 				Node *escontext)
 {
 	TypeName   *typeName;
+	char	   *nspname;
+	char	   *typname;
 	Type		tup;
 
 	typeName = typeStringToTypeName(str, escontext);
 	if (typeName == NULL)
+		return false;
+
+	/* LookupTypeName() would throw this error */
+	if (!DeconstructQualifiedNameSafe(typeName->names, &nspname, &typname,
+									  escontext))
 		return false;
 
 	tup = LookupTypeName(NULL, typeName, typmod_p,

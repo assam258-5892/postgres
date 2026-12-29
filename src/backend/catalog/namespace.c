@@ -46,6 +46,7 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "nodes/miscnodes.h"
 #include "storage/ipc.h"
 #include "storage/lmgr.h"
 #include "storage/proc.h"
@@ -455,15 +456,8 @@ RangeVarGetRelidExtended(const RangeVar *relation, LOCKMODE lockmode,
 	/*
 	 * We check the catalog name and then ignore it.
 	 */
-	if (relation->catalogname)
-	{
-		if (strcmp(relation->catalogname, get_database_name(MyDatabaseId)) != 0)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("cross-database references are not implemented: \"%s.%s.%s\"",
-							relation->catalogname, relation->schemaname,
-							relation->relname)));
-	}
+	if (!RangeVarCheckCatalogSafe(relation, NULL))
+		elog(ERROR, "unexpected soft error");
 
 	/*
 	 * DDL operations can change the results of a name lookup.  Since all such
@@ -3374,6 +3368,24 @@ DeconstructQualifiedName(const List *names,
 						 char **nspname_p,
 						 char **objname_p)
 {
+	if (!DeconstructQualifiedNameSafe(names, nspname_p, objname_p, NULL))
+		elog(ERROR, "unexpected soft error");
+}
+
+/*
+ * DeconstructQualifiedNameSafe
+ *		As above, but return false after a soft error.
+ *
+ * The lookup functions in this file do not take an ErrorSaveContext.  Input
+ * functions call this first, so that the lookup does not throw an error
+ * because of the form of the name.
+ */
+bool
+DeconstructQualifiedNameSafe(const List *names,
+							 char **nspname_p,
+							 char **objname_p,
+							 Node *escontext)
+{
 	char	   *catalogname;
 	char	   *schemaname = NULL;
 	char	   *objname = NULL;
@@ -3396,21 +3408,21 @@ DeconstructQualifiedName(const List *names,
 			 * We check the catalog name and then ignore it.
 			 */
 			if (strcmp(catalogname, get_database_name(MyDatabaseId)) != 0)
-				ereport(ERROR,
+				ereturn(escontext, false,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("cross-database references are not implemented: %s",
 								NameListToString(names))));
 			break;
 		default:
-			ereport(ERROR,
+			ereturn(escontext, false,
 					(errcode(ERRCODE_SYNTAX_ERROR),
 					 errmsg("improper qualified name (too many dotted names): %s",
 							NameListToString(names))));
-			break;
 	}
 
 	*nspname_p = schemaname;
 	*objname_p = objname;
+	return true;
 }
 
 /*
@@ -3625,6 +3637,21 @@ get_namespace_oid(const char *nspname, bool missing_ok)
 RangeVar *
 makeRangeVarFromNameList(const List *names)
 {
+	RangeVar   *rel;
+
+	if (!makeRangeVarFromNameListSafe(names, &rel, NULL))
+		elog(ERROR, "unexpected soft error");
+	return rel;
+}
+
+/*
+ * makeRangeVarFromNameListSafe
+ *		As above, but return false after a soft error.
+ */
+bool
+makeRangeVarFromNameListSafe(const List *names, RangeVar **result,
+							 Node *escontext)
+{
 	RangeVar   *rel = makeRangeVar(NULL, NULL, -1);
 
 	switch (list_length(names))
@@ -3642,14 +3669,33 @@ makeRangeVarFromNameList(const List *names)
 			rel->relname = strVal(lthird(names));
 			break;
 		default:
-			ereport(ERROR,
+			ereturn(escontext, false,
 					(errcode(ERRCODE_SYNTAX_ERROR),
 					 errmsg("improper relation name (too many dotted names): %s",
 							NameListToString(names))));
-			break;
 	}
 
-	return rel;
+	*result = rel;
+	return true;
+}
+
+/*
+ * RangeVarCheckCatalogSafe
+ *		Check that the catalog name, if any, is that of the current database.
+ *
+ * Returns false after a soft error.
+ */
+bool
+RangeVarCheckCatalogSafe(const RangeVar *relation, Node *escontext)
+{
+	if (relation->catalogname &&
+		strcmp(relation->catalogname, get_database_name(MyDatabaseId)) != 0)
+		ereturn(escontext, false,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cross-database references are not implemented: \"%s.%s.%s\"",
+						relation->catalogname, relation->schemaname,
+						relation->relname)));
+	return true;
 }
 
 /*

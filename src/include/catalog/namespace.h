@@ -160,6 +160,10 @@ extern bool TSConfigIsVisible(Oid cfgid);
 extern void DeconstructQualifiedName(const List *names,
 									 char **nspname_p,
 									 char **objname_p);
+pg_nodiscard extern bool DeconstructQualifiedNameSafe(const List *names,
+													  char **nspname_p,
+													  char **objname_p,
+													  Node *escontext);
 extern Oid	LookupNamespaceNoError(const char *nspname);
 extern Oid	LookupExplicitNamespace(const char *nspname, bool missing_ok);
 extern Oid	get_namespace_oid(const char *nspname, bool missing_ok);
@@ -168,6 +172,11 @@ extern Oid	LookupCreationNamespace(const char *nspname);
 extern void CheckSetNamespace(Oid oldNspOid, Oid nspOid);
 extern Oid	QualifiedNameGetCreationNamespace(const List *names, char **objname_p);
 extern RangeVar *makeRangeVarFromNameList(const List *names);
+pg_nodiscard extern bool makeRangeVarFromNameListSafe(const List *names,
+													  RangeVar **result,
+													  Node *escontext);
+pg_nodiscard extern bool RangeVarCheckCatalogSafe(const RangeVar *relation,
+												  Node *escontext);
 extern char *NameListToString(const List *names);
 extern char *NameListToQuotedString(const List *names);
 

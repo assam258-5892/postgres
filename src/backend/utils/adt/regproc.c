@@ -44,6 +44,8 @@
 #include "utils/syscache.h"
 #include "utils/varlena.h"
 
+pg_nodiscard static bool relation_names_to_oid(List *names, bool check_schema,
+											   Oid *result, Node *escontext);
 static bool parseNumericOid(char *string, Oid *result, Node *escontext);
 static bool parseDashOrOid(char *string, Oid *result, Node *escontext);
 static bool parseNameAndArgTypes(const char *string, bool allowNone,
@@ -70,6 +72,8 @@ regprocin(PG_FUNCTION_ARGS)
 	Node	   *escontext = fcinfo->context;
 	RegProcedure result;
 	List	   *names;
+	char	   *nspname;
+	char	   *objname;
 	FuncCandidateList clist;
 	int			fgc_flags;
 
@@ -93,6 +97,9 @@ regprocin(PG_FUNCTION_ARGS)
 	names = stringToQualifiedNameList(pro_name_or_oid, escontext);
 	if (names == NIL)
 		PG_RETURN_NULL();
+
+	if (!DeconstructQualifiedNameSafe(names, &nspname, &objname, escontext))
+		PG_RETURN_SOFT_ERROR();
 
 	clist = FuncnameGetCandidates(names, -1, NIL, false, false, false, true,
 								  &fgc_flags);
@@ -232,6 +239,8 @@ regprocedurein(PG_FUNCTION_ARGS)
 	Node	   *escontext = fcinfo->context;
 	RegProcedure result;
 	List	   *names;
+	char	   *nspname;
+	char	   *objname;
 	int			nargs;
 	Oid			argtypes[FUNC_MAX_ARGS];
 	FuncCandidateList clist;
@@ -255,6 +264,9 @@ regprocedurein(PG_FUNCTION_ARGS)
 							  &names, &nargs, argtypes,
 							  escontext))
 		PG_RETURN_NULL();
+
+	if (!DeconstructQualifiedNameSafe(names, &nspname, &objname, escontext))
+		PG_RETURN_SOFT_ERROR();
 
 	clist = FuncnameGetCandidates(names, nargs, NIL, false, false, false, true,
 								  &fgc_flags);
@@ -487,6 +499,8 @@ regoperin(PG_FUNCTION_ARGS)
 	Node	   *escontext = fcinfo->context;
 	Oid			result;
 	List	   *names;
+	char	   *nspname;
+	char	   *objname;
 	FuncCandidateList clist;
 	int			fgc_flags;
 
@@ -507,6 +521,9 @@ regoperin(PG_FUNCTION_ARGS)
 	names = stringToQualifiedNameList(opr_name_or_oid, escontext);
 	if (names == NIL)
 		PG_RETURN_NULL();
+
+	if (!DeconstructQualifiedNameSafe(names, &nspname, &objname, escontext))
+		PG_RETURN_SOFT_ERROR();
 
 	clist = OpernameGetCandidates(names, '\0', true, &fgc_flags);
 
@@ -650,6 +667,8 @@ regoperatorin(PG_FUNCTION_ARGS)
 	Node	   *escontext = fcinfo->context;
 	Oid			result;
 	List	   *names;
+	char	   *nspname;
+	char	   *objname;
 	int			nargs;
 	Oid			argtypes[FUNC_MAX_ARGS];
 
@@ -682,6 +701,9 @@ regoperatorin(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_TOO_MANY_ARGUMENTS),
 				 errmsg("too many arguments"),
 				 errhint("Provide two argument types for operator.")));
+
+	if (!DeconstructQualifiedNameSafe(names, &nspname, &objname, escontext))
+		PG_RETURN_SOFT_ERROR();
 
 	result = OpernameGetOprid(names, argtypes[0], argtypes[1]);
 
@@ -912,14 +934,8 @@ regclassin(PG_FUNCTION_ARGS)
 	if (names == NIL)
 		PG_RETURN_NULL();
 
-	/* We might not even have permissions on this relation; don't lock it. */
-	result = RangeVarGetRelid(makeRangeVarFromNameList(names), NoLock, true);
-
-	if (!OidIsValid(result))
-		ereturn(escontext, (Datum) 0,
-				(errcode(ERRCODE_UNDEFINED_TABLE),
-				 errmsg("relation \"%s\" does not exist",
-						NameListToString(names))));
+	if (!relation_names_to_oid(names, false, &result, escontext))
+		PG_RETURN_SOFT_ERROR();
 
 	PG_RETURN_OID(result);
 }
@@ -1037,6 +1053,8 @@ regcollationin(PG_FUNCTION_ARGS)
 	Node	   *escontext = fcinfo->context;
 	Oid			result;
 	List	   *names;
+	char	   *nspname;
+	char	   *objname;
 
 	/* Handle "-" or numeric OID */
 	if (parseDashOrOid(collation_name_or_oid, &result, escontext))
@@ -1055,6 +1073,9 @@ regcollationin(PG_FUNCTION_ARGS)
 	names = stringToQualifiedNameList(collation_name_or_oid, escontext);
 	if (names == NIL)
 		PG_RETURN_NULL();
+
+	if (!DeconstructQualifiedNameSafe(names, &nspname, &objname, escontext))
+		PG_RETURN_SOFT_ERROR();
 
 	result = get_collation_oid(names, true);
 
@@ -1332,6 +1353,8 @@ regconfigin(PG_FUNCTION_ARGS)
 	Node	   *escontext = fcinfo->context;
 	Oid			result;
 	List	   *names;
+	char	   *nspname;
+	char	   *objname;
 
 	/* Handle "-" or numeric OID */
 	if (parseDashOrOid(cfg_name_or_oid, &result, escontext))
@@ -1348,6 +1371,9 @@ regconfigin(PG_FUNCTION_ARGS)
 	names = stringToQualifiedNameList(cfg_name_or_oid, escontext);
 	if (names == NIL)
 		PG_RETURN_NULL();
+
+	if (!DeconstructQualifiedNameSafe(names, &nspname, &objname, escontext))
+		PG_RETURN_SOFT_ERROR();
 
 	result = get_ts_config_oid(names, true);
 
@@ -1442,6 +1468,8 @@ regdictionaryin(PG_FUNCTION_ARGS)
 	Node	   *escontext = fcinfo->context;
 	Oid			result;
 	List	   *names;
+	char	   *nspname;
+	char	   *objname;
 
 	/* Handle "-" or numeric OID */
 	if (parseDashOrOid(dict_name_or_oid, &result, escontext))
@@ -1458,6 +1486,9 @@ regdictionaryin(PG_FUNCTION_ARGS)
 	names = stringToQualifiedNameList(dict_name_or_oid, escontext);
 	if (names == NIL)
 		PG_RETURN_NULL();
+
+	if (!DeconstructQualifiedNameSafe(names, &nspname, &objname, escontext))
+		PG_RETURN_SOFT_ERROR();
 
 	result = get_ts_dict_oid(names, true);
 
@@ -1898,14 +1929,16 @@ regdatabasesend(PG_FUNCTION_ARGS)
 Datum
 text_regclass(PG_FUNCTION_ARGS)
 {
-	text	   *relname = PG_GETARG_TEXT_PP(0);
+	char	   *relname = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	Oid			result;
-	RangeVar   *rv;
+	List	   *names;
 
-	rv = makeRangeVarFromNameList(textToQualifiedNameList(relname));
+	names = stringToQualifiedNameList(relname, fcinfo->context);
+	if (names == NIL)
+		PG_RETURN_SOFT_ERROR();
 
-	/* We might not even have permissions on this relation; don't lock it. */
-	result = RangeVarGetRelid(rv, NoLock, false);
+	if (!relation_names_to_oid(names, true, &result, fcinfo->context))
+		PG_RETURN_SOFT_ERROR();
 
 	PG_RETURN_OID(result);
 }
@@ -1955,6 +1988,53 @@ stringToQualifiedNameList(const char *string, Node *escontext)
 /*****************************************************************************
  *	 SUPPORT ROUTINES														 *
  *****************************************************************************/
+
+/*
+ * Look up a relation by its possibly-qualified name.
+ *
+ * Returns false after a soft error.  If check_schema, a missing schema is
+ * reported as such, rather than as a missing relation: regclassin() and
+ * text_regclass() have always differed in this.
+ */
+static bool
+relation_names_to_oid(List *names, bool check_schema, Oid *result,
+					  Node *escontext)
+{
+	RangeVar   *rv;
+	Oid			relid;
+
+	if (!makeRangeVarFromNameListSafe(names, &rv, escontext) ||
+		!RangeVarCheckCatalogSafe(rv, escontext))
+		return false;
+
+	/*
+	 * We might not even have permissions on this relation; don't lock it.
+	 *
+	 * This throws an error if we have no permissions on the schema.  That is
+	 * not a property of the name, so do not make it a soft error.
+	 */
+	relid = RangeVarGetRelid(rv, NoLock, true);
+	if (!OidIsValid(relid))
+	{
+		if (check_schema && rv->schemaname &&
+			!OidIsValid(LookupExplicitNamespace(rv->schemaname, true)))
+			ereturn(escontext, false,
+					(errcode(ERRCODE_UNDEFINED_SCHEMA),
+					 errmsg("schema \"%s\" does not exist",
+							rv->schemaname)));
+
+		/* text_regclass() does not mention the catalog in this message */
+		if (check_schema && rv->catalogname)
+			names = list_copy_tail(names, 1);
+		ereturn(escontext, false,
+				(errcode(ERRCODE_UNDEFINED_TABLE),
+				 errmsg("relation \"%s\" does not exist",
+						NameListToString(names))));
+	}
+
+	*result = relid;
+	return true;
+}
 
 /*
  * Given a C string, see if it is all-digits (and not empty).

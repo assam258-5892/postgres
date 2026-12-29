@@ -160,6 +160,11 @@ SELECT to_regdatabase('Nonexistent');
 SELECT to_regdatabase('"Nonexistent"');
 SELECT to_regdatabase('foo.bar');
 
+-- malformed name
+
+SELECT to_regclass('way.too.many.names');
+SELECT to_regproc('no_such_catalog.schema.name');
+
 -- Test to_regtypemod
 SELECT to_regtypemod('text');
 SELECT to_regtypemod('timestamp(4)');
@@ -184,10 +189,14 @@ SELECT * FROM pg_input_error_info('ng_catalog.abs(numeric)', 'regprocedure');
 SELECT * FROM pg_input_error_info('ng_catalog.abs(numeric', 'regprocedure');
 SELECT * FROM pg_input_error_info('regress_regrole_test', 'regrole');
 SELECT * FROM pg_input_error_info('no_such_type', 'regtype');
+SELECT * FROM pg_input_error_info('way.too.many.names', 'regtype');
+SELECT * FROM pg_input_error_info('no_such_catalog.schema.name', 'regtype');
 SELECT * FROM pg_input_error_info('Nonexistent', 'regdatabase');
+
+-- the cast from text does not mention the database
+SELECT concat(current_database(), '.public.no_such_table')::text::regclass;
+SELECT 'no_such_schema.no_such_table'::text::regclass;
 
 -- Some cases that should be soft errors, but are not yet
 SELECT * FROM pg_input_error_info('incorrect type name syntax', 'regtype');
 SELECT * FROM pg_input_error_info('numeric(1,2,3)', 'regtype');  -- bogus typmod
-SELECT * FROM pg_input_error_info('way.too.many.names', 'regtype');
-SELECT * FROM pg_input_error_info('no_such_catalog.schema.name', 'regtype');
