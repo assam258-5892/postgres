@@ -44,10 +44,14 @@ SELECT '24:00:00.01 PDT'::timetz;  -- not allowed
 SELECT '23:59:60.01 PDT'::timetz;  -- not allowed
 SELECT '24:01:00 PDT'::timetz;  -- not allowed
 SELECT '25:00:00 PDT'::timetz;  -- not allowed
+SELECT '12:00:00 A15:59:59'::timetz;
+SELECT '12:00:00 A16'::timetz;  -- not allowed
+SELECT '12:00:00 A-16'::timetz;  -- not allowed
 
 -- Test non-error-throwing API
 SELECT pg_input_is_valid('12:00:00 PDT', 'timetz');
 SELECT pg_input_is_valid('25:00:00 PDT', 'timetz');
+SELECT pg_input_is_valid('12:00:00 A16', 'timetz');
 SELECT pg_input_is_valid('15:36:39 America/New_York', 'timetz');
 SELECT * FROM pg_input_error_info('25:00:00 PDT', 'timetz');
 SELECT * FROM pg_input_error_info('15:36:39 America/New_York', 'timetz');
@@ -105,4 +109,19 @@ SELECT f1 AS dat,
        f1 AT TIME ZONE INTERVAL '-10:00' AS dat_at_int
   FROM TIMETZ_TBL
   ORDER BY f1;
+ROLLBACK;
+
+-- displacements that the input function would reject
+SELECT '12:00:00+00'::timetz AT TIME ZONE 'A16';
+SELECT '12:00:00+00'::timetz AT TIME ZONE INTERVAL '16:00';
+BEGIN;
+SET LOCAL TimeZone TO 'A16';
+SAVEPOINT s;
+SELECT '12:00:00+00'::timetz AT LOCAL;
+ROLLBACK TO s;
+SELECT '12:00:00'::time::timetz;
+ROLLBACK TO s;
+SELECT '2000-01-01 00:00:00+00'::timestamptz::timetz;
+ROLLBACK TO s;
+SELECT current_time;
 ROLLBACK;

@@ -131,6 +131,20 @@ SELECT '25:00:00 PDT'::timetz;  -- not allowed
 ERROR:  date/time field value out of range: "25:00:00 PDT"
 LINE 1: SELECT '25:00:00 PDT'::timetz;
                ^
+SELECT '12:00:00 A15:59:59'::timetz;
+      timetz       
+-------------------
+ 12:00:00-15:59:59
+(1 row)
+
+SELECT '12:00:00 A16'::timetz;  -- not allowed
+ERROR:  time zone displacement out of range: "12:00:00 A16"
+LINE 1: SELECT '12:00:00 A16'::timetz;
+               ^
+SELECT '12:00:00 A-16'::timetz;  -- not allowed
+ERROR:  time zone displacement out of range: "12:00:00 A-16"
+LINE 1: SELECT '12:00:00 A-16'::timetz;
+               ^
 -- Test non-error-throwing API
 SELECT pg_input_is_valid('12:00:00 PDT', 'timetz');
  pg_input_is_valid 
@@ -139,6 +153,12 @@ SELECT pg_input_is_valid('12:00:00 PDT', 'timetz');
 (1 row)
 
 SELECT pg_input_is_valid('25:00:00 PDT', 'timetz');
+ pg_input_is_valid 
+-------------------
+ f
+(1 row)
+
+SELECT pg_input_is_valid('12:00:00 A16', 'timetz');
  pg_input_is_valid 
 -------------------
  f
@@ -326,4 +346,24 @@ SELECT f1 AS dat,
  23:59:59.99-07 | 20:59:59.99-10 | 20:59:59.99-10
 (12 rows)
 
+ROLLBACK;
+-- displacements that the input function would reject
+SELECT '12:00:00+00'::timetz AT TIME ZONE 'A16';
+ERROR:  time zone displacement out of range
+SELECT '12:00:00+00'::timetz AT TIME ZONE INTERVAL '16:00';
+ERROR:  time zone displacement out of range
+BEGIN;
+SET LOCAL TimeZone TO 'A16';
+SAVEPOINT s;
+SELECT '12:00:00+00'::timetz AT LOCAL;
+ERROR:  time zone displacement out of range
+ROLLBACK TO s;
+SELECT '12:00:00'::time::timetz;
+ERROR:  time zone displacement out of range
+ROLLBACK TO s;
+SELECT '2000-01-01 00:00:00+00'::timestamptz::timetz;
+ERROR:  time zone displacement out of range
+ROLLBACK TO s;
+SELECT current_time;
+ERROR:  time zone displacement out of range
 ROLLBACK;

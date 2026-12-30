@@ -143,6 +143,9 @@ struct pg_itm_in
 #define MAX_TZDISP_HOUR		15	/* maximum allowed hour part */
 #define TZDISP_LIMIT		((MAX_TZDISP_HOUR + 1) * SECS_PER_HOUR)
 
+/* Range-check a displacement in seconds */
+#define IS_VALID_TZDISP(tz) ((tz) > -TZDISP_LIMIT && (tz) < TZDISP_LIMIT)
+
 /*
  * We reserve the minimum and maximum integer values to represent
  * timestamp (or timestamptz) -infinity and +infinity.

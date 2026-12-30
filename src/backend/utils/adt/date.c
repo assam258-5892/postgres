@@ -353,7 +353,10 @@ GetSQLCurrentTime(int32 typmod)
 	GetCurrentTimeUsec(tm, &fsec, &tz);
 
 	result = palloc_object(TimeTzADT);
-	tm2timetz(tm, fsec, tz, result);
+	if (tm2timetz(tm, fsec, tz, result) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE),
+				 errmsg("time zone displacement out of range")));
 	AdjustTimeForTypmod(&(result->time), typmod);
 	return result;
 }
@@ -2377,10 +2380,16 @@ extract_time(PG_FUNCTION_ARGS)
 /*
  * tm2timetz()
  * Convert a tm structure to a time data type.
+ *
+ * Returns -1 if the zone displacement is out of range.  POSIX-style zone
+ * names can specify such displacements, but timetz_in() rejects them.
  */
 int
 tm2timetz(struct pg_tm *tm, fsec_t fsec, int tz, TimeTzADT *result)
 {
+	if (!IS_VALID_TZDISP(tz))
+		return -1;
+
 	result->time = ((((tm->tm_hour * MINS_PER_HOUR + tm->tm_min) * SECS_PER_MINUTE) + tm->tm_sec) *
 					USECS_PER_SEC) + fsec;
 	result->zone = tz;
@@ -2423,7 +2432,12 @@ timetz_in(PG_FUNCTION_ARGS)
 	}
 
 	result = palloc_object(TimeTzADT);
-	tm2timetz(tm, fsec, tz, result);
+	if (tm2timetz(tm, fsec, tz, result) != 0)
+	{
+		DateTimeParseError(DTERR_TZDISP_OVERFLOW, &extra, str,
+						   "time with time zone", escontext);
+		PG_RETURN_NULL();
+	}
 	AdjustTimeForTypmod(&(result->time), typmod);
 
 	PG_RETURN_TIMETZADT_P(result);
@@ -2473,7 +2487,7 @@ timetz_recv(PG_FUNCTION_ARGS)
 	result->zone = pq_getmsgint(buf, sizeof(result->zone));
 
 	/* Check for sane GMT displacement; see notes in datatype/timestamp.h */
-	if (result->zone <= -TZDISP_LIMIT || result->zone >= TZDISP_LIMIT)
+	if (!IS_VALID_TZDISP(result->zone))
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE),
 				 errmsg("time zone displacement out of range")));
@@ -2961,6 +2975,11 @@ time_timetz(PG_FUNCTION_ARGS)
 	GetCurrentDateTime(tm);
 	time2tm(time, tm, &fsec);
 	tz = DetermineTimeZoneOffset(tm, session_timezone);
+	/* this is due to the TimeZone setting, not the value: not a soft error */
+	if (!IS_VALID_TZDISP(tz))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE),
+				 errmsg("time zone displacement out of range")));
 
 	result = palloc_object(TimeTzADT);
 
@@ -2995,7 +3014,11 @@ timestamptz_timetz(PG_FUNCTION_ARGS)
 
 	result = palloc_object(TimeTzADT);
 
-	tm2timetz(tm, fsec, tz, result);
+	/* as in time_timetz(), not a soft error */
+	if (tm2timetz(tm, fsec, tz, result) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE),
+				 errmsg("time zone displacement out of range")));
 
 	PG_RETURN_TIMETZADT_P(result);
 }
@@ -3229,6 +3252,11 @@ timetz_zone(PG_FUNCTION_ARGS)
 					 errmsg("timestamp out of range")));
 	}
 
+	if (!IS_VALID_TZDISP(tz))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE),
+				 errmsg("time zone displacement out of range")));
+
 	result = palloc_object(TimeTzADT);
 
 	result->time = t->time + (t->zone - tz) * USECS_PER_SEC;
@@ -3268,6 +3296,11 @@ timetz_izone(PG_FUNCTION_ARGS)
 				 errmsg("interval time zone \"%s\" must not include months or days",
 						DatumGetCString(DirectFunctionCall1(interval_out,
 															PointerGetDatum(zone))))));
+
+	if (!IS_VALID_TZDISP(zone->time / USECS_PER_SEC))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE),
+				 errmsg("time zone displacement out of range")));
 
 	tz = -(zone->time / USECS_PER_SEC);
 
