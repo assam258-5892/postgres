@@ -151,6 +151,10 @@ SELECT '4714-11-24 00:00:00 BC'::timestamp;
 SELECT '4714-11-23 23:59:59 BC'::timestamp;  -- out of range
 SELECT '294276-12-31 23:59:59'::timestamp;
 SELECT '294277-01-01 00:00:00'::timestamp;  -- out of range
+SELECT '294276-12-31 23:59:59.4'::timestamp(0);
+SELECT '294276-12-31 23:59:59.5'::timestamp(0);  -- rounds out of range
+SELECT '294276-12-31 23:59:59.5'::timestamp::timestamp(0);
+SELECT pg_input_is_valid('294276-12-31 23:59:59.5', 'timestamp(0)');
 
 -- Demonstrate functions and operators
 SELECT d1 FROM TIMESTAMP_TBL

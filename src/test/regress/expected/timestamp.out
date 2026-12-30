@@ -292,6 +292,22 @@ SELECT '294277-01-01 00:00:00'::timestamp;  -- out of range
 ERROR:  timestamp out of range: "294277-01-01 00:00:00"
 LINE 1: SELECT '294277-01-01 00:00:00'::timestamp;
                ^
+SELECT '294276-12-31 23:59:59.4'::timestamp(0);
+         timestamp          
+----------------------------
+ Sun Dec 31 23:59:59 294276
+(1 row)
+
+SELECT '294276-12-31 23:59:59.5'::timestamp(0);  -- rounds out of range
+ERROR:  timestamp out of range
+SELECT '294276-12-31 23:59:59.5'::timestamp::timestamp(0);
+ERROR:  timestamp out of range
+SELECT pg_input_is_valid('294276-12-31 23:59:59.5', 'timestamp(0)');
+ pg_input_is_valid 
+-------------------
+ f
+(1 row)
+
 -- Demonstrate functions and operators
 SELECT d1 FROM TIMESTAMP_TBL
    WHERE d1 > timestamp without time zone '1997-01-02';

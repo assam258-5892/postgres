@@ -401,6 +401,12 @@ AdjustTimestampForTypmod(Timestamp *time, int32 typmod, Node *escontext)
 			*time = -((((-*time) + TimestampOffsets[typmod]) / TimestampScales[typmod])
 					  * TimestampScales[typmod]);
 		}
+
+		/* Values close to the upper limit may have been rounded past it */
+		if (!IS_VALID_TIMESTAMP(*time))
+			ereturn(escontext, false,
+					(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+					 errmsg("timestamp out of range")));
 	}
 
 	return true;

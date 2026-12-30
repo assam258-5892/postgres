@@ -2789,11 +2789,13 @@ executeDateTimeMethod(JsonPathExecContext *cxt, JsonPathItem *jsp,
 					result = DatumGetTimestamp(value);
 					AdjustTimestampForTypmod(&result, time_precision,
 											 (Node *) &escontext);
-					if (escontext.error_occurred)	/* should not happen */
+					if (escontext.error_occurred)	/* rounded out of range */
 						RETURN_ERROR(ereport(ERROR,
 											 (errcode(ERRCODE_INVALID_ARGUMENT_FOR_SQL_JSON_DATETIME_FUNCTION),
-											  errmsg("time precision of jsonpath item method .%s() is invalid",
-													 jspOperationName(jsp->type)))));
+											  errmsg("argument \"%s\" of jsonpath item method .%s() is invalid for type %s",
+													 text_to_cstring(datetime),
+													 jspOperationName(jsp->type),
+													 "timestamp"))));
 					value = TimestampGetDatum(result);
 
 					/* Update the typmod value with the user-given precision */
@@ -2870,11 +2872,13 @@ executeDateTimeMethod(JsonPathExecContext *cxt, JsonPathItem *jsp,
 					result = DatumGetTimestampTz(value);
 					AdjustTimestampForTypmod(&result, time_precision,
 											 (Node *) &escontext);
-					if (escontext.error_occurred)	/* should not happen */
+					if (escontext.error_occurred)	/* rounded out of range */
 						RETURN_ERROR(ereport(ERROR,
 											 (errcode(ERRCODE_INVALID_ARGUMENT_FOR_SQL_JSON_DATETIME_FUNCTION),
-											  errmsg("time precision of jsonpath item method .%s() is invalid",
-													 jspOperationName(jsp->type)))));
+											  errmsg("argument \"%s\" of jsonpath item method .%s() is invalid for type %s",
+													 text_to_cstring(datetime),
+													 jspOperationName(jsp->type),
+													 "timestamp with time zone"))));
 					value = TimestampTzGetDatum(result);
 
 					/* Update the typmod value with the user-given precision */

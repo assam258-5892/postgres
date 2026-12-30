@@ -828,6 +828,8 @@ select jsonb_path_query('"2023-08-15 12:34:56.789"', '$.timestamp(0)');
 select jsonb_path_query('"2023-08-15 12:34:56.789"', '$.timestamp(2)');
 select jsonb_path_query('"2023-08-15 12:34:56.789"', '$.timestamp(5)');
 select jsonb_path_query('"2023-08-15 12:34:56.789"', '$.timestamp(10)');
+select jsonb_path_query('"294276-12-31 23:59:59.5"', '$.timestamp(0)');
+select jsonb_path_query('"294276-12-31 23:59:59.5"', '$.timestamp(0)', silent => true);
 select jsonb_path_query('"2023-08-15 12:34:56.789012"', '$.timestamp(8)');
 
 -- Test .timestamp_tz()
@@ -855,6 +857,8 @@ select jsonb_path_query('"2023-08-15 12:34:56.789 +05:30"', '$.timestamp_tz(0)')
 select jsonb_path_query('"2023-08-15 12:34:56.789 +05:30"', '$.timestamp_tz(2)');
 select jsonb_path_query('"2023-08-15 12:34:56.789 +05:30"', '$.timestamp_tz(5)');
 select jsonb_path_query('"2023-08-15 12:34:56.789 +05:30"', '$.timestamp_tz(10)');
+select jsonb_path_query('"294276-12-31 23:59:59.5 +00"', '$.timestamp_tz(0)');
+select jsonb_path_query('"294276-12-31 23:59:59.5 +00"', '$.timestamp_tz(0)', silent => true);
 select jsonb_path_query('"2023-08-15 12:34:56.789012 +05:30"', '$.timestamp_tz(8)');
 
 

@@ -193,6 +193,8 @@ SELECT '294276-12-31 23:59:59+00'::timestamptz;
 SELECT '294276-12-31 15:59:59-08'::timestamptz;
 SELECT '294277-01-01 00:00:00+00'::timestamptz;  -- out of range
 SELECT '294277-12-31 16:00:00-08'::timestamptz;  -- out of range
+SELECT '294276-12-31 23:59:59.5+00'::timestamptz(0);  -- rounds out of range
+SELECT '294276-12-31 23:59:59.5+00'::timestamptz::timestamptz(0);
 
 -- Demonstrate functions and operators
 SELECT d1 FROM TIMESTAMPTZ_TBL

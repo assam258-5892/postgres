@@ -3430,6 +3430,13 @@ WARNING:  TIMESTAMP(10) precision reduced to maximum allowed, 6
  "2023-08-15T12:34:56.789"
 (1 row)
 
+select jsonb_path_query('"294276-12-31 23:59:59.5"', '$.timestamp(0)');
+ERROR:  argument "294276-12-31 23:59:59.5" of jsonpath item method .timestamp() is invalid for type timestamp
+select jsonb_path_query('"294276-12-31 23:59:59.5"', '$.timestamp(0)', silent => true);
+ jsonb_path_query 
+------------------
+(0 rows)
+
 select jsonb_path_query('"2023-08-15 12:34:56.789012"', '$.timestamp(8)');
 WARNING:  TIMESTAMP(8) precision reduced to maximum allowed, 6
        jsonb_path_query       
@@ -3520,6 +3527,13 @@ WARNING:  TIMESTAMP(10) WITH TIME ZONE precision reduced to maximum allowed, 6
 ---------------------------------
  "2023-08-15T12:34:56.789+05:30"
 (1 row)
+
+select jsonb_path_query('"294276-12-31 23:59:59.5 +00"', '$.timestamp_tz(0)');
+ERROR:  argument "294276-12-31 23:59:59.5 +00" of jsonpath item method .timestamp_tz() is invalid for type timestamp with time zone
+select jsonb_path_query('"294276-12-31 23:59:59.5 +00"', '$.timestamp_tz(0)', silent => true);
+ jsonb_path_query 
+------------------
+(0 rows)
 
 select jsonb_path_query('"2023-08-15 12:34:56.789012 +05:30"', '$.timestamp_tz(8)');
 WARNING:  TIMESTAMP(8) WITH TIME ZONE precision reduced to maximum allowed, 6
