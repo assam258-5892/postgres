@@ -89,6 +89,14 @@ SELECT '\377'::"char";
 SELECT 'a'::"char"::text;
 SELECT '\377'::"char"::text;
 SELECT '\000'::"char"::text;
+SELECT 'a'::"char"::bpchar;
+SELECT '\377'::"char"::bpchar;
+SELECT octet_length('\000'::"char"::bpchar);
+-- the escape does not fit into char(1): truncated only by an explicit cast
+SELECT '\377'::"char"::char(1);
+CREATE TEMP TABLE char1_tbl (f1 char(1));
+INSERT INTO char1_tbl VALUES ('\377'::"char");
+DROP TABLE char1_tbl;
 SELECT 'a'::text::"char";
 SELECT '\377'::text::"char";
 SELECT ''::text::"char";

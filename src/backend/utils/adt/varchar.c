@@ -348,20 +348,16 @@ bpchar(PG_FUNCTION_ARGS)
 
 /*
  * char_bpchar()
- * Convert char to bpchar(1).
+ * Convert char to bpchar.
  */
 Datum
 char_bpchar(PG_FUNCTION_ARGS)
 {
-	char		c = PG_GETARG_CHAR(0);
-	BpChar	   *result;
-
-	result = (BpChar *) palloc(VARHDRSZ + 1);
-
-	SET_VARSIZE(result, VARHDRSZ + 1);
-	*(VARDATA(result)) = c;
-
-	PG_RETURN_BPCHAR_P(result);
+	/*
+	 * The conversion rules are those of char_text(): neither 0x00 nor a
+	 * high-bit-set byte may be copied as is.  The representation is the same.
+	 */
+	return char_text(fcinfo);
 }
 
 

@@ -179,6 +179,35 @@ SELECT '\000'::"char"::text;
  
 (1 row)
 
+SELECT 'a'::"char"::bpchar;
+ bpchar 
+--------
+ a
+(1 row)
+
+SELECT '\377'::"char"::bpchar;
+ bpchar 
+--------
+ \377
+(1 row)
+
+SELECT octet_length('\000'::"char"::bpchar);
+ octet_length 
+--------------
+            0
+(1 row)
+
+-- the escape does not fit into char(1): truncated only by an explicit cast
+SELECT '\377'::"char"::char(1);
+ bpchar 
+--------
+ \
+(1 row)
+
+CREATE TEMP TABLE char1_tbl (f1 char(1));
+INSERT INTO char1_tbl VALUES ('\377'::"char");
+ERROR:  value too long for type character(1)
+DROP TABLE char1_tbl;
 SELECT 'a'::text::"char";
  char 
 ------
