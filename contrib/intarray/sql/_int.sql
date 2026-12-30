@@ -104,6 +104,8 @@ FROM (VALUES ('1&(2&(4&(5|6)))'),
       AS a(str),
      LATERAL pg_input_error_info(a.str, 'query_int') as errinfo;
 
+SELECT CAST('1&' AS query_int DEFAULT '1' ON CONVERSION ERROR);
+
 
 
 CREATE TABLE test__int( a int[] );

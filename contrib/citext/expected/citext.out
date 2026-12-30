@@ -10,6 +10,16 @@ WHERE opc.oid >= 16384 AND NOT amvalidate(opc.oid);
 --------+---------
 (0 rows)
 
+-- The input and cast functions are error safe
+SELECT CAST('abc'::bpchar AS citext DEFAULT NULL ON CONVERSION ERROR),
+       CAST(true AS citext DEFAULT NULL ON CONVERSION ERROR),
+       CAST('::1'::inet AS citext DEFAULT NULL ON CONVERSION ERROR),
+       CAST(1 AS citext DEFAULT NULL ON CONVERSION ERROR);
+ citext | citext | citext  | citext 
+--------+--------+---------+--------
+ abc    | true   | ::1/128 | 1
+(1 row)
+
 -- Test the operators and indexing functions
 -- Test = and <>.
 SELECT 'a'::citext = 'a'::citext AS t;

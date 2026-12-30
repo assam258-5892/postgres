@@ -9,7 +9,8 @@ OBJS = \
 
 EXTENSION = seg
 DATA = seg--1.1.sql seg--1.1--1.2.sql seg--1.2--1.3.sql seg--1.3--1.4.sql \
-	seg--1.0--1.1.sql
+	seg--1.0--1.1.sql \
+	seg--1.4--1.5.sql
 PGFILEDESC = "seg - line segment data type"
 
 HEADERS = segdata.h

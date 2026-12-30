@@ -350,6 +350,12 @@ SELECT * FROM pg_input_error_info('-1e-700', 'cube');
  "-1e-700" is out of range for type double precision |        |      | 22003
 (1 row)
 
+SELECT CAST('[(1),]' AS cube DEFAULT '(1)' ON CONVERSION ERROR);
+ cube 
+------
+ (1)
+(1 row)
+
 --
 -- Testing building cubes from float8 values
 --

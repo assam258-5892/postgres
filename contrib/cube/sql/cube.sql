@@ -84,6 +84,7 @@ SELECT pg_input_is_valid('(1,2)', 'cube');
 SELECT pg_input_is_valid('[(1),]', 'cube');
 SELECT pg_input_is_valid('-1e-700', 'cube');
 SELECT * FROM pg_input_error_info('-1e-700', 'cube');
+SELECT CAST('[(1),]' AS cube DEFAULT '(1)' ON CONVERSION ERROR);
 
 --
 -- Testing building cubes from float8 values

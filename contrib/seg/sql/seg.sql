@@ -264,3 +264,5 @@ FROM unnest(ARRAY['-1 .. 1'::text,
                   '1 e7',
                   '1e700']) str,
      LATERAL pg_input_error_info(str, 'seg') as errinfo;
+
+SELECT CAST('2 .. 1' AS seg DEFAULT '1 .. 2' ON CONVERSION ERROR);

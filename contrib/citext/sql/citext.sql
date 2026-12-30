@@ -9,6 +9,12 @@ SELECT amname, opcname
 FROM pg_opclass opc LEFT JOIN pg_am am ON am.oid = opcmethod
 WHERE opc.oid >= 16384 AND NOT amvalidate(opc.oid);
 
+-- The input and cast functions are error safe
+SELECT CAST('abc'::bpchar AS citext DEFAULT NULL ON CONVERSION ERROR),
+       CAST(true AS citext DEFAULT NULL ON CONVERSION ERROR),
+       CAST('::1'::inet AS citext DEFAULT NULL ON CONVERSION ERROR),
+       CAST(1 AS citext DEFAULT NULL ON CONVERSION ERROR);
+
 -- Test the operators and indexing functions
 
 -- Test = and <>.

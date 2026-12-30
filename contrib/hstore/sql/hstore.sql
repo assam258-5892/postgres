@@ -60,6 +60,10 @@ select pg_input_is_valid('a=>b', 'hstore');
 select pg_input_is_valid('a=b', 'hstore');
 select * from pg_input_error_info('a=b', 'hstore');
 select * from pg_input_error_info(' =>b', 'hstore');
+select cast('a=b' as hstore default 'c=>d' on conversion error);
+select cast(x as hstore default 'c=>d' on conversion error)
+from (values ('{a,1,b,NULL}'::text[]), ('{{a,1},{b,2}}'), ('{}'), ('{a}'),
+      ('{{a,b,c}}'), ('{{{a,b}}}'), ('{NULL,1}')) t(x);
 
 
 -- -> operator

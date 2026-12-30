@@ -276,6 +276,26 @@ select * from pg_input_error_info(' =>b', 'hstore');
  syntax error in hstore, near "=" at position 1 |        |      | 42601
 (1 row)
 
+select cast('a=b' as hstore default 'c=>d' on conversion error);
+  hstore  
+----------
+ "c"=>"d"
+(1 row)
+
+select cast(x as hstore default 'c=>d' on conversion error)
+from (values ('{a,1,b,NULL}'::text[]), ('{{a,1},{b,2}}'), ('{}'), ('{a}'),
+      ('{{a,b,c}}'), ('{{{a,b}}}'), ('{NULL,1}')) t(x);
+          x          
+---------------------
+ "a"=>"1", "b"=>NULL
+ "a"=>"1", "b"=>"2"
+ 
+ "c"=>"d"
+ "c"=>"d"
+ "c"=>"d"
+ "c"=>"d"
+(7 rows)
+
 -- -> operator
 select 'aa=>b, c=>d , b=>16'::hstore->'c';
  ?column? 

@@ -279,6 +279,33 @@ FROM (VALUES ('9780123456786', 'UPC'),
  9771234567003 | ISSN  | t  |                |                                                        |        | 
 (3 rows)
 
+SELECT CAST(x AS isbn DEFAULT NULL ON CONVERSION ERROR), CAST(x AS ean13 DEFAULT NULL ON CONVERSION ERROR)
+FROM (VALUES ('0-306-40615-2'), ('9780306406157'), ('0-306-40615-3')) t(x);
+       x       |         x         
+---------------+-------------------
+ 0-306-40615-2 | 
+ 0-306-40615-2 | 978-0-306-40615-7
+               | 
+(3 rows)
+
+SELECT x, CAST(x AS isbn DEFAULT NULL ON CONVERSION ERROR) AS isbn,
+       CAST(x AS isbn13 DEFAULT NULL ON CONVERSION ERROR) AS isbn13,
+       CAST(x AS ismn DEFAULT NULL ON CONVERSION ERROR) AS ismn,
+       CAST(x AS ismn13 DEFAULT NULL ON CONVERSION ERROR) AS ismn13,
+       CAST(x AS issn DEFAULT NULL ON CONVERSION ERROR) AS issn,
+       CAST(x AS issn13 DEFAULT NULL ON CONVERSION ERROR) AS issn13,
+       CAST(x AS upc DEFAULT NULL ON CONVERSION ERROR) AS upc
+FROM (VALUES ('9780306406157'::ean13), ('9790123456785'), ('9771234567003'),
+      ('0220356483481'), ('4006381333931')) t(x);
+         x         |     isbn      |      isbn13       |     ismn      |      ismn13       |   issn    |      issn13       |     upc      
+-------------------+---------------+-------------------+---------------+-------------------+-----------+-------------------+--------------
+ 978-0-306-40615-7 | 0-306-40615-2 | 978-0-306-40615-7 |               |                   |           |                   | 
+ 979-0-1234-5678-5 |               |                   | M-1234-5678-5 | 979-0-1234-5678-5 |           |                   | 
+ 977-1234-567-00-3 |               |                   |               |                   | 1234-5679 | 977-1234-567-00-3 | 
+ 022-035648348-1   |               |                   |               |                   |           |                   | 220356483481
+ 400-638133393-1   |               |                   |               |                   |           |                   | 
+(5 rows)
+
 --
 -- test weak mode
 --

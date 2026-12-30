@@ -475,6 +475,10 @@ FROM (VALUES ('.2.3', 'ltree'),
       AS a(str,typ),
      LATERAL pg_input_error_info(a.str, a.typ) as errinfo;
 
+SELECT CAST('a..b' AS ltree DEFAULT 'a.b' ON CONVERSION ERROR),
+       CAST('a..b' AS lquery DEFAULT 'a.*' ON CONVERSION ERROR),
+       CAST('a &' AS ltxtquery DEFAULT 'a' ON CONVERSION ERROR);
+
 -- Test for overflow of lquery_level.totallen.
 SELECT (repeat('x', 255) || repeat('|' || repeat('x', 255), 256))::lquery;
 

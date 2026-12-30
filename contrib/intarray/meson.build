@@ -30,6 +30,7 @@ install_data(
   'intarray--1.2--1.3.sql',
   'intarray--1.3--1.4.sql',
   'intarray--1.4--1.5.sql',
+  'intarray--1.5--1.6.sql',
   kwargs: contrib_data_args,
 )
 

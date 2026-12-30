@@ -1340,3 +1340,9 @@ FROM unnest(ARRAY['-1 .. 1'::text,
  1e700    | f  | 22003          | "1e700" is out of range for type real |                              | 
 (6 rows)
 
+SELECT CAST('2 .. 1' AS seg DEFAULT '1 .. 2' ON CONVERSION ERROR);
+  seg   
+--------
+ 1 .. 2
+(1 row)
+

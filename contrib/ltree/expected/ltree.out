@@ -8241,6 +8241,14 @@ FROM (VALUES ('.2.3', 'ltree'),
  !tree & aWdf@* | ltxtquery | t  |                |                                    |                          | 
 (8 rows)
 
+SELECT CAST('a..b' AS ltree DEFAULT 'a.b' ON CONVERSION ERROR),
+       CAST('a..b' AS lquery DEFAULT 'a.*' ON CONVERSION ERROR),
+       CAST('a &' AS ltxtquery DEFAULT 'a' ON CONVERSION ERROR);
+ ltree | lquery | ltxtquery 
+-------+--------+-----------
+ a.b   | a.*    | a
+(1 row)
+
 -- Test for overflow of lquery_level.totallen.
 SELECT (repeat('x', 255) || repeat('|' || repeat('x', 255), 256))::lquery;
 ERROR:  lquery level is too large

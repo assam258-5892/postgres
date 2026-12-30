@@ -442,6 +442,12 @@ FROM (VALUES ('1&(2&(4&(5|6)))'),
  foo             | f  | 42601          | syntax error |        | 
 (3 rows)
 
+SELECT CAST('1&' AS query_int DEFAULT '1' ON CONVERSION ERROR);
+ query_int 
+-----------
+ 1
+(1 row)
+
 CREATE TABLE test__int( a int[] );
 \copy test__int from 'data/test__int.data'
 ANALYZE test__int;

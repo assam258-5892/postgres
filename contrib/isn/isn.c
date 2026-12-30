@@ -21,6 +21,7 @@
 #include "UPC.h"
 #include "fmgr.h"
 #include "isn.h"
+#include "nodes/miscnodes.h"
 #include "utils/guc.h"
 
 PG_MODULE_MAGIC_EXT(
@@ -338,11 +339,12 @@ checkdig(char *num, unsigned size)
  * ean2isn --- Try to convert an ean13 number to a UPC/ISxN number.
  *			   This doesn't verify for a valid check digit.
  *
- * If errorOK is false, ereport a useful error message if the ean13 is bad.
- * If errorOK is true, just return "false" for bad input.
+ * If the ean13 is bad, report a useful error message to escontext and return
+ * false.
  */
 static bool
-ean2isn(ean13 ean, bool errorOK, ean13 *result, enum isn_type accept)
+ean2isn(ean13 ean, struct Node *escontext, ean13 *result,
+		enum isn_type accept)
 {
 	enum isn_type type = INVALID;
 
@@ -402,32 +404,22 @@ ean2isn(ean13 ean, bool errorOK, ean13 *result, enum isn_type accept)
 	return true;
 
 eanwrongtype:
-	if (!errorOK)
-	{
-		if (type != EAN13)
-		{
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
-					 errmsg("cannot cast EAN13(%s) to %s for number: \"%s\"",
-							isn_names[type], isn_names[accept], buf)));
-		}
-		else
-		{
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
-					 errmsg("cannot cast %s to %s for number: \"%s\"",
-							isn_names[type], isn_names[accept], buf)));
-		}
-	}
-	return false;
+	if (type != EAN13)
+		ereturn(escontext, false,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("cannot cast EAN13(%s) to %s for number: \"%s\"",
+						isn_names[type], isn_names[accept], buf)));
+	else
+		ereturn(escontext, false,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("cannot cast %s to %s for number: \"%s\"",
+						isn_names[type], isn_names[accept], buf)));
 
 eantoobig:
-	if (!errorOK)
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("value \"%" PRIu64 "\" is out of range for %s type",
-						ean, isn_names[type])));
-	return false;
+	ereturn(escontext, false,
+			(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+			 errmsg("value \"%" PRIu64 "\" is out of range for %s type",
+					ean, isn_names[type])));
 }
 
 /*
@@ -1052,7 +1044,8 @@ isbn_cast_from_ean13(PG_FUNCTION_ARGS)
 	ean13		val = PG_GETARG_EAN13(0);
 	ean13		result;
 
-	(void) ean2isn(val, false, &result, ISBN);
+	if (!ean2isn(val, fcinfo->context, &result, ISBN))
+		PG_RETURN_SOFT_ERROR();
 
 	PG_RETURN_EAN13(result);
 }
@@ -1064,7 +1057,8 @@ ismn_cast_from_ean13(PG_FUNCTION_ARGS)
 	ean13		val = PG_GETARG_EAN13(0);
 	ean13		result;
 
-	(void) ean2isn(val, false, &result, ISMN);
+	if (!ean2isn(val, fcinfo->context, &result, ISMN))
+		PG_RETURN_SOFT_ERROR();
 
 	PG_RETURN_EAN13(result);
 }
@@ -1076,7 +1070,8 @@ issn_cast_from_ean13(PG_FUNCTION_ARGS)
 	ean13		val = PG_GETARG_EAN13(0);
 	ean13		result;
 
-	(void) ean2isn(val, false, &result, ISSN);
+	if (!ean2isn(val, fcinfo->context, &result, ISSN))
+		PG_RETURN_SOFT_ERROR();
 
 	PG_RETURN_EAN13(result);
 }
@@ -1088,7 +1083,8 @@ upc_cast_from_ean13(PG_FUNCTION_ARGS)
 	ean13		val = PG_GETARG_EAN13(0);
 	ean13		result;
 
-	(void) ean2isn(val, false, &result, UPC);
+	if (!ean2isn(val, fcinfo->context, &result, UPC))
+		PG_RETURN_SOFT_ERROR();
 
 	PG_RETURN_EAN13(result);
 }

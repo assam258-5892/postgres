@@ -44,8 +44,8 @@ typedef struct
 	int			plen;
 } HSParser;
 
-static bool hstoreCheckKeyLength(size_t len, HSParser *state);
-static bool hstoreCheckValLength(size_t len, HSParser *state);
+static bool hstoreCheckKeyLength(size_t len, Node *escontext);
+static bool hstoreCheckValLength(size_t len, Node *escontext);
 
 
 #define RESIZEPRSBUF \
@@ -241,7 +241,7 @@ parse_hstore(HSParser *state)
 				state->plen *= 2;
 				state->pairs = repalloc_array(state->pairs, Pairs, state->plen);
 			}
-			if (!hstoreCheckKeyLength(state->cur - state->word, state))
+			if (!hstoreCheckKeyLength(state->cur - state->word, state->escontext))
 				return false;
 			state->pairs[state->pcur].key = state->word;
 			state->pairs[state->pcur].keylen = state->cur - state->word;
@@ -287,7 +287,7 @@ parse_hstore(HSParser *state)
 					return false;
 				PRSEOF;
 			}
-			if (!hstoreCheckValLength(state->cur - state->word, state))
+			if (!hstoreCheckValLength(state->cur - state->word, state->escontext))
 				return false;
 			state->pairs[state->pcur].val = state->word;
 			state->pairs[state->pcur].vallen = state->cur - state->word;
@@ -430,10 +430,10 @@ hstoreCheckKeyLen(size_t len)
 }
 
 static bool
-hstoreCheckKeyLength(size_t len, HSParser *state)
+hstoreCheckKeyLength(size_t len, Node *escontext)
 {
 	if (len > HSTORE_MAX_KEY_LEN)
-		ereturn(state->escontext, false,
+		ereturn(escontext, false,
 				(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
 				 errmsg("string too long for hstore key")));
 	return true;
@@ -450,10 +450,10 @@ hstoreCheckValLen(size_t len)
 }
 
 static bool
-hstoreCheckValLength(size_t len, HSParser *state)
+hstoreCheckValLength(size_t len, Node *escontext)
 {
 	if (len > HSTORE_MAX_VALUE_LEN)
-		ereturn(state->escontext, false,
+		ereturn(escontext, false,
 				(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
 				 errmsg("string too long for hstore value")));
 	return true;
@@ -755,20 +755,20 @@ hstore_from_array(PG_FUNCTION_ARGS)
 
 		case 1:
 			if ((ARR_DIMS(in_array)[0]) % 2)
-				ereport(ERROR,
+				ereturn(fcinfo->context, (Datum) 0,
 						(errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
 						 errmsg("array must have even number of elements")));
 			break;
 
 		case 2:
 			if ((ARR_DIMS(in_array)[1]) != 2)
-				ereport(ERROR,
+				ereturn(fcinfo->context, (Datum) 0,
 						(errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
 						 errmsg("array must have two columns")));
 			break;
 
 		default:
-			ereport(ERROR,
+			ereturn(fcinfo->context, (Datum) 0,
 					(errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
 					 errmsg("wrong number of array subscripts")));
 	}
@@ -779,7 +779,7 @@ hstore_from_array(PG_FUNCTION_ARGS)
 
 	/* see discussion in hstoreArrayToPairs() */
 	if (count > MaxAllocSize / sizeof(Pairs))
-		ereport(ERROR,
+		ereturn(fcinfo->context, (Datum) 0,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("number of pairs (%d) exceeds the maximum allowed (%d)",
 						count, (int) (MaxAllocSize / sizeof(Pairs)))));
@@ -789,31 +789,30 @@ hstore_from_array(PG_FUNCTION_ARGS)
 	for (i = 0; i < count; ++i)
 	{
 		if (in_nulls[i * 2])
-			ereport(ERROR,
+			ereturn(fcinfo->context, (Datum) 0,
 					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 					 errmsg("null value not allowed for hstore key")));
 
+		pairs[i].key = VARDATA(DatumGetPointer(in_datums[i * 2]));
+		pairs[i].keylen = VARSIZE(DatumGetPointer(in_datums[i * 2])) - VARHDRSZ;
+		if (!hstoreCheckKeyLength(pairs[i].keylen, fcinfo->context))
+			PG_RETURN_SOFT_ERROR();
+
 		if (in_nulls[i * 2 + 1])
 		{
-			pairs[i].key = VARDATA(DatumGetPointer(in_datums[i * 2]));
 			pairs[i].val = NULL;
-			pairs[i].keylen =
-				hstoreCheckKeyLen(VARSIZE(DatumGetPointer(in_datums[i * 2])) - VARHDRSZ);
 			pairs[i].vallen = 4;
 			pairs[i].isnull = true;
-			pairs[i].needfree = false;
 		}
 		else
 		{
-			pairs[i].key = VARDATA(DatumGetPointer(in_datums[i * 2]));
 			pairs[i].val = VARDATA(DatumGetPointer(in_datums[i * 2 + 1]));
-			pairs[i].keylen =
-				hstoreCheckKeyLen(VARSIZE(DatumGetPointer(in_datums[i * 2])) - VARHDRSZ);
-			pairs[i].vallen =
-				hstoreCheckValLen(VARSIZE(DatumGetPointer(in_datums[i * 2 + 1])) - VARHDRSZ);
+			pairs[i].vallen = VARSIZE(DatumGetPointer(in_datums[i * 2 + 1])) - VARHDRSZ;
+			if (!hstoreCheckValLength(pairs[i].vallen, fcinfo->context))
+				PG_RETURN_SOFT_ERROR();
 			pairs[i].isnull = false;
-			pairs[i].needfree = false;
 		}
+		pairs[i].needfree = false;
 	}
 
 	count = hstoreUniquePairs(pairs, count, &buflen);

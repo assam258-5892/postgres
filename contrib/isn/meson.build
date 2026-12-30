@@ -22,6 +22,7 @@ install_data(
   'isn--1.1.sql',
   'isn--1.1--1.2.sql',
   'isn--1.2--1.3.sql',
+  'isn--1.3--1.4.sql',
   kwargs: contrib_data_args,
 )
 
