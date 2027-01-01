@@ -826,4 +826,163 @@ from (values (1, 1), (2, 2)) as t (a, b)
 group by rollup(a, ab)
 order by 1, 2;
 
+-- test that grouping expressions are not confused with other expressions that
+-- become equal to them after constant folding
+explain (verbose, costs off)
+select a, a + 1 as k
+from (values (1), (2)) as t (a)
+group by a, rollup(a + (2 - 1));
+
+select a, a + 1 as k, grouping(a + (2 - 1)) as g
+from (values (1), (2)) as t (a)
+group by a, rollup(a + (2 - 1))
+order by a, g;
+
+-- likewise in HAVING
+select a, grouping(a + (2 - 1)) as g
+from (values (1), (2)) as t (a)
+group by a, rollup(a + (2 - 1))
+having a + 1 = count(*) + 1
+order by a, g;
+
+-- likewise when a custom plan replaces a parameter by its value
+prepare gs_param(bool) as
+select a, count(*)
+from (values (1, 10), (2, 20)) as t (a, b)
+group by rollup(a, case when $1 then a else b end)
+having (case when $1 then a else b end) is null
+order by a;
+set plan_cache_mode = force_custom_plan;
+execute gs_param(true);
+set plan_cache_mode = force_generic_plan;
+execute gs_param(true);
+reset plan_cache_mode;
+deallocate gs_param;
+
+-- both expressions are nullable, but by different grouping sets
+select a, a + 1 as k
+from (values (1), (2)) as t (a)
+group by grouping sets ((a), (a + (2 - 1)))
+order by a, k;
+
+-- only the other expression is nullable
+select a, a + 1 as k
+from (values (1), (2)) as t (a)
+group by a + (2 - 1), rollup(a)
+order by a, k;
+
+-- two grouping expressions that become equal
+select (a + 1) * 10 as x, (a + (2 - 1)) * 10 as y
+from (values (1), (2)) as t (a)
+group by rollup(a + 1, a + (2 - 1))
+order by x, y;
+
+-- FILTER is evaluated before grouping columns are set to null
+select a, count(*) filter (where a = 1)
+from (values (1), (2)) as t (a)
+group by rollup(a)
+order by a;
+
+-- grouping expressions that reduce to the same Var
+create function gs_id(int) returns int language sql immutable as 'select $1';
+
+select a, gs_id(a) + 0 as y, a + 1 as k, grouping(gs_id(a)) as g
+from (values (1), (2)) as t (a)
+group by rollup(gs_id(a)), a, a + (2 - 1)
+order by a, g;
+
+-- an ungrouped Var allowed by functional dependency
+create temp table gs_pk (id int primary key, a int);
+insert into gs_pk values (1, 10), (2, 20);
+
+select id, a + 0 as y, grouping(gs_id(a)) as g
+from gs_pk
+group by id, rollup(gs_id(a))
+order by id, g;
+
+-- likewise in a direct argument of an ordered-set aggregate
+select id, rank(a) within group (order by a), grouping(gs_id(a)) as g
+from gs_pk
+group by id, rollup(gs_id(a))
+order by id, g;
+
+-- likewise with hashing, which doesn't need a sorted input
+set enable_sort = off;
+set enable_indexscan = off;
+select count(*), count(y)
+from (select id, a + 0 as y from gs_pk group by id, rollup(gs_id(a))) s;
+reset enable_sort;
+reset enable_indexscan;
+
+drop function gs_id(int);
+
+-- set-returning and other nullable grouping expressions together
+select b, generate_series(1, a) + 1 as k
+from (values (1, 1), (2, 1)) as t (a, b)
+group by rollup(b, generate_series(1, a))
+order by b, k;
+
+-- a set-returning grouping expression within a larger expression
+select generate_series(1, 2) + 1 as k
+from (values (1), (2)) as t (a)
+group by rollup(generate_series(1, 2))
+order by k;
+
+-- a volatile grouping expression
+select a, a + (random() * 0)::int + 1 as k
+from (values (1), (2)) as t (a)
+group by a, rollup(a + (random() * 0)::int + (2 - 1))
+order by a, k;
+
+-- outer references in a sublink, with a hashed subplan
+analyze gs_pk;
+select a, exists (select 1 from gs_pk p where p.a = t.a + 1) as e
+from (values (9), (10)) as t (a)
+group by a, rollup(a + (2 - 1))
+order by a, e;
+
+-- a volatile grouping expression without Vars
+select (random() * 0 + 1)::int as r, (random() * 0 + 1)::int + 1 as x, count(*)
+from (values (1), (2)) as t (a)
+group by rollup((random() * 0 + 1)::int)
+order by count(*), x;
+
+-- direct arguments of an ordered-set aggregate
+select a, rank(a + 1) within group (order by b), grouping(a + (2 - 1)) as g
+from (values (1, 1), (1, 3)) as t (a, b)
+group by a, rollup(a + (2 - 1))
+order by a, g;
+
+-- equality created by self-join elimination
+create temp table gs_pk2 (id int primary key, a int);
+insert into gs_pk2 values (1, 10), (2, 20);
+
+select t1.a, t2.a + 0 as y, grouping(t2.a) as g
+from gs_pk2 t1 join gs_pk2 t2 on t1.id = t2.id
+group by t1.a, rollup(t2.a)
+order by a, g;
+
+-- window functions above the grouping step
+select a, sum(a + 1) over (partition by a) as s, rank() over (order by a + 1)
+from (values (1), (2)) as t (a)
+group by grouping sets ((a + 1, a), (a))
+order by a, rank;
+
+-- grouping expressions can still use the ordering of an index
+create index on gs_pk2 ((a + 1), a);
+set enable_seqscan = off;
+set enable_hashagg = off;
+set enable_indexscan = on;
+explain (costs off)
+select a, a + 1 as k, count(*)
+from gs_pk2
+group by a + (2 - 1), rollup(a);
+explain (costs off)
+select a + 1 as k, count(*)
+from gs_pk2
+group by rollup(a + 1);
+reset enable_seqscan;
+reset enable_hashagg;
+reset enable_indexscan;
+
 -- end
