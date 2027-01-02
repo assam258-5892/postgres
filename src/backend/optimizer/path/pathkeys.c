@@ -1371,8 +1371,9 @@ make_pathkeys_for_sortclauses(PlannerInfo *root,
  * give rise to redundant pathkeys are removed from the sortclauses list
  * (which therefore must be pass-by-reference in this version).
  *
- * If remove_group_rtindex is true, then we need to remove the RT index of the
- * grouping step from the sort expressions before we make PathKeys for them.
+ * If remove_group_rtindex is true, then we need to remove the effects of the
+ * grouping step from the sort expressions before we make PathKeys for them;
+ * see strip_group_nulling.
  *
  * *sortable is set to true if all the sort clauses are in fact sortable.
  * If any are not, they are ignored except for setting *sortable false.
@@ -1413,10 +1414,7 @@ make_pathkeys_for_sortclauses_extended(PlannerInfo *root,
 		if (remove_group_rtindex)
 		{
 			Assert(root->group_rtindex > 0);
-			sortkey = (Expr *)
-				remove_nulling_relids((Node *) sortkey,
-									  bms_make_singleton(root->group_rtindex),
-									  NULL);
+			sortkey = (Expr *) strip_group_nulling(root, (Node *) sortkey);
 		}
 		pathkey = make_pathkey_from_sortop(root,
 										   sortkey,

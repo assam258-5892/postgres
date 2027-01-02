@@ -447,6 +447,16 @@ the value to go to null when appropriate at an outer join, in the same
 way as for normal Vars.  Thus, PlaceHolderVars are never seen outside
 the planner.
 
+We also use PlaceHolderVars for references to grouping columns that
+grouping sets can set to null.  Their phnullingrels contain the RT index
+of the RTE_GROUP RTE, and all references to the same column have the same
+phid.  setrefs.c uses that to find the column, because another expression
+could have become equal() to the grouping expression.  They exist only
+above the grouping step: strip_group_nulling() replaces them with the bare
+expressions for use below it, so they have no PlaceHolderInfo.  (The
+exceptions are set-returning grouping expressions, and volatile ones
+without Vars, which don't get a PlaceHolderVar.)
+
 PlaceHolderVars (PHVs) are more complicated than Vars in another way:
 their original value might need to be calculated at a join, not a
 base-level relation scan.  This can happen when a pulled-up subquery

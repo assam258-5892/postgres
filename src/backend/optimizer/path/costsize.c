@@ -6214,6 +6214,10 @@ set_subquery_size_estimates(PlannerInfo *root, RelOptInfo *rel)
 		if (te->resjunk)
 			continue;
 
+		/* Look through references to nullable grouping columns */
+		if (is_group_phv(subroot, texpr))
+			texpr = (Node *) ((PlaceHolderVar *) texpr)->phexpr;
+
 		/*
 		 * The subquery could be an expansion of a view that's had columns
 		 * added to it since the current query was parsed, so that there are
@@ -6686,6 +6690,10 @@ static int32
 get_expr_width(PlannerInfo *root, const Node *expr)
 {
 	int32		width;
+
+	/* Look through references to nullable grouping columns */
+	if (is_group_phv(root, unconstify(Node *, expr)))
+		expr = (const Node *) ((const PlaceHolderVar *) expr)->phexpr;
 
 	if (IsA(expr, Var))
 	{

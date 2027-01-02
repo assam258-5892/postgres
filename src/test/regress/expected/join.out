@@ -8867,8 +8867,8 @@ select d.* from d left join (select 1 as x from b group by rollup(x)) s
    Hash Cond: (d.a = (1))
    ->  Seq Scan on d
    ->  Hash
-         ->  MixedAggregate
-               Hash Key: 1
+         ->  GroupAggregate
+               Group Key: 1
                Group Key: ()
                ->  Seq Scan on b
 (8 rows)

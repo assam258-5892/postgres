@@ -534,8 +534,11 @@ SELECT * FROM check_estimated_rows('SELECT COUNT(*) FROM ndistinct GROUP BY ROLL
 
 -- likewise when a nullable grouping expression uses another grouping column
 SELECT * FROM check_estimated_rows('SELECT COUNT(*) FROM ndistinct GROUP BY a, ROLLUP ((a+1))');
-ERROR:  corrupt MVNDistinct entry
-CONTEXT:  PL/pgSQL function check_estimated_rows(text) line 7 at FOR over EXECUTE statement
+ estimated | actual 
+-----------+--------
+        22 |     22
+(1 row)
+
 SELECT * FROM check_estimated_rows('SELECT COUNT(*) FROM ndistinct GROUP BY b, c');
  estimated | actual 
 -----------+--------

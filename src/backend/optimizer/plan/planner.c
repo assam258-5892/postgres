@@ -922,6 +922,7 @@ subquery_planner(PlannerGlobal *glob, Query *parse, char *plan_name,
 	root->hasJoinRTEs = false;
 	root->hasLateralRTEs = false;
 	root->group_rtindex = 0;
+	root->group_phids = NIL;
 	hasOuterJoins = false;
 	hasResultRTEs = false;
 	foreach(l, parse->rtable)
@@ -3787,7 +3788,7 @@ standard_qp_callback(PlannerInfo *root, void *extra)
 			/*
 			 * The groupClause is logically below the grouping step.  So if
 			 * there is an RTE entry for the grouping step, we need to remove
-			 * its RT index from the sort expressions before we make PathKeys
+			 * its effects from the sort expressions before we make PathKeys
 			 * for them.
 			 */
 			root->group_pathkeys =
@@ -5849,6 +5850,7 @@ make_group_input_target(PlannerInfo *root, PathTarget *final_target)
 	PathTarget *input_target;
 	List	   *non_group_cols;
 	List	   *non_group_vars;
+	Bitmapset  *nullable_cols = NULL;
 	int			i;
 	ListCell   *lc;
 
@@ -5873,16 +5875,16 @@ make_group_input_target(PlannerInfo *root, PathTarget *final_target)
 			 * It's a grouping column, so add it to the input target as-is.
 			 *
 			 * Note that the target is logically below the grouping step.  So
-			 * with grouping sets we need to remove the RT index of the
-			 * grouping step if there is any from the target expression.
+			 * with grouping sets we need to remove the effects of the
+			 * grouping step, if any, from the target expression.
 			 */
 			if (parse->hasGroupRTE && parse->groupingSets != NIL)
 			{
 				Assert(root->group_rtindex > 0);
-				expr = (Expr *)
-					remove_nulling_relids((Node *) expr,
-										  bms_make_singleton(root->group_rtindex),
-										  NULL);
+				if (is_group_phv(root, (Node *) expr))
+					nullable_cols = bms_add_member(nullable_cols,
+												   list_length(input_target->exprs));
+				expr = (Expr *) strip_group_nulling(root, (Node *) expr);
 			}
 			add_column_to_pathtarget(input_target, expr, sgref);
 		}
@@ -5913,8 +5915,8 @@ make_group_input_target(PlannerInfo *root, PathTarget *final_target)
 	 * WindowFuncs will be pulled out here, too.
 	 *
 	 * Note that the target is logically below the grouping step.  So with
-	 * grouping sets we need to remove the RT index of the grouping step if
-	 * there is any from the non-group Vars.
+	 * grouping sets we need to remove the effects of the grouping step, if
+	 * any, from the non-group Vars.
 	 */
 	non_group_vars = pull_var_clause((Node *) non_group_cols,
 									 PVC_RECURSE_AGGREGATES |
@@ -5924,11 +5926,56 @@ make_group_input_target(PlannerInfo *root, PathTarget *final_target)
 	{
 		Assert(root->group_rtindex > 0);
 		non_group_vars = (List *)
-			remove_nulling_relids((Node *) non_group_vars,
-								  bms_make_singleton(root->group_rtindex),
-								  NULL);
+			strip_group_nulling(root, (Node *) non_group_vars);
 	}
 	add_new_columns_to_pathtarget(input_target, non_group_vars);
+
+	/*
+	 * A Var used outside aggregates without being a reference to a grouping
+	 * column (because it's functionally dependent on them) can't be taken
+	 * from a grouping column that the grouping step might set to null.  Add
+	 * another column for it if need be.
+	 */
+	if (nullable_cols != NULL)
+	{
+		List	   *plain_vars;
+
+		plain_vars = pull_var_clause((Node *) non_group_cols,
+									 PVC_INCLUDE_AGGREGATES |
+									 PVC_RECURSE_WINDOWFUNCS |
+									 PVC_INCLUDE_PLACEHOLDERS);
+		foreach(lc, plain_vars)
+		{
+			Node	   *node = (Node *) lfirst(lc);
+			bool		found = false;
+
+			if (IsA(node, Aggref))
+			{
+				/* Direct arguments are evaluated after grouping */
+				plain_vars = list_concat(plain_vars,
+										 pull_var_clause((Node *) ((Aggref *) node)->aggdirectargs,
+														 PVC_INCLUDE_PLACEHOLDERS));
+				continue;
+			}
+			if (IsA(node, GroupingFunc) || is_group_phv(root, node))
+				continue;
+
+			/* Vars in set-returning grouping expressions are marked */
+			node = strip_group_nulling(root, node);
+
+			foreach_ptr(Node, col, input_target->exprs)
+			{
+				if (!bms_is_member(foreach_current_index(col), nullable_cols) &&
+					equal(node, col))
+				{
+					found = true;
+					break;
+				}
+			}
+			if (!found)
+				add_column_to_pathtarget(input_target, (Expr *) node, 0);
+		}
+	}
 
 	/* clean up cruft */
 	list_free(non_group_vars);

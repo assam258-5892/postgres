@@ -217,5 +217,7 @@ extern Node *flatten_join_alias_vars(PlannerInfo *root, Query *query, Node *node
 extern Node *flatten_join_alias_for_parser(Query *query, Node *node,
 										   int sublevels_up);
 extern Node *flatten_group_exprs(PlannerInfo *root, Query *query, Node *node);
+extern bool is_group_phv(PlannerInfo *root, Node *node);
+extern Node *strip_group_nulling(PlannerInfo *root, Node *node);
 
 #endif							/* OPTIMIZER_H */

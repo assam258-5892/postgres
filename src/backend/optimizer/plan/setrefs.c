@@ -79,6 +79,9 @@ typedef struct
 	int			newvarno;
 	int			rtoffset;
 	double		num_exec;
+	/* these are used only for Agg nodes with grouping sets, else NULL/NIL: */
+	indexed_tlist *aggarg_itlist;	/* what to use within aggregate arguments */
+	List	   *group_tles;		/* subplan TLEs matching root->group_phids */
 } fix_upper_expr_context;
 
 typedef struct
@@ -193,6 +196,10 @@ static List *fix_join_expr(PlannerInfo *root,
 						   double num_exec);
 static Node *fix_join_expr_mutator(Node *node,
 								   fix_join_expr_context *context);
+static void set_grouping_sets_references(PlannerInfo *root, Plan *plan,
+										 int rtoffset);
+static Node *fix_grouping_sets_expr(PlannerInfo *root, Node *node,
+									fix_upper_expr_context *context);
 static Node *fix_upper_expr(PlannerInfo *root,
 							Node *node,
 							indexed_tlist *subplan_itlist,
@@ -2604,29 +2611,16 @@ set_upper_references(PlannerInfo *root, Plan *plan, int rtoffset)
 	List	   *output_targetlist;
 	ListCell   *l;
 
-	subplan_itlist = build_tlist_index(subplan->targetlist);
-
-	/*
-	 * If it's a grouping node with grouping sets, any Vars and PHVs appearing
-	 * in the targetlist and quals should have nullingrels that include the
-	 * effects of the grouping step, ie they will have nullingrels equal to
-	 * the input Vars/PHVs' nullingrels plus the RT index of the grouping
-	 * step.  In order to perform exact nullingrels matches, we remove the RT
-	 * index of the grouping step first.
-	 */
+	/* Grouping sets need special treatment */
 	if (IsA(plan, Agg) &&
 		root->group_rtindex > 0 &&
 		((Agg *) plan)->groupingSets)
 	{
-		plan->targetlist = (List *)
-			remove_nulling_relids((Node *) plan->targetlist,
-								  bms_make_singleton(root->group_rtindex),
-								  NULL);
-		plan->qual = (List *)
-			remove_nulling_relids((Node *) plan->qual,
-								  bms_make_singleton(root->group_rtindex),
-								  NULL);
+		set_grouping_sets_references(root, plan, rtoffset);
+		return;
 	}
+
+	subplan_itlist = build_tlist_index(subplan->targetlist);
 
 	output_targetlist = NIL;
 	foreach(l, plan->targetlist)
@@ -2672,6 +2666,92 @@ set_upper_references(PlannerInfo *root, Plan *plan, int rtoffset)
 					   NUM_EXEC_QUAL(plan));
 
 	pfree(subplan_itlist);
+}
+
+/*
+ * set_grouping_sets_references
+ *	  Do set_upper_references' work for an Agg node with grouping sets, which
+ *	  can set some of its grouping columns to null.
+ *
+ * PlaceHolderVars made by flatten_group_exprs are references to those columns,
+ * which we identify by sortgroupref.  Nothing else must match them, except
+ * within an aggregate's filter and non-direct arguments: those are evaluated
+ * before columns are nulled.
+ */
+static void
+set_grouping_sets_references(PlannerInfo *root, Plan *plan, int rtoffset)
+{
+	List	   *subplan_tlist = plan->lefttree->targetlist;
+	List	   *other_tles = list_copy(subplan_tlist);
+	List	   *output_targetlist = NIL;
+	fix_upper_expr_context context;
+	int			attno = 0;
+	ListCell   *lc;
+
+	context.root = root;
+	context.newvarno = OUTER_VAR;
+	context.rtoffset = rtoffset;
+	context.aggarg_itlist = build_tlist_index(subplan_tlist);
+	context.group_tles = NIL;
+
+	/* Replay how the GROUP Vars were numbered, like group_var_eqop */
+	foreach_node(SortGroupClause, sgc, root->parse->groupClause)
+	{
+		TargetEntry *group_tle = NULL;
+
+		if (get_sortgroupclause_tle(sgc, root->parse->targetList) == NULL)
+			continue;
+		if (attno >= list_length(root->group_phids))
+			break;
+		if (list_nth_int(root->group_phids, attno++) != 0)
+		{
+			group_tle = get_sortgroupref_tle(sgc->tleSortGroupRef,
+											 subplan_tlist);
+			other_tles = list_delete_ptr(other_tles, group_tle);
+		}
+		context.group_tles = lappend(context.group_tles, group_tle);
+	}
+	context.subplan_itlist = build_tlist_index(other_tles);
+
+	context.num_exec = NUM_EXEC_TLIST(plan);
+	foreach(lc, plan->targetlist)
+	{
+		TargetEntry *tle = flatCopyTargetEntry(lfirst_node(TargetEntry, lc));
+		Node	   *newexpr = NULL;
+
+		/*
+		 * If it's a sort/group item, first try to match by sortref.  The
+		 * parser doesn't distinguish equal() grouping items, so this is the
+		 * only way to tell which one this is.
+		 */
+		if (tle->ressortgroupref != 0)
+			newexpr = (Node *)
+				search_indexed_tlist_for_sortgroupref((Expr *) strip_group_nulling(root, (Node *) tle->expr),
+													  tle->ressortgroupref,
+													  context.aggarg_itlist,
+													  OUTER_VAR);
+		if (newexpr == NULL)
+			newexpr = fix_grouping_sets_expr(root, (Node *) tle->expr,
+											 &context);
+		tle->expr = (Expr *) newexpr;
+		output_targetlist = lappend(output_targetlist, tle);
+	}
+	plan->targetlist = output_targetlist;
+
+	context.num_exec = NUM_EXEC_QUAL(plan);
+	plan->qual = (List *)
+		fix_grouping_sets_expr(root, (Node *) plan->qual, &context);
+}
+
+static Node *
+fix_grouping_sets_expr(PlannerInfo *root, Node *node,
+					   fix_upper_expr_context *context)
+{
+	/* Set-returning grouping expressions still use nullingrels; drop them */
+	node = remove_nulling_relids(node,
+								 bms_make_singleton(root->group_rtindex),
+								 NULL);
+	return fix_upper_expr_mutator(node, context);
 }
 
 /*
@@ -3402,6 +3482,8 @@ fix_upper_expr(PlannerInfo *root,
 	context.newvarno = newvarno;
 	context.rtoffset = rtoffset;
 	context.num_exec = num_exec;
+	context.aggarg_itlist = NULL;
+	context.group_tles = NIL;
 	return fix_upper_expr_mutator(node, &context);
 }
 
@@ -3428,6 +3510,27 @@ fix_upper_expr_mutator(Node *node, fix_upper_expr_context *context)
 	if (IsA(node, PlaceHolderVar))
 	{
 		PlaceHolderVar *phv = (PlaceHolderVar *) node;
+
+		/* See if it's a reference to a nullable grouping column */
+		if (context->group_tles != NIL &&
+			is_group_phv(context->root, node))
+		{
+			ListCell   *lc1,
+					   *lc2;
+
+			forboth(lc1, context->root->group_phids, lc2, context->group_tles)
+			{
+				if (lfirst_int(lc1) == phv->phid)
+				{
+					newvar = makeVarFromTargetEntry(context->newvarno,
+													lfirst_node(TargetEntry, lc2));
+					newvar->varnosyn = 0;
+					newvar->varattnosyn = 0;
+					return (Node *) newvar;
+				}
+			}
+			elog(ERROR, "grouping column not found in subplan target list");
+		}
 
 		/* See if the PlaceHolderVar has bubbled up from a lower plan node */
 		if (context->subplan_itlist->has_ph_vars)
@@ -3467,7 +3570,35 @@ fix_upper_expr_mutator(Node *node, fix_upper_expr_context *context)
 			/* Make a copy of the Param for paranoia's sake */
 			return (Node *) copyObject(aggparam);
 		}
+
+		/* Aggregate arguments may need to use a different tlist */
+		if (context->aggarg_itlist != NULL)
+		{
+			fix_upper_expr_context argcontext = *context;
+
+			argcontext.subplan_itlist = context->aggarg_itlist;
+			fix_expr_common(context->root, node);
+			aggref = makeNode(Aggref);
+			memcpy(aggref, node, sizeof(Aggref));
+			aggref->aggdirectargs = (List *)
+				fix_upper_expr_mutator((Node *) aggref->aggdirectargs, context);
+			aggref->args = (List *)
+				fix_upper_expr_mutator((Node *) aggref->args, &argcontext);
+			aggref->aggfilter = (Expr *)
+				fix_upper_expr_mutator((Node *) aggref->aggfilter, &argcontext);
+			return (Node *) aggref;
+		}
 		/* If no match, just fall through to process it normally */
+	}
+	if (IsA(node, GroupingFunc) && context->aggarg_itlist != NULL)
+	{
+		/* Its arguments aren't evaluated, but EXPLAIN needs them */
+		fix_upper_expr_context argcontext = *context;
+
+		argcontext.subplan_itlist = context->aggarg_itlist;
+		fix_expr_common(context->root, node);
+		return expression_tree_mutator(node, fix_upper_expr_mutator,
+									   &argcontext);
 	}
 	if (IsA(node, AlternativeSubPlan))
 		return fix_upper_expr_mutator(fix_alternative_subplan(context->root,

@@ -836,7 +836,7 @@ apply_pathtarget_labeling_to_tlist(List *tlist, PathTarget *target)
  * This is a wrapper for split_pathtarget_at_srfs_extended() that is used when
  * both targets are on the same side of the grouping boundary (i.e., both are
  * pre-grouping or both are post-grouping).  In this case, no special handling
- * for the grouping nulling bit is required.
+ * for the effects of the grouping step is required.
  *
  * See split_pathtarget_at_srfs_extended() for more details.
  */
@@ -853,13 +853,14 @@ split_pathtarget_at_srfs(PlannerInfo *root,
 /*
  * split_pathtarget_at_srfs_grouping
  *		Split given PathTarget into multiple levels to position SRFs safely,
- *		ignoring the grouping nulling bit when matching against input_target.
+ *		ignoring the effects of the grouping step when matching against
+ *		input_target.
  *
  * This variant is used when the targets cross the grouping boundary (i.e.,
  * target is post-grouping while input_target is pre-grouping).  In this case,
- * we need to ignore the grouping nulling bit when checking for expression
- * availability to avoid incorrectly re-evaluating SRFs that have already been
- * computed in input_target.
+ * we need to ignore the effects of the grouping step when checking for
+ * expression availability to avoid incorrectly re-evaluating SRFs that have
+ * already been computed in input_target.
  *
  * See split_pathtarget_at_srfs_extended() for more details.
  */
@@ -916,9 +917,9 @@ split_pathtarget_at_srfs_grouping(PlannerInfo *root,
  * This check requires extra care when processing the grouping target
  * (indicated by the is_grouping_target flag).  In this case input_target is
  * pre-grouping while target is post-grouping, so the latter may carry
- * nullingrels bits from the grouping step that are absent in the former.  We
- * must ignore those bits to correctly recognize that the tlist expressions are
- * available in input_target.
+ * PlaceHolderVars and nullingrels bits from the grouping step that are absent
+ * in the former.  We must ignore those to correctly recognize that the tlist
+ * expressions are available in input_target.
  *
  * It's also important that we preserve any sortgroupref annotation appearing
  * in the given target, especially on expressions matching input_target items.
@@ -1149,18 +1150,15 @@ split_pathtarget_walker(Node *node, split_pathtarget_context *context)
 
 	/*
 	 * If we are crossing the grouping boundary (post-grouping target vs
-	 * pre-grouping input_target), we must ignore the grouping nulling bit to
-	 * correctly check if the subexpression is available in input_target. This
-	 * aligns with the matching logic in set_upper_references().
+	 * pre-grouping input_target), we must ignore the effects of the grouping
+	 * step to correctly check if the subexpression is available in
+	 * input_target.  This aligns with set_grouping_sets_references().
 	 */
 	if (context->is_grouping_target &&
 		context->root->parse->hasGroupRTE &&
 		context->root->parse->groupingSets != NIL)
 	{
-		sanitized_node =
-			remove_nulling_relids(node,
-								  bms_make_singleton(context->root->group_rtindex),
-								  NULL);
+		sanitized_node = strip_group_nulling(context->root, node);
 	}
 
 	/*

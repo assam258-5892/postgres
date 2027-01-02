@@ -944,6 +944,16 @@ clause_selectivity_ext(PlannerInfo *root,
 									sjinfo,
 									use_extended_stats);
 	}
+	else if (is_group_phv(root, clause))
+	{
+		/* Look through references to nullable grouping columns */
+		s1 = clause_selectivity_ext(root,
+									(Node *) ((PlaceHolderVar *) clause)->phexpr,
+									varRelid,
+									jointype,
+									sjinfo,
+									use_extended_stats);
+	}
 	else if (IsA(clause, CoerceToDomain))
 	{
 		/* Not sure this case is needed, but it can't hurt */

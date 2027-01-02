@@ -961,7 +961,9 @@ use_physical_tlist(PlannerInfo *root, Path *path, int flags)
 	 * apply_pathtarget_labeling_to_tlist will take care of getting them
 	 * labeled again.)	We also have to check that no two sort/group columns
 	 * are the same Var, else that element of the physical tlist would need
-	 * conflicting ressortgroupref labels.
+	 * conflicting ressortgroupref labels.  The same goes for a sort/group
+	 * column that is also requested as an unlabeled column, which
+	 * make_group_input_target does when the two must be told apart.
 	 */
 	if ((flags & CP_LABEL_TLIST) && path->pathtarget->sortgrouprefs)
 	{
@@ -986,6 +988,19 @@ use_physical_tlist(PlannerInfo *root, Path *path, int flags)
 				else
 					return false;
 			}
+			i++;
+		}
+
+		i = 0;
+		foreach(lc, path->pathtarget->exprs)
+		{
+			Expr	   *expr = (Expr *) lfirst(lc);
+
+			if (path->pathtarget->sortgrouprefs[i] == 0 &&
+				expr && IsA(expr, Var) &&
+				bms_is_member(((Var *) expr)->varattno - FirstLowInvalidHeapAttributeNumber,
+							  sortgroupatts))
+				return false;
 			i++;
 		}
 	}

@@ -603,22 +603,19 @@ select * from (
   group by grouping sets(1, 2)
 ) ss
 where x = 1 and q1 = 123;
-                    QUERY PLAN                    
---------------------------------------------------
+                 QUERY PLAN                 
+--------------------------------------------
  Subquery Scan on ss
    Output: ss.x, ss.q1, ss.sum
    Filter: ((ss.x = 1) AND (ss.q1 = 123))
    ->  GroupAggregate
          Output: (1), i1.q1, sum(i1.q2)
-         Group Key: (1)
+         Group Key: 1
          Sort Key: i1.q1
            Group Key: i1.q1
-         ->  Sort
-               Output: (1), i1.q1, i1.q2
-               Sort Key: (1)
-               ->  Seq Scan on public.int8_tbl i1
-                     Output: 1, i1.q1, i1.q2
-(13 rows)
+         ->  Seq Scan on public.int8_tbl i1
+               Output: 1, i1.q1, i1.q2
+(10 rows)
 
 select * from (
   select 1 as x, q1, sum(q2)
@@ -2671,8 +2668,8 @@ select 1 as one group by rollup(one) order by one nulls first;
 -----------------------------
  Sort
    Sort Key: (1) NULLS FIRST
-   ->  MixedAggregate
-         Hash Key: 1
+   ->  GroupAggregate
+         Group Key: 1
          Group Key: ()
          ->  Result
 (6 rows)
@@ -2812,10 +2809,10 @@ explain (verbose, costs off)
 select a, a + 1 as k
 from (values (1), (2)) as t (a)
 group by a, rollup(a + (2 - 1));
-                                      QUERY PLAN                                      
---------------------------------------------------------------------------------------
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
  HashAggregate
-   Output: "*VALUES*".column1, (("*VALUES*".column1 + 1)), (("*VALUES*".column1 + 1))
+   Output: "*VALUES*".column1, ("*VALUES*".column1 + 1), (("*VALUES*".column1 + 1))
    Hash Key: "*VALUES*".column1, ("*VALUES*".column1 + 1)
    Hash Key: "*VALUES*".column1
    ->  Values Scan on "*VALUES*"
@@ -2829,9 +2826,9 @@ order by a, g;
  a | k | g 
 ---+---+---
  1 | 2 | 0
- 1 |   | 1
+ 1 | 2 | 1
  2 | 3 | 0
- 2 |   | 1
+ 2 | 3 | 1
 (4 rows)
 
 -- likewise in HAVING
@@ -2843,7 +2840,8 @@ order by a, g;
  a | g 
 ---+---
  1 | 0
-(1 row)
+ 1 | 1
+(2 rows)
 
 -- likewise when a custom plan replaces a parameter by its value
 prepare gs_param(bool) as
@@ -2856,8 +2854,10 @@ set plan_cache_mode = force_custom_plan;
 execute gs_param(true);
  a | count 
 ---+-------
+ 1 |     1
+ 2 |     1
    |     2
-(1 row)
+(3 rows)
 
 set plan_cache_mode = force_generic_plan;
 execute gs_param(true);
@@ -2877,10 +2877,10 @@ group by grouping sets ((a), (a + (2 - 1)))
 order by a, k;
  a | k 
 ---+---
- 1 |  
- 2 |  
-   | 2
-   | 3
+ 1 | 2
+ 2 | 3
+   |  
+   |  
 (4 rows)
 
 -- only the other expression is nullable
@@ -2892,8 +2892,8 @@ order by a, k;
 ---+---
  1 | 2
  2 | 3
-   | 2
-   | 3
+   |  
+   |  
 (4 rows)
 
 -- two grouping expressions that become equal
@@ -2904,9 +2904,9 @@ order by x, y;
  x  | y  
 ----+----
  20 | 20
- 20 | 20
+ 20 |   
  30 | 30
- 30 | 30
+ 30 |   
     |   
 (5 rows)
 
@@ -2931,9 +2931,9 @@ order by a, g;
  a | y | k | g 
 ---+---+---+---
  1 | 1 | 2 | 0
- 1 | 1 | 2 | 1
+ 1 |   | 2 | 1
  2 | 2 | 3 | 0
- 2 | 2 | 3 | 1
+ 2 |   | 3 | 1
 (4 rows)
 
 -- an ungrouped Var allowed by functional dependency
@@ -2946,9 +2946,9 @@ order by id, g;
  id | y  | g 
 ----+----+---
   1 | 10 | 0
-  1 |    | 1
+  1 | 10 | 1
   2 | 20 | 0
-  2 |    | 1
+  2 | 20 | 1
 (4 rows)
 
 -- likewise in a direct argument of an ordered-set aggregate
@@ -2959,9 +2959,9 @@ order by id, g;
  id | rank | g 
 ----+------+---
   1 |    1 | 0
-  1 |    2 | 1
+  1 |    1 | 1
   2 |    1 | 0
-  2 |    2 | 1
+  2 |    1 | 1
 (4 rows)
 
 -- likewise with hashing, which doesn't need a sorted input
@@ -2971,7 +2971,7 @@ select count(*), count(y)
 from (select id, a + 0 as y from gs_pk group by id, rollup(gs_id(a))) s;
  count | count 
 -------+-------
-     4 |     2
+     4 |     4
 (1 row)
 
 reset enable_sort;
@@ -3010,9 +3010,9 @@ order by a, k;
  a | k 
 ---+---
  1 | 2
- 1 |  
+ 1 | 2
  2 | 3
- 2 |  
+ 2 | 3
 (4 rows)
 
 -- outer references in a sublink, with a hashed subplan
@@ -3023,7 +3023,7 @@ group by a, rollup(a + (2 - 1))
 order by a, e;
  a  | e 
 ----+---
-  9 | f
+  9 | t
   9 | t
  10 | f
  10 | f
@@ -3048,7 +3048,7 @@ order by a, g;
  a | rank | g 
 ---+------+---
  1 |    2 | 0
- 1 |    3 | 1
+ 1 |    2 | 1
 (2 rows)
 
 -- equality created by self-join elimination
@@ -3061,9 +3061,9 @@ order by a, g;
  a  | y  | g 
 ----+----+---
  10 | 10 | 0
- 10 | 10 | 1
+ 10 |    | 1
  20 | 20 | 0
- 20 | 20 | 1
+ 20 |    | 1
 (4 rows)
 
 -- window functions above the grouping step
@@ -3071,7 +3071,14 @@ select a, sum(a + 1) over (partition by a) as s, rank() over (order by a + 1)
 from (values (1), (2)) as t (a)
 group by grouping sets ((a + 1, a), (a))
 order by a, rank;
-ERROR:  wrong phnullingrels (b 2) (expected (b)) for PlaceHolderVar 1
+ a | s | rank 
+---+---+------
+ 1 | 2 |    1
+ 1 | 2 |    3
+ 2 | 3 |    2
+ 2 | 3 |    3
+(4 rows)
+
 -- grouping expressions can still use the ordering of an index
 create index on gs_pk2 ((a + 1), a);
 set enable_seqscan = off;

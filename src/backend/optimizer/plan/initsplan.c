@@ -252,10 +252,14 @@ add_other_rels_to_query(PlannerInfo *root)
 void
 build_base_rel_tlists(PlannerInfo *root, List *final_tlist)
 {
-	List	   *tlist_vars = pull_var_clause((Node *) final_tlist,
-											 PVC_RECURSE_AGGREGATES |
-											 PVC_RECURSE_WINDOWFUNCS |
-											 PVC_INCLUDE_PLACEHOLDERS);
+	List	   *tlist_vars;
+
+	/* The base rels are below any grouping step */
+	tlist_vars = pull_var_clause(strip_group_nulling(root,
+													 (Node *) final_tlist),
+								 PVC_RECURSE_AGGREGATES |
+								 PVC_RECURSE_WINDOWFUNCS |
+								 PVC_INCLUDE_PLACEHOLDERS);
 
 	if (tlist_vars != NIL)
 	{
@@ -269,9 +273,12 @@ build_base_rel_tlists(PlannerInfo *root, List *final_tlist)
 	 */
 	if (root->parse->havingQual)
 	{
-		List	   *having_vars = pull_var_clause(root->parse->havingQual,
-												  PVC_RECURSE_AGGREGATES |
-												  PVC_INCLUDE_PLACEHOLDERS);
+		List	   *having_vars;
+
+		having_vars = pull_var_clause(strip_group_nulling(root,
+														  root->parse->havingQual),
+									  PVC_RECURSE_AGGREGATES |
+									  PVC_INCLUDE_PLACEHOLDERS);
 
 		if (having_vars != NIL)
 		{

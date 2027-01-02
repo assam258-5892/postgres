@@ -86,6 +86,7 @@ static Node *flatten_join_alias_vars_mutator(Node *node,
 											 flatten_join_alias_vars_context *context);
 static Node *flatten_group_exprs_mutator(Node *node,
 										 flatten_join_alias_vars_context *context);
+static Node *strip_group_phvs_mutator(Node *node, PlannerInfo *root);
 static Node *mark_nullable_by_grouping(PlannerInfo *root, Node *newnode,
 									   Var *oldvar);
 static Node *add_nullingrels_if_needed(PlannerInfo *root, Node *newnode,
@@ -1086,10 +1087,9 @@ flatten_join_alias_vars_mutator(Node *node,
  *	  expressions.
  *
  * We have to preserve any varnullingrels info attached to the group Vars we're
- * replacing.  If the replacement expression is a Var or PlaceHolderVar or
- * constructed from those, we can just add the varnullingrels bits to the
- * existing nullingrels field(s); otherwise we have to add a PlaceHolderVar
- * wrapper.
+ * replacing, which we do by adding a PlaceHolderVar wrapper, or by marking the
+ * contained Vars and PHVs if the expression is set-returning.  (Volatile
+ * expressions without Vars are left alone; see mark_nullable_by_grouping.)
  *
  * NOTE: root may be passed as NULL, which is why we have to pass the Query
  * separately.  We need the root itself only for preserving varnullingrels.
@@ -1230,13 +1230,16 @@ flatten_group_exprs_mutator(Node *node,
 }
 
 /*
- * Add oldvar's varnullingrels, if any, to a flattened grouping expression.
- * The newnode has been copied, so we can modify it freely.
+ * If oldvar has varnullingrels, make a flattened grouping expression show that
+ * it's a reference to a nullable grouping column.  The newnode has been
+ * copied, so we can modify it freely.
  */
 static Node *
 mark_nullable_by_grouping(PlannerInfo *root, Node *newnode, Var *oldvar)
 {
-	Relids		relids;
+	PlaceHolderVar *newphv;
+	Relids		phrels;
+	ListCell   *lc;
 
 	if (root == NULL)
 		return newnode;
@@ -1246,57 +1249,103 @@ mark_nullable_by_grouping(PlannerInfo *root, Node *newnode, Var *oldvar)
 	Assert(bms_equal(oldvar->varnullingrels,
 					 bms_make_singleton(root->group_rtindex)));
 
-	relids = pull_varnos_of_level(root, newnode, oldvar->varlevelsup);
+	/*
+	 * Aggregate functions and window functions are not allowed in grouping
+	 * expressions.
+	 */
+	Assert(!contain_agg_clause(newnode));
+	Assert(!contain_window_function(newnode));
 
-	if (!bms_is_empty(relids))
+	/*
+	 * Leave volatile expressions without Vars alone.  The parser doesn't
+	 * recognize all references to those, so we rely on equal() for them.
+	 */
+	if (contain_volatile_functions(newnode) &&
+		bms_is_empty(pull_varnos_of_level(root, newnode, oldvar->varlevelsup)))
+		return newnode;
+
+	/*
+	 * A PlaceHolderVar can't contain set-returning functions, so the best we
+	 * can do for those is to mark the Vars and PHVs they contain.
+	 */
+	if (expression_returns_set(newnode))
 	{
-		/*
-		 * If the newnode is not variable-free, we set the nullingrels of Vars
-		 * or PHVs that are contained in the expression.  This is not really
-		 * 'correct' in theory, because it is the whole expression that can be
-		 * nullable by grouping sets, not its individual vars.  But it works
-		 * in practice, because what we need is that the expression can be
-		 * somehow distinguished from the same expression in ECs, and marking
-		 * its vars is sufficient for this purpose.
-		 */
-		newnode = add_nulling_relids(newnode,
-									 relids,
-									 oldvar->varnullingrels);
-	}
-	else						/* variable-free? */
-	{
-		/*
-		 * If the newnode is variable-free and does not contain volatile
-		 * functions or set-returning functions, it can be treated as a member
-		 * of EC that is redundant.  So wrap it in a new PlaceHolderVar to
-		 * carry the nullingrels.  Otherwise we do not bother to make any
-		 * changes.
-		 *
-		 * Aggregate functions and window functions are not allowed in
-		 * grouping expressions.
-		 */
-		Assert(!contain_agg_clause(newnode));
-		Assert(!contain_window_function(newnode));
+		Relids		relids;
 
-		if (!contain_volatile_functions(newnode) &&
-			!expression_returns_set(newnode))
-		{
-			PlaceHolderVar *newphv;
-			Relids		phrels;
-
-			phrels = get_relids_in_jointree((Node *) root->parse->jointree,
-											true, false);
-			Assert(!bms_is_empty(phrels));
-
-			newphv = make_placeholder_expr(root, (Expr *) newnode, phrels);
-			/* newphv has zero phlevelsup and NULL phnullingrels; fix it */
-			newphv->phlevelsup = oldvar->varlevelsup;
-			newphv->phnullingrels = bms_copy(oldvar->varnullingrels);
-			newnode = (Node *) newphv;
-		}
+		relids = pull_varnos_of_level(root, newnode, oldvar->varlevelsup);
+		if (!bms_is_empty(relids))
+			newnode = add_nulling_relids(newnode, relids,
+										 oldvar->varnullingrels);
+		return newnode;
 	}
 
-	return newnode;
+	/*
+	 * Otherwise, wrap the expression in a PlaceHolderVar to carry the
+	 * nullingrels.  Above the grouping step, that keeps it distinct from any
+	 * equal() expression that is not a reference to the same grouping column.
+	 * Below the grouping step, we get rid of it; see strip_group_nulling.
+	 */
+	phrels = get_relids_in_jointree((Node *) root->parse->jointree,
+									true, false);
+	Assert(!bms_is_empty(phrels));
+
+	newphv = make_placeholder_expr(root, (Expr *) newnode, phrels);
+	/* newphv has zero phlevelsup and NULL phnullingrels; fix it */
+	newphv->phlevelsup = oldvar->varlevelsup;
+	newphv->phnullingrels = bms_copy(oldvar->varnullingrels);
+
+	/* All references to the same grouping column must have the same phid */
+	while (list_length(root->group_phids) < oldvar->varattno)
+		root->group_phids = lappend_int(root->group_phids, 0);
+	lc = list_nth_cell(root->group_phids, oldvar->varattno - 1);
+	if (lfirst_int(lc) == 0)
+		lfirst_int(lc) = newphv->phid;
+	else
+		newphv->phid = lfirst_int(lc);
+
+	return (Node *) newphv;
+}
+
+/*
+ * is_group_phv
+ *	  Is the node a PlaceHolderVar that represents a grouping column?
+ */
+bool
+is_group_phv(PlannerInfo *root, Node *node)
+{
+	return node != NULL && IsA(node, PlaceHolderVar) &&
+		((PlaceHolderVar *) node)->phlevelsup == 0 &&
+		list_member_int(root->group_phids, ((PlaceHolderVar *) node)->phid);
+}
+
+/*
+ * strip_group_nulling
+ *	  Convert an expression used above the grouping step to what it is below.
+ *
+ * This replaces the PlaceHolderVars made by flatten_group_exprs with the
+ * grouping expressions they contain, and removes the grouping step from the
+ * nullingrels of anything else.
+ */
+Node *
+strip_group_nulling(PlannerInfo *root, Node *node)
+{
+	if (root->group_rtindex == 0 || root->parse->groupingSets == NIL)
+		return node;
+	if (root->group_phids != NIL)
+		node = strip_group_phvs_mutator(node, root);
+	return remove_nulling_relids(node,
+								 bms_make_singleton(root->group_rtindex),
+								 NULL);
+}
+
+static Node *
+strip_group_phvs_mutator(Node *node, PlannerInfo *root)
+{
+	if (node == NULL)
+		return NULL;
+	if (is_group_phv(root, node))
+		return (Node *) copyObject(((PlaceHolderVar *) node)->phexpr);
+	return expression_tree_mutator(node, strip_group_phvs_mutator, root);
 }
 
 /*

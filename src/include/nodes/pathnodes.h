@@ -652,6 +652,13 @@ struct PlannerInfo
 	int			group_rtindex;
 
 	/*
+	 * The phids of the PlaceHolderVars that represent the RTE_GROUP RTE's
+	 * columns above the grouping step, in column order.  A column without any
+	 * has 0, or no entry if it's at the end.  See flatten_group_exprs.
+	 */
+	List	   *group_phids;
+
+	/*
 	 * Information about aggregates. Filled by preprocess_aggrefs().
 	 */
 	/* AggInfo structs */

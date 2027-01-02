@@ -3851,6 +3851,9 @@ estimate_num_groups(PlannerInfo *root, List *groupExprs, double input_rows,
 		if (pgset && !list_member_int(*pgset, i++))
 			continue;
 
+		/* Nulling by grouping sets doesn't matter here */
+		groupexpr = strip_group_nulling(root, groupexpr);
+
 		/*
 		 * Set-returning functions in grouping columns are a bit problematic.
 		 * The code below will effectively ignore their SRF nature and come up
